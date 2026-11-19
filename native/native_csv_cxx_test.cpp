@@ -445,6 +445,27 @@ TEST_CASE("plain native batches keep quoted payload bytes and offsets across chu
   }
 }
 
+TEST_CASE("plain native batches preserve quoted fields across short copy sizes") {
+  constexpr std::string_view sample = "0123456789abcdefg";
+  std::vector<std::vector<std::string>> expected(1);
+  std::string input;
+  for (size_t size = 0; size <= sample.size(); ++size) {
+    expected.front().emplace_back(sample.substr(0, size));
+    input += '"';
+    input += sample.substr(0, size);
+    input += '"';
+    input += size == sample.size() ? '\n' : ';';
+  }
+
+  void* parser = csv_parser_create(0, ';');
+  REQUIRE(parser != nullptr);
+  const auto* data = reinterpret_cast<const uint8_t*>(input.data());
+  std::vector<std::vector<std::string>> rows;
+  append_batch_rows(csv_parser_write_batch(parser, data, input.size(), true), rows);
+  csv_parser_destroy(parser);
+  REQUIRE(rows == expected);
+}
+
 TEST_CASE("native C ABI decodes full latin1 high range to utf8") {
   std::vector<uint8_t> input;
   std::string expected;
