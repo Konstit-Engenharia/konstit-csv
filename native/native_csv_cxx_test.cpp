@@ -445,7 +445,7 @@ TEST_CASE("plain native batches keep quoted payload bytes and offsets across chu
   }
 }
 
-TEST_CASE("plain native batches preserve quoted fields across short copy sizes") {
+TEST_CASE("native batches preserve quoted fields across short copy sizes") {
   constexpr std::string_view sample = "0123456789abcdefg";
   std::vector<std::vector<std::string>> expected(1);
   std::string input;
@@ -457,13 +457,25 @@ TEST_CASE("plain native batches preserve quoted fields across short copy sizes")
     input += size == sample.size() ? '\n' : ';';
   }
 
-  void* parser = csv_parser_create(0, ';');
-  REQUIRE(parser != nullptr);
-  const auto* data = reinterpret_cast<const uint8_t*>(input.data());
-  std::vector<std::vector<std::string>> rows;
-  append_batch_rows(csv_parser_write_batch(parser, data, input.size(), true), rows);
-  csv_parser_destroy(parser);
-  REQUIRE(rows == expected);
+  const std::string padded = "\" \t " + input.substr(1);
+  for (bool trim : {false, true}) {
+    CAPTURE(trim);
+    void* parser = csv_parser_create(0, ';');
+    REQUIRE(parser != nullptr);
+    if (trim) {
+      constexpr uint32_t offsets[] = {0};
+      REQUIRE(csv_parser_add_transform(parser, 0, 0)); // trim
+      REQUIRE(csv_parser_prepare(parser, false, nullptr, 0, nullptr, 0, nullptr, 0, offsets, 0));
+    }
+    const auto& record = trim ? padded : input;
+    const auto* data = reinterpret_cast<const uint8_t*>(record.data());
+    auto* batch = trim ? csv_parser_write_prepared_batch(parser, data, record.size(), true)
+                       : csv_parser_write_batch(parser, data, record.size(), true);
+    csv_parser_destroy(parser);
+    std::vector<std::vector<std::string>> rows;
+    append_batch_rows(batch, rows);
+    REQUIRE(rows == expected);
+  }
 }
 
 TEST_CASE("native C ABI decodes full latin1 high range to utf8") {

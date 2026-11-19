@@ -1,3 +1,4 @@
+#include "field_copy.hpp"
 #include "field_transforms.hpp"
 #include "regex.hpp"
 #include <ankerl/unordered_dense.h>
@@ -1755,23 +1756,7 @@ private:
         const auto field = field_at(column);
         const size_t size = field.size();
         if (size != 0) {
-          auto* destination = batch_->data.data() + output;
-          const auto* source = field.data();
-          // Fixed-width copies from both ends cover short fields without crossing their bounds.
-          if (size > 16) {
-            std::memcpy(destination, source, size);
-          } else if (size >= 8) {
-            std::memcpy(destination, source, 8);
-            std::memcpy(destination + size - 8, source + size - 8, 8);
-          } else if (size >= 4) {
-            std::memcpy(destination, source, 4);
-            std::memcpy(destination + size - 4, source + size - 4, 4);
-          } else if (size >= 2) {
-            std::memcpy(destination, source, 2);
-            std::memcpy(destination + size - 2, source + size - 2, 2);
-          } else {
-            *destination = *source;
-          }
+          copy_field_bytes(batch_->data.data() + output, field.data(), size);
         }
         output += size;
         batch_->field_offsets[first + column] = output;

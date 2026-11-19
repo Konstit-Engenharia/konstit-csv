@@ -1,9 +1,9 @@
 #include "field_transforms.hpp"
+#include "field_copy.hpp"
 #include "regex.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <cstring>
 #include <iterator>
 #include <limits>
 #include <uni_algo/case.h>
@@ -254,7 +254,7 @@ size_t field_transforms::write_ascii(char* out, size_t column, std::string_view 
       return field.size();
     }
   }
-  std::memcpy(out, field.data(), field.size());
+  copy_field_bytes(out, field.data(), field.size());
   return field.size();
 }
 
