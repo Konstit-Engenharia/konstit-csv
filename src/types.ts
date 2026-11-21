@@ -514,14 +514,23 @@ export type CsvParseOptions<TColumns extends CsvColumns | undefined = undefined>
     readonly encoding?: CsvEncoding;
   };
 
-/** Options for streaming materialized rows in file order. */
-export type CsvRowsOptions<TColumns extends CsvColumns | undefined = undefined> =
-  & CsvValidationOptions<CsvFileOperationOptions<TColumns>>
+type CsvRowsBaseOptions =
+  & Omit<CsvFileOperationOptions<undefined>, 'columns'>
   & CsvTransformOptions
   & {
     /** Refill the batch and its row arrays across iterations. Copy any row you want to keep. Defaults to false. */
     readonly reuseArrays?: boolean;
   };
+
+/** Options for streaming materialized rows in file order. */
+export type CsvRowsOptions<TColumns extends CsvColumns | undefined = undefined> = CsvValidationOptions<
+  CsvRowsBaseOptions & CsvColumnSelection<TColumns>
+>;
+
+/** Row options that guarantee the specified projection for every emitted record. */
+export type CsvProjectedRowsOptions<TColumns extends CsvColumns> = CsvValidationOptions<
+  CsvRowsBaseOptions & Required<CsvColumnSelection<TColumns>>
+>;
 
 /** Batches of parsed fields, optionally projected after validation of the source row. */
 export type CsvBatchesOptions =

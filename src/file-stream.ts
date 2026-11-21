@@ -317,7 +317,7 @@ async function* readCsvByteStream(
     if (isZipSignature(prefix)) {
       throw new Error('ZIP input requires a regular file');
     }
-    const format = compressionFromPrefix('', prefix);
+    const format = compressionFromPrefix(undefined, prefix);
     const replay = replayCsvFileChunks(buffered, iterator);
     yield* format === undefined ? replay : decompressByteStream(replay, format, chunkSize);
   } finally {
@@ -395,8 +395,7 @@ async function peekStreamSignature<T extends ArrayBufferLike>(
 ): Promise<Uint8Array> {
   const prefix = new Uint8Array(64);
   let length = 0;
-  let needed = 4;
-  while (length < needed) {
+  while (true) {
     const next = await iterator.next();
     if (next.done === true) {
       break;
@@ -408,10 +407,14 @@ async function peekStreamSignature<T extends ArrayBufferLike>(
     const take = Math.min(prefix.length - length, chunk.length);
     prefix.set(chunk.subarray(0, take), length);
     length += take;
-    if (length >= 4 && isZlibHeader(prefix) && isPrintableZlibHeader(prefix)) {
-      needed = prefix.length;
+    const sample = prefix.subarray(0, length);
+    const needsMore = compressionSignature(sample) === 'partial'
+      || (length === 1 && isZlibMethod(sample[0]))
+      || (length < prefix.length && isZlibHeader(sample) && isPrintableZlibHeader(sample) && looksLikeText(sample));
+    buffered.push(reusesBuffer && needsMore ? new Uint8Array(chunk) : chunk);
+    if (!needsMore) {
+      return sample;
     }
-    buffered.push(reusesBuffer && length < needed ? new Uint8Array(chunk) : chunk);
   }
   return prefix.subarray(0, length);
 }
@@ -848,8 +851,7 @@ function isPlainCsvFile(path: string): boolean {
 }
 
 export function isZipSignature(prefix: Uint8Array): boolean {
-  return prefix[0] === 0x50 && prefix[1] === 0x4b
-    && ((prefix[2] === 3 && prefix[3] === 4) || (prefix[2] === 5 && prefix[3] === 6));
+  return compressionSignature(prefix) === 'zip';
 }
 
 function isPrintableZlibHeader(prefix: Uint8Array): boolean {
@@ -868,11 +870,11 @@ function decompressedCsvFileChunks(
   );
 }
 
-export function compressionFromPrefix(path: string, prefix: Uint8Array): Bun.CompressionFormat | undefined {
-  const extensionHint = compressionFromExtension(path);
-  const strongSignature = compressionFromStrongSignature(prefix);
+export function compressionFromPrefix(path: string | undefined, prefix: Uint8Array): Bun.CompressionFormat | undefined {
+  const extensionHint = path === undefined ? undefined : compressionFromExtension(path);
+  const strongSignature = compressionSignature(prefix);
 
-  if (strongSignature !== undefined) {
+  if (strongSignature === 'gzip' || strongSignature === 'zstd') {
     if (extensionHint !== undefined && extensionHint.format !== strongSignature) {
       throw new Error(
         `compression auto-detection mismatch: extension ${extensionHint.extension} indicates ${extensionHint.format}, but the file signature indicates ${strongSignature}`,
@@ -900,10 +902,10 @@ export function compressionFromPrefix(path: string, prefix: Uint8Array): Bun.Com
   }
 
   if (hasZlibHeader) {
-    // Plain headers such as "H,name" satisfy the two-byte zlib check. For
-    // text files with that weak signature, validate a bounded deflate prefix.
+    // Plain headers such as "H,name" satisfy the two-byte zlib check.
+    // Validate the deflate prefix when the source could be delimited text.
     const sample = prefix.subarray(0, 64);
-    if (isPrintableZlibHeader(sample) && isPlainCsvFile(path) && !sample.some((b) => b < 32 && b !== 9 && b !== 10 && b !== 13)) {
+    if (isPrintableZlibHeader(sample) && (path === undefined || isPlainCsvFile(path)) && looksLikeText(sample)) {
       try {
         inflateSync(sample, { finishFlush: sample.length < 64 ? constants.Z_FINISH : constants.Z_SYNC_FLUSH });
       } catch (error) {
@@ -947,20 +949,44 @@ export function compressionFromExtension(path: string): CompressionExtensionHint
   }
 }
 
-function compressionFromStrongSignature(prefix: Uint8Array): Bun.CompressionFormat | undefined {
-  if (prefix[0] === 0x1f && prefix[1] === 0x8b) {
-    return 'gzip';
+const COMPRESSION_SIGNATURES = [
+  { format: 'gzip', bytes: [0x1f, 0x8b], firstByteMask: 0xff },
+  { format: 'zstd', bytes: [0x28, 0xb5, 0x2f, 0xfd], firstByteMask: 0xff },
+  // Zstandard skippable frames use first bytes 0x50 through 0x5f.
+  { format: 'zstd', bytes: [0x50, 0x2a, 0x4d, 0x18], firstByteMask: 0xf0 },
+  { format: 'zip', bytes: [0x50, 0x4b, 3, 4], firstByteMask: 0xff },
+  { format: 'zip', bytes: [0x50, 0x4b, 5, 6], firstByteMask: 0xff },
+] as const;
+
+function compressionSignature(prefix: Uint8Array): 'gzip' | 'zstd' | 'zip' | 'partial' | undefined {
+  const first = prefix[0];
+  if (first === undefined) {
+    return undefined;
   }
-  if (prefix[0] === 0x28 && prefix[1] === 0xb5 && prefix[2] === 0x2f && prefix[3] === 0xfd) {
-    return 'zstd';
-  }
-  if (
-    prefix[0] !== undefined && prefix[0] >= 0x50 && prefix[0] <= 0x5f && prefix[1] === 0x2a
-    && prefix[2] === 0x4d && prefix[3] === 0x18
-  ) {
-    return 'zstd';
+  for (const { format, bytes, firstByteMask } of COMPRESSION_SIGNATURES) {
+    if ((first & firstByteMask) !== bytes[0]) {
+      continue;
+    }
+    let matched = 1;
+    while (matched < bytes.length && prefix[matched] === bytes[matched]) {
+      ++matched;
+    }
+    if (matched === bytes.length) {
+      return format;
+    }
+    if (matched === prefix.length) {
+      return 'partial';
+    }
   }
   return undefined;
+}
+
+function looksLikeText(sample: Uint8Array): boolean {
+  return !sample.some((byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 13);
+}
+
+function isZlibMethod(byte = 0): boolean {
+  return (byte & 0x0f) === 8 && (byte >> 4) <= 7;
 }
 
 function isZlibHeader(prefix: Uint8Array): boolean {
@@ -969,7 +995,6 @@ function isZlibHeader(prefix: Uint8Array): boolean {
   if (compressionMethodAndFlags === undefined || flags === undefined) {
     return false;
   }
-  return (compressionMethodAndFlags & 0x0f) === 8
-    && (compressionMethodAndFlags >> 4) <= 7
+  return isZlibMethod(compressionMethodAndFlags)
     && ((compressionMethodAndFlags << 8) | flags) % 31 === 0;
 }

@@ -51,6 +51,7 @@ import type {
   CsvParseOptions,
   CsvParserOptions,
   CsvProjectedRow,
+  CsvProjectedRowsOptions,
   CsvRawRecordBatchesOptions,
   CsvRow,
   CsvRowsOptions,
@@ -110,18 +111,23 @@ export async function parse<TColumns extends CsvColumns | undefined = undefined>
  * @returns An async generator of row batches in file order.
  * @throws {Error} During iteration when reading, parsing, or validation fails.
  */
+export function rows<TColumns extends CsvColumns>(
+  path: CsvInput,
+  options: CsvProjectedRowsOptions<TColumns>,
+): AsyncGenerator<CsvProjectedRow<TColumns>[], void>;
 export function rows<TColumns extends CsvColumns | undefined = undefined>(
   path: CsvInput,
-  options: CsvRowsOptions<TColumns> = {},
-): AsyncGenerator<CsvProjectedRow<TColumns>[], void> {
+  options?: CsvRowsOptions<TColumns>,
+): AsyncGenerator<CsvRow[], void>;
+export function rows(path: CsvInput, options: CsvRowsOptions<CsvColumns | undefined> = {}): AsyncGenerator<CsvRow[], void> {
   return iterateRows(path, snapshotCsvOptions(options));
 }
 
-export async function* iterateRows<TColumns extends CsvColumns | undefined>(
+export async function* iterateRows(
   path: CsvInput,
-  options: CsvRowsOptions<TColumns>,
+  options: CsvRowsOptions<CsvColumns | undefined>,
   probeFormat?: CsvFileProbe,
-): AsyncGenerator<CsvProjectedRow<TColumns>[], void> {
+): AsyncGenerator<CsvRow[], void> {
   const filters = toNativeFilters(options.where);
   const columns = options.columns;
   const projected = filters !== undefined || columns !== undefined;
@@ -136,16 +142,13 @@ export async function* iterateRows<TColumns extends CsvColumns | undefined>(
     const fixedColumns = normalizeFixedColumnsCount(options.fixedColumns, 'fixed column count');
     const createParser = latin1RowsParser(fixedColumns, Boolean(options.transform?.length));
     const chunks = options.limit === 0 ? [] : input.chunks();
-    yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, reusableRows, options) as AsyncGenerator<
-      CsvProjectedRow<TColumns>[],
-      void
-    >;
+    yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, reusableRows, options);
     return;
   }
   const parserOptions = toParserOptions(options, input.parserEncoding, input.delimiter);
   using parser = createPreparedParser(parserOptions, projected ? columns : undefined, filters, options.transform, 'rows');
   for await (const batch of parseFileChunks(input, parser, options.limit)) {
-    yield consumeBatchRows<TColumns>(batch, columns, projected, reusableRows);
+    yield consumeBatchRows(batch, columns, projected, reusableRows);
   }
 }
 

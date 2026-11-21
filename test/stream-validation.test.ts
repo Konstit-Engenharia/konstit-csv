@@ -195,6 +195,45 @@ test('byte streams share probing, decompression, replay and early cancellation',
   expect((await Array.fromAsync(csv.rows(borrowed(), { delimiter: 'auto' }))).flat()).toEqual([['id', 'name'], ['1', 'café']]);
 });
 
+test('automatic stream compression distinguishes printable zlib headers from plain CSV', async () => {
+  const plain = Buffer.from('H,name\n1,Ada\n');
+  const deflated = deflateSync(plain, { level: 2 });
+  expect(deflated.subarray(0, 2).toString()).toBe('x^');
+  for (const input of [plain, deflated]) {
+    for (const width of [1, input.length]) {
+      expect((await Array.fromAsync(csv.rows(bytes(input, width)))).flat()).toEqual([['H', 'name'], ['1', 'Ada']]);
+    }
+  }
+});
+
+test('automatic stream compression recognizes split Zstandard and ZIP signatures', async () => {
+  const zstd = zstdCompressSync(Buffer.from('a,b\n'));
+  const skippable = Buffer.from([0x5f, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+  for (const input of [zstd, Buffer.concat([skippable, zstd])]) {
+    expect((await Array.fromAsync(csv.rows(bytes(input)))).flat()).toEqual([['a', 'b']]);
+  }
+  await assert.rejects(csv.rows(bytes(Buffer.from([0x50, 0x4b, 5, 6]))).next(), /ZIP input requires a regular file/);
+});
+
+test('automatic stream compression yields a short plain row before pulling again', async () => {
+  for (const row of ['', 'a', 'H', 'P', 'PK', 'P*', '(']) {
+    const input = Buffer.from(`${row}\n`);
+    for (const width of [1, input.length]) {
+      let closed = false;
+      async function* source() {
+        try {
+          yield* bytes(input, width);
+          throw new Error('read past the requested row');
+        } finally {
+          closed = true;
+        }
+      }
+      expect((await Array.fromAsync(csv.rows(source(), { encoding: 'utf8', limit: 1 }))).flat()).toEqual([[row]]);
+      expect(closed).toBe(true);
+    }
+  }
+});
+
 test('compressed stream limits return before pulling more input', async () => {
   const data = Buffer.from('a,b\n'.repeat(35_000));
   for (

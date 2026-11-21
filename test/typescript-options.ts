@@ -38,6 +38,30 @@ const projectedRowsOptions = {
 
 const projectedTopLevelRows: AsyncGenerator<[string, string][], void> = csv.rows(path, projectedRowsOptions);
 void projectedTopLevelRows;
+const emptyProjection: AsyncGenerator<[][], void> = csv.rows(path, { columns: [] as const });
+void emptyProjection;
+// @ts-expect-error Strict validation requires quoted field handling, including with a definite projection.
+void csv.rows(path, { columns, strict: true, quote: false });
+
+declare const selectColumns: boolean;
+const optionalRows = csv.rows(path, { columns: selectColumns ? columns : undefined });
+const optionalOptions = selectColumns ? { columns } : {};
+const annotatedOptions: CsvRowsOptions<typeof columns> = {};
+const variableWidthRows: AsyncGenerator<string[][], void>[] = [
+  optionalRows,
+  csv.rows(path, optionalOptions),
+  csv.rows(path, annotatedOptions),
+];
+void variableWidthRows;
+// @ts-expect-error An optional projection can return a one-field row.
+const optionalTuple: AsyncGenerator<[string, string][], void> = optionalRows;
+// @ts-expect-error The options may omit columns altogether.
+const conditionalTuple: AsyncGenerator<[string, string][], void> = csv.rows(path, optionalOptions);
+// @ts-expect-error A projection type argument alone does not supply columns at runtime.
+const annotatedTuple: AsyncGenerator<[string, string][], void> = csv.rows(path, annotatedOptions);
+void optionalTuple;
+void conditionalTuple;
+void annotatedTuple;
 
 const reusableOptions = defineRowsOptions({ reuseArrays: true, columns: [0, 2] as const });
 const reusableRows: AsyncGenerator<[string, string][], void> = csv.rows(path, reusableOptions);

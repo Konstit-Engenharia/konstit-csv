@@ -319,6 +319,10 @@ delimiter. A small file can produce fewer non-empty shards than requested.
 
 Pass a file path, a Web `ReadableStream<Uint8Array>`, or an `AsyncIterable<Uint8Array>` to `csv.rows()`, `csv.batches()`, or `csv.count()`. Each operation consumes the stream once. Ending iteration early closes its iterator. Stream input supports compression signature detection and explicit streaming compression formats. ZIP reads require a seekable file path.
 
+For live sources with a known encoding, set `encoding` explicitly and use a fixed delimiter to skip the 64 KiB format probe.
+Automatic compression detection can return a plain row as soon as its bytes rule out compression.
+A printable prefix that resembles a zlib header can require up to 64 bytes or the end of the stream to resolve.
+
 ```ts
 const input = new Blob(['id,name\n1,Ada\n']).stream();
 const matches = await csv.count(input, {
@@ -399,6 +403,9 @@ for await (const batch of csv.rows('data.csv', rowOptions)) {
 
 console.log(await csv.count('data.csv', countOptions));
 ```
+
+`csv.rows()` infers a fixed-width tuple when the options guarantee a literal `columns` tuple.
+If `columns` is optional or can be `undefined`, each row is typed as `string[]`.
 
 Projection and filter indexes are integers from `0` through `2024`. A
 projection may contain at most 2024 unique columns. A filter program may contain at most 2024 predicates and 4096 total
