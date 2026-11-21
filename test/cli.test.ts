@@ -310,6 +310,23 @@ describe('csv CLI', () => {
     }
   });
 
+  test('probe rejects delimiter evidence that conflicts with a stable filename hint', async () => {
+    const path = join(temporaryDirectory, 'conflicting-hint.csv');
+    await Bun.write(path, 'a:"x,b\ny":z,c\n');
+    expectCommandError(await runCli('probe', path, '--json'), 'delimiter auto-detection is ambiguous between ",", ":"');
+    const explicit = await runCli('probe', path, '--json', '--delimiter', ':');
+    expect(explicit.exitCode).toBe(0);
+    expect(JSON.parse(explicit.stdout.toString())).toMatchObject({ delimiter: ':', firstRecordColumns: 3 });
+  });
+
+  test('probe removes a UTF-8 BOM before inspecting a quoted first field', async () => {
+    const path = join(temporaryDirectory, 'utf8-bom.csv');
+    await Bun.write(path, '\uFEFF"first\nsecond",x\r\n');
+    const result = await runCli('probe', path, '--encoding', 'utf8', '--json');
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({ delimiter: ',', lineEnding: 'CRLF', firstRecordColumns: 2 });
+  });
+
   test('probe uses the only ZIP entry or the named entry in a multi-file archive', async () => {
     const single = await runCli('probe', join(temporaryDirectory, 'input.zip'));
     expect(single.exitCode).toBe(0);

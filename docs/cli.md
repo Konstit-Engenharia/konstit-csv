@@ -126,7 +126,8 @@ up to 65,536 decompressed payload bytes before text decoding, including any byte
 `sampleReachedEof` is true when that sample covers the entire payload or selected ZIP member.
 When detection is inconclusive, `delimiter` and `delimiterSource` are null and `delimiterReason`
 contains the explanation. `firstRecordColumns` is null when the width is unknown. `zipEntry` is null
-for non-ZIP input. An inconclusive delimiter still produces a successful report. Invalid options exit
+for non-ZIP input. An inconclusive delimiter produces a successful report unless a stable filename hint conflicts with
+stronger quoting evidence. That conflict exits with code 1. Invalid options exit
 with code 2, and input errors exit with code 1 and a diagnostic on stderr.
 
 ## Count records

@@ -243,7 +243,8 @@ considers comma, tab, semicolon, pipe, colon, caret, tilde, and the at sign (`@`
 Each candidate uses its own field boundaries to identify quoted fields. Among candidates with stable positive separator counts,
 the probe prefers those that recognize more correctly quoted fields. The at sign is a fallback when other candidates have
 equal quoting evidence. File extensions such as `.csv`, `.tsv`, `.tab`, and `.psv` can resolve a choice among candidates with equal quoting evidence,
-including before a compression suffix such as `.gz`. Empty, single-column, inconsistent, and ambiguous probes fail;
+including before a compression suffix such as `.gz`. A stable filename hint that conflicts with stronger quoting evidence is ambiguous.
+Empty, single-column, inconsistent, and ambiguous probes fail;
 specify a delimiter explicitly in those cases. Omitted `delimiter` remains comma. In-memory parsing and the byte-boundary
 helpers use a fixed one-character delimiter, defaulting to comma.
 
@@ -251,7 +252,8 @@ File readers default to `encoding: 'auto'`, which uses up to the first 64 KiB of
 (including single-column files), or `delimiter: 'auto'`. When both are automatic, the reader uses the same sample for both
 decisions. It replays buffered bytes into the parser, so the file is read once.
 
-The probe honors initial UTF-8 and UTF-16LE/BE byte-order marks and removes the mark from the first field.
+The probe honors initial UTF-8 and UTF-16LE/BE byte-order marks. Parsed file, stream, and buffer APIs remove a leading UTF-8 BOM
+when using UTF-8, including when the encoding is explicit. Raw record batches preserve the original bytes.
 Without a mark, a UTF-8-compatible sample (including ASCII) selects UTF-8. Otherwise, a byte in `0x80–0x9F`
 selects Windows-1252, and other legacy samples select Latin-1. BOM-less NUL bytes and UTF-32 signatures produce errors.
 Detection is a best guess for the entire file. For example, if the sample is all ASCII and later rows use Latin-1 accents,
@@ -262,7 +264,8 @@ and `.deflate-raw` suffixes. When neither identifies compression, the reader che
 It reads `text/csv`, `text/tab-separated-values`, and `text/plain` directly, ignoring MIME parameters such as the charset.
 It also recognizes `.psv`, `.ssv`, and `.tab` when Bun reports a generic binary type.
 Pass `compression: 'none'` for known plain input with an unknown MIME type, such as an extensionless file or stdin.
-Signature and extension mismatches and corrupt compressed streams still fail. A `.deflate` file without a zlib wrapper
+Signature and extension mismatches and corrupt compressed streams still fail. Full reads reject trailing bytes outside the
+compressed stream. A `.deflate` file without a zlib wrapper
 requires explicit `compression: 'deflate-raw'`.
 
 Compressed input and automatic delimiter detection are supported by the file APIs. The byte-boundary helpers require an
@@ -305,7 +308,7 @@ Advanced applications that process an uncompressed CSV file in their own pipelin
 starting a range in the middle of a quoted record. `csv.findCsvSafeSplitOffsets()` returns record-safe starts plus the
 terminal file boundary. `csv.findCsvSafeShards()` returns the same boundaries as non-empty inclusive `{ start, end }` ranges.
 These helpers calculate offsets and ranges. For UTF-8 files, an initial BOM is skipped during boundary detection
-and remains part of the first byte range.
+and remains part of the first byte range. `csv.parse()` and `parseCsvBuffer()` remove it when parsing that range.
 
 ```ts
 const offsets = csv.findCsvSafeSplitOffsets('data.csv', 4, { delimiter: ',' });
@@ -561,6 +564,7 @@ final flag to writes. The parser owns its configuration across writes, flushes, 
 
 `NativeCsvParser` accepts native UTF-8 and Latin-1 labels. It captures `encoding`, `delimiter`, `strict`,
 `fixedColumns`, `skipRows`, and `limit` at construction. The skip and limit apply across writes and restart on `reset()`.
+`NativeCsvParser` reads the supplied bytes directly. For BOM-marked UTF-8, remove the leading BOM before the first write.
 `writeCount()` validates and counts records directly. Schema options use the physical header and row count across writes. `maxRecordBytes` applies across writes and resets with the stream. Use a fixed delimiter and dispose the parser with `close()` or `using`. Its `closed` property reports whether the native handle has been released.
 
 Switch between counting and materializing at a record boundary. A rejected switch consumes no input. Complete the record

@@ -2,6 +2,7 @@ import { stat } from 'node:fs/promises';
 import {
   compressionFromExtension,
   compressionFromPrefix,
+  delimiterAmbiguityError,
   FILE_PROBE_SIZE,
   isDelimiterCandidate,
   isZipSignature,
@@ -12,7 +13,9 @@ import {
 } from './file-stream.js';
 import {
   delimiterByte,
+  hasUtf8Bom,
   resolveInputEncoding,
+  UTF8_BOM,
 } from './normalize.js';
 import { NativeZipReader } from './zip-reader.js';
 
@@ -110,6 +113,9 @@ function inspectFormat(path: string, prefix: Uint8Array, eof: boolean, encoding:
     const decoder = resolveInputEncoding(encoding, delimiter);
     if (typeof decoder === 'string') {
       encoding = decoder;
+      if (encoding === 'utf8' && hasUtf8Bom(bytes)) {
+        bytes = bytes.subarray(UTF8_BOM.length);
+      }
     } else {
       bytes = new TextEncoder().encode(decoder.decode(prefix, { stream: !eof }));
       encoding = decoder.encoding;
@@ -150,6 +156,9 @@ function inspectDelimiter(
       break;
     }
     case 'ambiguous':
+      if (choice.conflictingHint) {
+        throw delimiterAmbiguityError(choice.candidates);
+      }
       reason = `Ambiguous between ${choice.candidates.map((c) => JSON.stringify(c)).join(' and ')}`;
       break;
   }

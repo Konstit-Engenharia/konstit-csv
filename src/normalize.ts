@@ -129,6 +129,12 @@ export function resolveInputEncoding(encoding: string = 'utf8', delimiter?: stri
   return decoder;
 }
 
+export const UTF8_BOM = [0xef, 0xbb, 0xbf] as const;
+
+export function hasUtf8Bom(bytes: Uint8Array): boolean {
+  return bytes[0] === UTF8_BOM[0] && bytes[1] === UTF8_BOM[1] && bytes[2] === UTF8_BOM[2];
+}
+
 /** Converts a complete buffer to bytes accepted by the native parser. */
 export function prepareCsvBufferInput(
   buffer: NodeJS.TypedArray | DataView,
@@ -136,7 +142,11 @@ export function prepareCsvBufferInput(
   delimiter?: string,
 ): PreparedCsvBufferInput {
   const resolved = resolveInputEncoding(encoding, delimiter);
-  if (typeof resolved === 'string') {
+  if (resolved === 'utf8') {
+    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    return { bytes: hasUtf8Bom(bytes) ? bytes.subarray(UTF8_BOM.length) : buffer, parserEncoding: resolved };
+  }
+  if (resolved === 'latin1') {
     return { bytes: buffer, parserEncoding: resolved };
   }
   return {

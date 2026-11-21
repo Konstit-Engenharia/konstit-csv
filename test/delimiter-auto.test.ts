@@ -177,6 +177,17 @@ describe('automatic delimiter detection', () => {
     ]);
   });
 
+  test('rejects a stable filename hint that conflicts with quoted fields', async () => {
+    const path = join(temporaryDirectory, 'conflicting-hint.csv');
+    await Bun.write(path, 'a:"x,b\ny":z,c\n');
+    for (const encoding of ['auto', 'utf8'] as const) {
+      const error = await rejectedError(csv.rows(path, { encoding, delimiter: 'auto' }).next());
+      expect(error.message).toContain('ambiguous between ",", ":"');
+    }
+    expect((await Array.fromAsync(csv.rows(path, { delimiter: ',' }))).flat()).toEqual([['a:"x', 'b'], ['y":z', 'c']]);
+    expect((await Array.fromAsync(csv.rows(path, { delimiter: ':' }))).flat()).toEqual([['a', 'x,b\ny', 'z,c']]);
+  });
+
   test('rejects ambiguous, empty, and single-column probes', async () => {
     expect((await rejectedError(csv.count(join(temporaryDirectory, 'tie.txt'), { delimiter: 'auto' }))).message)
       .toContain('delimiter auto-detection is ambiguous');

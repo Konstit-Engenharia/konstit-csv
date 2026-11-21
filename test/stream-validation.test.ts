@@ -224,13 +224,36 @@ test('delimiter probing interprets quotes using each candidate separator', async
   }
 });
 
+test('explicit UTF-8 skips one BOM across chunks and preserves partial signatures', async () => {
+  const cases: [Uint8Array, string[][]][] = [
+    [Buffer.from('\uFEFF"first\nsecond",x\n'), [['first\nsecond', 'x']]],
+    [Buffer.from('\uFEFF\uFEFFdata\n'), [['\uFEFFdata']]],
+    [Buffer.from('ï,data\n'), [['ï', 'data']]],
+    [Buffer.from([0xef, 0xbb, 0xbe]), [['\uFEFE']]],
+    [Buffer.from([0xef, 0xbb]), [['\uFFFD']]],
+  ];
+  for (const [input, expected,] of cases) {
+    for (const width of [1, input.byteLength]) {
+      expect((await Array.fromAsync(csv.rows(bytes(input, width), format))).flat()).toEqual(expected);
+    }
+  }
+
+  const rawOptions = { ...format, output: 'raw-records', quote: false, recordDelimiter: '\n' } as const;
+  const bom = Buffer.from('\uFEFFid,name\n');
+  const rawRows: Buffer[] = [];
+  for await (using batch of csv.batches(bytes(bom), rawOptions)) {
+    rawRows.push(Buffer.from(batch.rowBytes(0)));
+  }
+  expect(rawRows).toEqual([bom]);
+});
+
 test('automatic stream compression distinguishes printable zlib headers from plain CSV', async () => {
-  const plain = Buffer.from('H,name\n1,Ada\n');
+  const plain = Buffer.from('H,name\n1,A\vda\n');
   const deflated = deflateSync(plain, { level: 2 });
   expect(deflated.subarray(0, 2).toString()).toBe('x^');
   for (const input of [plain, deflated]) {
     for (const width of [1, input.length]) {
-      expect((await Array.fromAsync(csv.rows(bytes(input, width)))).flat()).toEqual([['H', 'name'], ['1', 'Ada']]);
+      expect((await Array.fromAsync(csv.rows(bytes(input, width)))).flat()).toEqual([['H', 'name'], ['1', 'A\vda']]);
     }
   }
 });
@@ -264,7 +287,6 @@ test('automatic stream compression yields a short plain row before pulling again
 });
 
 test('compressed stream limits return before pulling more input', async () => {
-  const data = Buffer.from('a,b\n'.repeat(35_000));
   for (
     const [compression, compress,] of [
       ['gzip', gzipSync],
@@ -275,23 +297,69 @@ test('compressed stream limits return before pulling more input', async () => {
       ['zstd', zstdCompressSync],
     ] as const
   ) {
-    let closed = false;
-    async function* source() {
-      try {
-        yield compress(data);
-        throw new Error('unexpected read after complete rows');
-      } finally {
-        closed = true;
+    for (const repeat of [1, 35_000]) {
+      let closed = false;
+      async function* source() {
+        try {
+          yield compress(Buffer.from('a,b\n'.repeat(repeat)));
+          throw new Error('unexpected read after complete rows');
+        } finally {
+          closed = true;
+        }
       }
+      expect(await csv.count(source(), { ...format, compression, limit: 1 })).toBe(1);
+      expect(closed).toBe(true);
     }
-    expect(await csv.count(source(), { ...format, compression, limit: 1 })).toBe(1);
-    expect(closed).toBe(true);
   }
   await assert.rejects(csv.count(bytes(Buffer.from('broken')), { ...format, compression: 'gzip' }));
 });
 
+test('full reads reject trailing bytes from compressed streams regardless of chunk boundaries', async () => {
+  const csvBytes = Buffer.from('id,name\n1,Ada\n');
+  const suffix = Buffer.from('extra');
+  for (
+    const [compression, compress,] of [
+      ['deflate', deflateSync],
+      ['deflate-raw', deflateRawSync],
+      ['brotli', brotliCompressSync],
+      ['zstd', zstdCompressSync],
+    ] as const
+  ) {
+    const data = compress(csvBytes);
+    const withSuffix = Buffer.concat([data, suffix]);
+    for (const width of [data.length, withSuffix.length]) {
+      await assert.rejects(
+        csv.count(bytes(withSuffix, width), { ...format, compression }),
+        /Trailing junk/,
+      );
+    }
+    const reused = new Uint8Array(1);
+    async function* borrowed() {
+      for (const byte of data) {
+        reused[0] = byte;
+        yield reused;
+      }
+    }
+    expect((await Array.fromAsync(csv.rows(borrowed(), { ...format, compression }))).flat()).toEqual([['id', 'name'], ['1', 'Ada']]);
+  }
+  const gzip = gzipSync(csvBytes);
+  await assert.rejects(
+    csv.count(bytes(Buffer.concat([gzip, Buffer.alloc(4)]), gzip.length), { ...format, compression: 'gzip' }),
+    /inflate failed/,
+  );
+  for (const [compression, compress,] of [['gzip', gzipSync], ['zstd', zstdCompressSync]] as const) {
+    const member = compress(csvBytes);
+    const concatenated = Buffer.concat([member, member]);
+    expect(await csv.count(bytes(concatenated), { ...format, compression })).toBe(4);
+    const truncated = concatenated.subarray(0, -1);
+    for (const width of [member.length, truncated.length]) {
+      await assert.rejects(csv.count(bytes(truncated, width), { ...format, compression }), /unexpected end of file/);
+    }
+  }
+});
+
 test('a failing byte source is closed and its read error reaches the caller', async () => {
-  for (const compression of ['auto', 'none'] as const) {
+  for (const compression of ['auto', 'none', 'gzip', 'zstd'] as const) {
     let closed = 0;
     const failure = new Error('read failed');
     const source = {

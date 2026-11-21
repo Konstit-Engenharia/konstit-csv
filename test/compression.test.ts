@@ -235,8 +235,10 @@ describe('compressed CSV file streams', () => {
   test('reads printable zlib-header collisions as plain CSV without hiding invalid compressed files', async () => {
     const path = join(temporaryDirectory, 'header.csv');
     for (const first of ['H,name', 'x^,name', '80,name']) {
-      await Bun.write(path, `${first}\n1,Ana\n`);
-      expect((await Array.fromAsync(csv.rows(path, { chunkSize: 1 }))).flat()).toEqual([first.split(','), ['1', 'Ana']]);
+      for (const value of ['Ana', 'A\vna']) {
+        await Bun.write(path, `${first}\n1,${value}\n`);
+        expect((await Array.fromAsync(csv.rows(path, { chunkSize: 1 }))).flat()).toEqual([first.split(','), ['1', value]]);
+      }
     }
     const invalid = join(temporaryDirectory, 'header.zlib');
     await Bun.write(invalid, 'H,name\n1,Ana\n');

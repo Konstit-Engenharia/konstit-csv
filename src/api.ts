@@ -196,7 +196,7 @@ async function* iterateBatches(path: CsvInput, options: BatchOptions): AsyncGene
     if (typeof encoding !== 'string') {
       throw new TypeError('raw-records output requires a native UTF-8 or Latin-1 encoding');
     }
-    await using input = await prepareCsvFileInput(path, { ...options, encoding });
+    await using input = await prepareCsvFileInput(path, { ...options, encoding }, 'raw-records');
     yield* parseRawRecordChunks(input, toParserOptions(options, input.parserEncoding, input.delimiter), filters);
     return;
   }

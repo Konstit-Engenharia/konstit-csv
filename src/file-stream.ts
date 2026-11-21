@@ -9,11 +9,6 @@ import { extname } from 'node:path';
 import { ReadableStream as WebReadableStream } from 'node:stream/web';
 import {
   constants,
-  createBrotliDecompress,
-  createGunzip,
-  createInflate,
-  createInflateRaw,
-  createZstdDecompress,
   inflateSync,
 } from 'node:zlib';
 import { readGzipFileChunks } from './gzip-reader.js';
@@ -24,7 +19,9 @@ import {
 } from './native.js';
 import {
   delimiterByte,
+  hasUtf8Bom,
   resolveInputEncoding,
+  UTF8_BOM,
   validateCsvDialect,
 } from './normalize.js';
 import { snapshotCsvOptions } from './options-snapshot.js';
@@ -96,7 +93,7 @@ export type CsvFileProbe = (path: string, prefix: Uint8Array, sourceEnded: boole
   skipBytes: number;
 };
 
-type FileReadMode = 'stream' | 'parse' | 'read-ahead' | 'count';
+type FileReadMode = 'stream' | 'parse' | 'read-ahead' | 'count' | 'raw-records';
 
 function usesPlainFileReadAhead(mode: FileReadMode): boolean {
   return mode === 'read-ahead' || mode === 'count';
@@ -116,6 +113,9 @@ export async function prepareCsvFileInput(
   const parserEncoding = typeof inputEncoding === 'string' ? inputEncoding : 'utf8';
   const source = (): AsyncIterable<Uint8Array> => {
     const chunks = typeof path === 'string' ? readCsvFileChunks(path, options, readMode) : readCsvByteStream(path, options);
+    if (!autoEncoding && inputEncoding === 'utf8' && readMode !== 'raw-records') {
+      return stripUtf8StreamBom(chunks);
+    }
     return typeof inputEncoding === 'string' ? chunks : transcodeCsvChunks(chunks, inputEncoding);
   };
   const configuredDelimiter = options.delimiter ?? ',';
@@ -333,67 +333,13 @@ async function* readCsvByteStream(
   }
 }
 
-// Drain each compressed chunk before pulling another. An open-ended producer can
-// wait indefinitely for its next chunk, even when a complete CSV row is ready.
-async function* decompressByteStream(
+function decompressByteStream(
   input: AsyncIterable<Uint8Array>,
   format: Bun.CompressionFormat,
   chunkSize: number,
-): AsyncGenerator<Uint8Array, void> {
-  const factories = {
-    'gzip': createGunzip,
-    'deflate': createInflate,
-    'deflate-raw': createInflateRaw,
-    'brotli': createBrotliDecompress,
-    'zstd': createZstdDecompress,
-  };
-  const decoder = factories[format]({ chunkSize: Math.max(64, Math.min(chunkSize, DEFAULT_CHUNK_SIZE)) });
-  const iterator = input[Symbol.asyncIterator]();
-  let wake: (() => void) | undefined;
-  let failure: Error | undefined;
-  decoder.on('readable', () => wake?.());
-  decoder.on('error', (error: Error) => {
-    failure = error;
-    wake?.();
-  });
-  try {
-    while (true) {
-      const next = await iterator.next();
-      let done = false;
-      const complete = (error?: Error | null) => {
-        failure ??= error ?? undefined;
-        done = true;
-        wake?.();
-      };
-      if (next.done) {
-        decoder.end(complete);
-      } else {
-        decoder.write(next.value, complete);
-      }
-      while (true) {
-        if (failure) {
-          throw failure;
-        }
-        const output: Buffer | null = decoder.read();
-        if (output !== null) {
-          yield output;
-        } else if (done) {
-          break;
-        } else {
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-          wake = undefined;
-        }
-      }
-      if (next.done) {
-        return;
-      }
-    }
-  } finally {
-    decoder.destroy();
-    await closeCsvFileIterator(iterator);
-  }
+): ReadableStream<Uint8Array> {
+  // Stream producers can reuse the chunk while the decompressor has it queued.
+  return decompressChunks(copyChunks(input), format, Math.max(64, Math.min(chunkSize, DEFAULT_CHUNK_SIZE)));
 }
 
 async function peekStreamSignature<T extends ArrayBufferLike>(
@@ -418,7 +364,7 @@ async function peekStreamSignature<T extends ArrayBufferLike>(
     const sample = prefix.subarray(0, length);
     const needsMore = compressionSignature(sample) === 'partial'
       || (length === 1 && isZlibMethod(sample[0]))
-      || (length < prefix.length && isZlibHeader(sample) && isPrintableZlibHeader(sample) && looksLikeText(sample));
+      || (length < prefix.length && isZlibHeader(sample) && isPrintableZlibHeader(sample));
     buffered.push(reusesBuffer && needsMore ? new Uint8Array(chunk) : chunk);
     if (!needsMore) {
       return sample;
@@ -487,6 +433,39 @@ async function* transcodeCsvChunks(
   const text = decoder.decode();
   if (text.length > 0) {
     yield encoder.encode(text);
+  }
+}
+
+async function* stripUtf8StreamBom(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array, void> {
+  let checked = false;
+  let matched = 0;
+  for await (const chunk of chunks) {
+    if (checked) {
+      yield chunk;
+      continue;
+    }
+    let offset = 0;
+    while (offset < chunk.length && matched < UTF8_BOM.length && chunk[offset] === UTF8_BOM[matched]) {
+      ++offset;
+      ++matched;
+    }
+    if (matched === UTF8_BOM.length) {
+      checked = true;
+      if (offset < chunk.length) {
+        yield chunk.subarray(offset);
+      }
+    } else if (offset < chunk.length) {
+      checked = true;
+      // Replay the prefix if a split signature turns out to be data.
+      const preceding = matched - offset;
+      if (preceding > 0) {
+        yield Uint8Array.from(UTF8_BOM.slice(0, preceding));
+      }
+      yield chunk;
+    }
+  }
+  if (!checked && matched > 0) {
+    yield Uint8Array.from(UTF8_BOM.slice(0, matched));
   }
 }
 
@@ -566,9 +545,9 @@ export function scanCsvFileFormat(
   ) {
     throw new Error('automatic encoding detection does not support UTF-32; transcode the input to UTF-8');
   }
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+  if (hasUtf8Bom(bytes)) {
     bomEncoding = 'utf8';
-    skipBytes = 3;
+    skipBytes = UTF8_BOM.length;
     bytes = bytes.subarray(skipBytes);
   } else if (bytes[0] === 0xff && bytes[1] === 0xfe) {
     bomEncoding = 'utf-16le';
@@ -628,18 +607,22 @@ function requireDelimiter(path: string, scores: DelimiterScores): CsvDelimiter {
         'delimiter auto-detection failed: no supported delimiter has a stable positive count across the probe rows; specify delimiter explicitly',
       );
     case 'ambiguous':
-      throw new Error(
-        `delimiter auto-detection is ambiguous between ${
-          result.candidates.map((c) => JSON.stringify(c)).join(', ')
-        }; specify delimiter explicitly`,
-      );
+      throw delimiterAmbiguityError(result.candidates);
   }
 }
 
 type DelimiterChoice =
   | { delimiter: CsvDelimiter; }
   | { reason: 'no-records' | 'no-stable-separator'; }
-  | { reason: 'ambiguous'; candidates: readonly CsvDelimiter[]; };
+  | { reason: 'ambiguous'; candidates: readonly CsvDelimiter[]; conflictingHint?: true; };
+
+export function delimiterAmbiguityError(candidates: readonly CsvDelimiter[]): Error {
+  return new Error(
+    `delimiter auto-detection is ambiguous between ${
+      candidates.map((candidate) => JSON.stringify(candidate)).join(', ')
+    }; specify delimiter explicitly`,
+  );
+}
 
 export function selectDelimiter(path: string, scores: DelimiterScores): DelimiterChoice {
   if (!scores.hasCompleteRecords) {
@@ -661,17 +644,23 @@ export function selectDelimiter(path: string, scores: DelimiterScores): Delimite
 
   const bestQuoteCount = Math.max(...stableCandidates.map((candidate) => candidate.quotedFields));
   const bestQuotedCandidates = stableCandidates.filter((candidate) => candidate.quotedFields === bestQuoteCount);
+  const extensionHint = delimiterFromExtension(path);
+  const confirmedHint = stableCandidates.find((candidate) => candidate.delimiter === extensionHint);
+  if (confirmedHint !== undefined) {
+    if (confirmedHint.quotedFields === bestQuoteCount) {
+      return { delimiter: confirmedHint.delimiter };
+    }
+    return {
+      reason: 'ambiguous',
+      candidates: [confirmedHint.delimiter, ...bestQuotedCandidates.map((candidate) => candidate.delimiter)],
+      conflictingHint: true,
+    };
+  }
   // Unquoted email addresses can give @ a stable count in a file with another separator.
   const preferredCandidates = bestQuotedCandidates.filter((candidate) => candidate.delimiter !== '@');
   if (preferredCandidates.length === 0) {
     return { delimiter: '@' };
   }
-  const extensionHint = delimiterFromExtension(path);
-  const confirmedHint = preferredCandidates.find((candidate) => candidate.delimiter === extensionHint);
-  if (confirmedHint !== undefined) {
-    return { delimiter: confirmedHint.delimiter };
-  }
-
   const maximumSeparatorCount = Math.max(...preferredCandidates.map((candidate) => candidate.separatorCount));
   const strongestCandidates = preferredCandidates.filter((candidate) => candidate.separatorCount === maximumSeparatorCount);
   if (strongestCandidates.length === 1) {
@@ -845,7 +834,7 @@ async function* readAutoDetectedCsvFileChunks(
       return;
     }
     // A Web stream can queue chunks after advancing the file iterator.
-    yield* decompressFileStream(reusesBuffer ? copyFileChunks(source) : source, compression, chunkSize);
+    yield* decompressChunks(reusesBuffer ? copyChunks(source) : source, compression, chunkSize);
   } finally {
     if (iterator !== undefined) {
       await closeCsvFileIterator(iterator);
@@ -859,10 +848,10 @@ async function* readGzipPathChunks(path: string, chunkSize: number, reuseBuffer:
     yield* readGzipFileChunks(file.fd, chunkSize, reuseBuffer);
     return;
   }
-  yield* decompressFileStream(file.createReadStream({ highWaterMark: chunkSize, autoClose: false }), 'gzip', chunkSize);
+  yield* decompressChunks(file.createReadStream({ highWaterMark: chunkSize, autoClose: false }), 'gzip', chunkSize);
 }
 
-function decompressFileStream(
+function decompressChunks(
   source: AsyncIterable<Uint8Array<ArrayBuffer>>,
   compression: Bun.CompressionFormat,
   chunkSize: number,
@@ -871,7 +860,7 @@ function decompressFileStream(
     .pipeThrough(new DecompressionStream(compression, { highWaterMark: chunkSize }));
 }
 
-async function* copyFileChunks(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array<ArrayBuffer>, void> {
+async function* copyChunks(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array<ArrayBuffer>, void> {
   for await (const chunk of chunks) {
     yield new Uint8Array(chunk);
   }
@@ -938,7 +927,7 @@ export function compressionFromPrefix(path: string | undefined, prefix: Uint8Arr
     // Plain headers such as "H,name" satisfy the two-byte zlib check.
     // Validate the deflate prefix when the source could be delimited text.
     const sample = prefix.subarray(0, 64);
-    if (isPrintableZlibHeader(sample) && (path === undefined || isPlainCsvFile(path)) && looksLikeText(sample)) {
+    if (isPrintableZlibHeader(sample) && (path === undefined || isPlainCsvFile(path))) {
       try {
         inflateSync(sample, { finishFlush: sample.length < 64 ? constants.Z_FINISH : constants.Z_SYNC_FLUSH });
       } catch (error) {
@@ -1012,10 +1001,6 @@ function compressionSignature(prefix: Uint8Array): 'gzip' | 'zstd' | 'zip' | 'pa
     }
   }
   return undefined;
-}
-
-function looksLikeText(sample: Uint8Array): boolean {
-  return !sample.some((byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 13);
 }
 
 function isZlibMethod(byte = 0): boolean {
