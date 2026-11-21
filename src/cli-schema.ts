@@ -8,6 +8,7 @@ import {
   positional,
 } from '@konstit/cli';
 import packageInfo from '../package.json';
+import { MAX_INSPECTION_SAMPLE_SIZE } from './inspect-file.js';
 import {
   normalizeColumns,
   resolveInputEncoding,
@@ -78,6 +79,7 @@ const byteSize = parsers.custom(parsers.byteSize.label, (input) => {
 });
 const positiveByteSize = parsers.refine(byteSize, (bytes) => bytes > 0, 'expected at least 1 byte');
 const chunkSize = parsers.refine(positiveByteSize, (bytes) => bytes <= 64 * 1024 * 1024, 'expected at most 64 MiB');
+const sampleSize = parsers.refine(positiveByteSize, (bytes) => bytes <= MAX_INSPECTION_SAMPLE_SIZE, 'expected at most 1 MiB');
 const inputDelimiter = parsers.regex(/^(?:auto|[\p{ASCII}--["\r\n]])$/v);
 const outputDelimiter = parsers.regex(/^[\p{ASCII}--["\r\n]]$/v);
 const columns = parsers.custom('INDEXES', (value) => {
@@ -99,13 +101,15 @@ const formatArgs = [
   }),
 ] as const;
 
+const compression = option('compression', parsers.enum(compressionFormats), {
+  valueName: 'FORMAT',
+  describe: `Input compression (default: auto). Choices: ${compressionFormats.join(', ')}`,
+});
+
 const fileArgs = [
   path,
   ...formatArgs,
-  option('compression', parsers.enum(compressionFormats), {
-    valueName: 'FORMAT',
-    describe: `Input compression (default: auto). Choices: ${compressionFormats.join(', ')}`,
-  }),
+  compression,
   option('chunk-size', chunkSize, {
     describe: 'Read 1 B through 64 MiB per chunk (default: 1MiB). Example: 256KiB',
   }),
@@ -222,9 +226,19 @@ export type CountArguments = Infer<typeof count>;
 export type LinesArguments = Infer<typeof lines>;
 
 const probe = command('probe', {
-  about: 'Inspect file size, compression, encoding, delimiter, line endings, and first record width',
-  args: [path, ...formatArgs, zipEntry, flag('json', { describe: 'Emit the inspection as one JSON object' })],
-  afterHelp: 'Samples up to 64 KiB of decompressed CSV. For a ZIP archive with multiple data files, select one with --zip-entry.',
+  about: 'Inspect CSV format and sampled record widths',
+  args: [
+    path,
+    ...formatArgs,
+    compression,
+    zipEntry,
+    option('sample-size', sampleSize, { describe: 'Sample 1 B through 1 MiB of decompressed CSV (default: 64KiB)' }),
+    flag('explain', { describe: 'Show the evidence used to choose the encoding and delimiter (default)' }),
+    flag('no-explain', { describe: 'Hide encoding and delimiter evidence' }),
+    flag('json', { describe: 'Emit the inspection as one JSON object' }),
+  ],
+  conflicts: [['explain', 'no-explain']],
+  afterHelp: 'For a ZIP archive with multiple data files, select one with --zip-entry.',
 });
 export type ProbeArguments = Infer<typeof probe>;
 

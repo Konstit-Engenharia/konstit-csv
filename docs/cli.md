@@ -70,32 +70,50 @@ bunx @konstit/csv probe data.csv
 # Line endings: LF
 # Compression: none
 # First record columns: 3
+# Sample: 34 B of decompressed data (complete)
+# Sampled records: 3
+# Sampled columns: 3
+# Encoding detail: ASCII-only sample fits UTF-8, Latin-1, and Windows-1252. Using UTF-8.
+# Delimiter detail: Stable separator counts and quoting evidence support the .csv filename hint
 ```
 
-Size is the size of the regular file on disk. The other CSV details come from a sample of up to 64 KiB
-after decompression. The probe recognizes the same stream compression signatures and filename hints as
-`--compression auto`, plus plain files and ZIP archives. It reads the only file in a ZIP automatically after
+File size is the size of the regular file on disk. By default, the probe samples up to 64 KiB after decompression
+and reports whether the sample covers the whole payload. Use `--sample-size 1MiB` for a wider sample.
+`--sample-size` accepts byte counts and size suffixes from 1 byte through 1 MiB.
+
+The probe recognizes the same stream compression signatures and filename hints as `--compression auto`,
+plus plain files and ZIP archives. It reads the only file in a ZIP automatically after
 ignoring directories and OS metadata. For archives containing multiple data files, pass `--zip-entry path/to/table.csv`.
 The report displays the selected member name as UTF-8. Its extension supplies the same delimiter hint whether the
 member was selected automatically or by name. For example, `parts.tsv` favors a tab when tabs and commas
 both occur consistently.
 
 Record endings can be LF, CRLF, CR, mixed, or absent. Newlines and separators inside quotes belong to their field.
-A complete first record with no candidate separators has one column; an empty file has zero.
+A complete first record with no candidate separators has one column. An empty file has zero.
+The sampled record count and column range cover complete logical records within the sample. They include
+blank records, which have one column, and the final record when it ends at EOF outside a quoted field.
+When unresolved separators make the record structure uncertain, the sampled statistics are unknown.
+
 An inconclusive sample reports `undetermined` for the delimiter and includes the reason. The probe
 distinguishes an empty payload, a sample with no complete non-empty record, records with no supported
 separator, inconsistent separator counts, and tied candidates. Ties list the candidate characters.
 Delimiter detection uses up to the first 128 complete non-empty records in the sample.
 
-Pass `--delimiter` or `--encoding` independently. Both accept the same values and aliases as `count`
-and `lines`, and both default to `auto`. The report marks each override as `(explicit)`. Passing `auto`
-requests inference.
-In this example, the probe decodes the sample as UTF-16LE and counts semicolons outside quotes to
-measure the first record's width.
+Pass `--delimiter`, `--encoding`, or `--compression` to override detection. Each accepts the same values
+as `count` and `lines` and defaults to `auto`. The report marks each override as `(explicit)`. With
+`--compression zip`, the probe selects the only eligible archive member by default. For a ZIP with
+multiple data files, pass `--zip-entry` to choose one.
 
 ```sh
 bunx @konstit/csv probe parts.txt --encoding utf-16le --delimiter ';'
+bunx @konstit/csv probe mislabeled.zst --compression gzip
+bunx @konstit/csv probe wide.csv --sample-size 1MiB
 ```
+
+The report includes encoding and delimiter evidence, including byte-order marks, ASCII-only samples,
+filename hints, and ambiguous separators. JSON reports include this evidence in an `explanation` object
+with `encoding` and `delimiter` messages. Use `--no-explain` to hide detection evidence. Undetermined
+delimiters still include the reason.
 
 `--json` prints one JSON object followed by a newline. For example, probing a file containing
 `id;qty\n1;4\n` produces the following fields (shown indented).
@@ -110,22 +128,32 @@ bunx @konstit/csv probe parts.txt --delimiter ';' --json
   "sampleBytes": 11,
   "sampleReachedEof": true,
   "compression": "none",
+  "compressionSource": "inferred",
   "zipEntry": null,
   "encoding": "utf8",
   "encodingSource": "inferred",
   "delimiter": ";",
   "delimiterSource": "explicit",
   "delimiterReason": null,
+  "lineEnding": "LF",
   "firstRecordColumns": 2,
-  "lineEnding": "LF"
+  "sampledRecords": 2,
+  "minRecordColumns": 2,
+  "maxRecordColumns": 2,
+  "explanation": {
+    "encoding": "ASCII-only sample fits UTF-8, Latin-1, and Windows-1252. Using UTF-8.",
+    "delimiter": "Set by --delimiter"
+  }
 }
 ```
 
 `fileSizeBytes` counts bytes on disk, including the entire archive for ZIP input. `sampleBytes` counts
-up to 65,536 decompressed payload bytes before text decoding, including any byte-order mark.
+decompressed payload bytes up to the configured sample size before text decoding, including any byte-order mark.
 `sampleReachedEof` is true when that sample covers the entire payload or selected ZIP member.
 When detection is inconclusive, `delimiter` and `delimiterSource` are null and `delimiterReason`
-contains the explanation. `firstRecordColumns` is null when the width is unknown. `zipEntry` is null
+contains the explanation. `sampledRecords` is null if the sampled record structure is uncertain.
+`minRecordColumns` and `maxRecordColumns` are null if the widths are uncertain or the sample has no
+complete records. `firstRecordColumns` is null when the width is unknown. `zipEntry` is null
 for non-ZIP input. An inconclusive delimiter produces a successful report unless a stable filename hint conflicts with
 stronger quoting evidence. That conflict exits with code 1. Invalid options exit
 with code 2, and input errors exit with code 1 and a diagnostic on stderr.

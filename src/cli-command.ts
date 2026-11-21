@@ -71,7 +71,14 @@ async function runCompletion(shell: CompletionShell, output: CliOutput): Promise
 
 async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number> {
   try {
-    const result = await inspectCsvFile(args.path, { zipEntry: args['zip-entry'], encoding: args.encoding, delimiter: args.delimiter });
+    const result = await inspectCsvFile(args.path, {
+      zipEntry: args['zip-entry'],
+      encoding: args.encoding,
+      delimiter: args.delimiter,
+      compression: args.compression,
+      sampleSize: args['sample-size'],
+      explain: !args['no-explain'],
+    });
     if (args.json) {
       output.log(JSON.stringify(result));
       return 0;
@@ -83,14 +90,25 @@ async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number
         result.delimiterSource === 'explicit' ? ' (explicit)' : ''
       }`,
       `Line endings: ${result.lineEnding}`,
-      `Compression: ${result.compression}`,
+      `Compression: ${result.compression}${result.compressionSource === 'explicit' ? ' (explicit)' : ''}`,
       `First record columns: ${String(result.firstRecordColumns ?? 'unknown')}`,
+      `Sample: ${formatBytes(result.sampleBytes)} of decompressed data (${result.sampleReachedEof ? 'complete' : 'partial'})`,
+      `Sampled records: ${String(result.sampledRecords ?? 'unknown')}`,
     ];
+    if (result.minRecordColumns !== null && result.maxRecordColumns !== null) {
+      const min = String(result.minRecordColumns);
+      const max = String(result.maxRecordColumns);
+      lines.push(`Sampled columns: ${min === max ? min : `${min}–${max}`}`);
+    }
     if (result.zipEntry !== null) {
       lines.push(`ZIP entry: ${JSON.stringify(result.zipEntry)}`);
     }
-    if (result.delimiterReason !== null) {
-      lines.push(`Delimiter detail: ${result.delimiterReason}`);
+    if (result.explanation !== undefined) {
+      lines.push(`Encoding detail: ${result.explanation.encoding}`);
+    }
+    const delimiterDetail = result.delimiterReason ?? result.explanation?.delimiter;
+    if (delimiterDetail !== undefined) {
+      lines.push(`Delimiter detail: ${delimiterDetail}`);
     }
     output.log(lines.join('\n'));
     return 0;

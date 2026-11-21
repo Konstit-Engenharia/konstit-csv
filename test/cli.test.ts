@@ -269,7 +269,11 @@ describe('csv CLI', () => {
     expect(result.stdout.toString()).toBe(
       `File size: ${
         String(compressed.length)
-      } B\nEncoding: utf-16le\nDelimiter: "\\t"\nLine endings: CRLF\nCompression: gzip\nFirst record columns: 3\n`,
+      } B\nEncoding: utf-16le\nDelimiter: "\\t"\nLine endings: CRLF\nCompression: gzip\nFirst record columns: 3\nSample: ${
+        String(payload.length)
+      } B of decompressed data (complete)\nSampled records: 2\nSampled columns: 3\n`
+        + 'Encoding detail: Identified by a byte-order mark (BOM)\n'
+        + 'Delimiter detail: Separator count is consistent across the records used for detection\n',
     );
     const json = await runCli('probe', path, '--json');
     expect(json.exitCode).toBe(0);
@@ -285,8 +289,16 @@ describe('csv CLI', () => {
       delimiterReason: null,
       lineEnding: 'CRLF',
       compression: 'gzip',
+      compressionSource: 'inferred',
       zipEntry: null,
       firstRecordColumns: 3,
+      sampledRecords: 2,
+      minRecordColumns: 3,
+      maxRecordColumns: 3,
+      explanation: {
+        encoding: 'Identified by a byte-order mark (BOM)',
+        delimiter: 'Separator count is consistent across the records used for detection',
+      },
     });
   });
 
@@ -443,8 +455,129 @@ describe('csv CLI', () => {
         sampleBytes: 65536,
         sampleReachedEof: suffix === '',
         firstRecordColumns: suffix === '' ? 2 : null,
+        sampledRecords: suffix === '' ? 1 : null,
       });
     }
+  });
+
+  test('probe can override the compression of mislabeled files and select ZIP entries', async () => {
+    const path = join(temporaryDirectory, 'mislabeled.zst');
+    await Bun.write(path, Bun.gzipSync('id,name\n1,Ada\n'));
+    expectCommandError(await runCli('probe', path), 'compression auto-detection mismatch');
+    const gzip = await runCli('probe', path, '--compression', 'gzip');
+    expect(gzip.exitCode).toBe(0);
+    expect(gzip.stdout.toString()).toContain('Compression: gzip (explicit)');
+    await Bun.write(path, 'id,name\n1,Ada\n');
+    const plain = await runCli('probe', path, '--compression', 'none', '--json');
+    expect(plain.exitCode).toBe(0);
+    expect(JSON.parse(plain.stdout.toString())).toMatchObject({ compression: 'none', compressionSource: 'explicit', sampledRecords: 2 });
+
+    const archive = join(temporaryDirectory, 'input.zip');
+    for (const entry of [[], ['--zip-entry', 'nested/input.csv']]) {
+      const zip = await runCli('probe', archive, '--compression', 'zip', '--json', ...entry);
+      expect(zip.exitCode).toBe(0);
+      expect(JSON.parse(zip.stdout.toString())).toMatchObject({
+        compression: 'zip',
+        compressionSource: 'explicit',
+        zipEntry: 'nested/input.csv',
+      });
+    }
+    expectCommandError(await runCli('probe', archive, '--compression', 'none', '--zip-entry', '*'), '--zip-entry requires a ZIP archive');
+    expectUsageError(await runCli('probe', path, '--compression', 'invalid'), 'invalid value', 'probe');
+  });
+
+  test('probe can enlarge a sample of plain, gzip, or ZIP input and validates the sample size', async () => {
+    const payload = Buffer.from(`${'a'.repeat(70_000)},b\n1,2\n`);
+    const inputs = [
+      ['wide.csv', payload],
+      ['wide.csv.gz', Bun.gzipSync(payload)],
+      ['wide.zip', createZip([{ data: payload, method: 8, name: 'wide.csv' }])],
+    ] as const;
+    for (const [name, contents,] of inputs) {
+      const path = join(temporaryDirectory, name);
+      await Bun.write(path, contents);
+      const small = await runCli('probe', path);
+      expect(small.stdout.toString()).toContain('Sample: 64 KiB of decompressed data (partial)');
+      expect(small.stdout.toString()).toContain('First record columns: unknown');
+      const large = await runCli('probe', path, '--sample-size', '1MiB', '--json');
+      expect(large.exitCode).toBe(0);
+      expect(JSON.parse(large.stdout.toString())).toMatchObject({
+        sampleBytes: payload.length,
+        sampleReachedEof: true,
+        firstRecordColumns: 2,
+        sampledRecords: 2,
+      });
+      const tiny = await runCli('probe', path, '--sample-size', '1', '--json');
+      expect(tiny.exitCode).toBe(0);
+      expect(JSON.parse(tiny.stdout.toString())).toMatchObject({ sampleBytes: 1, sampleReachedEof: false, sampledRecords: 0 });
+    }
+    const path = join(temporaryDirectory, 'wide.csv');
+    expectUsageError(
+      await runCli('probe', path, '--sample-size', '0'),
+      'invalid value \'0\' for \'--sample-size\': expected at least 1 byte',
+      'probe',
+    );
+    expectUsageError(
+      await runCli('probe', path, '--sample-size', '2MiB'),
+      'invalid value \'2MiB\' for \'--sample-size\': expected at most 1 MiB',
+      'probe',
+    );
+  });
+
+  test('probe explains ASCII encoding, byte-order marks, extension hints, ties, and explicit choices', async () => {
+    const tsv = join(temporaryDirectory, 'explain.tsv');
+    const ambiguous = join(temporaryDirectory, 'explain.txt');
+    const input = 'a\tb,c\n1\t2,3\n';
+    await Bun.write(tsv, input);
+    await Bun.write(ambiguous, `\uFEFF${input}`);
+    const explained = await runCli('probe', tsv);
+    expect(explained.exitCode).toBe(0);
+    expect(explained.stdout.toString()).toContain('Encoding detail: ASCII-only sample fits UTF-8, Latin-1, and Windows-1252');
+    expect(explained.stdout.toString()).toContain('Delimiter detail: The .tsv filename hint resolved a tie');
+    const tied = await runCli('probe', ambiguous, '--json');
+    expect(tied.exitCode).toBe(0);
+    expect(JSON.parse(tied.stdout.toString())).toMatchObject({
+      explanation: { encoding: 'Identified by a byte-order mark (BOM)', delimiter: 'Ambiguous between "," and "\\t"' },
+      sampledRecords: null,
+      minRecordColumns: null,
+      maxRecordColumns: null,
+    });
+    const explicit = await runCli('probe', tsv, '--encoding', 'utf8', '--delimiter', ',', '--explain', '--json');
+    expect(JSON.parse(explicit.stdout.toString())).toMatchObject({
+      explanation: { encoding: 'Set by --encoding', delimiter: 'Set by --delimiter' },
+    });
+
+    const compact = await runCli('probe', tsv, '--no-explain');
+    expect(compact.exitCode).toBe(0);
+    expect(compact.stdout.toString()).not.toContain(' detail:');
+    const compactJson = await runCli('probe', ambiguous, '--no-explain', '--json');
+    expect(compactJson.exitCode).toBe(0);
+    const report = JSON.parse(compactJson.stdout.toString());
+    expect(report).not.toHaveProperty('explanation');
+    expect(report).toHaveProperty('delimiterReason', 'Ambiguous between "," and "\\t"');
+  });
+
+  test('probe profiles complete logical records, including width changes beyond the inference rows', async () => {
+    const path = join(temporaryDirectory, 'ragged.csv');
+    await Bun.write(path, 'id,name\r\n1,"x\nx"\r\n\r\n3,a,b');
+    const complete = await runCli('probe', path, '--delimiter', ',', '--json');
+    expect(JSON.parse(complete.stdout.toString())).toMatchObject({
+      sampledRecords: 4,
+      minRecordColumns: 1,
+      maxRecordColumns: 3,
+      firstRecordColumns: 2,
+    });
+    const partial = await runCli('probe', path, '--delimiter', ',', '--sample-size', '22', '--json');
+    expect(JSON.parse(partial.stdout.toString())).toMatchObject({
+      sampleReachedEof: false,
+      sampledRecords: 3,
+      minRecordColumns: 1,
+      maxRecordColumns: 2,
+    });
+    await Bun.write(path, `${'a,b\n'.repeat(128)}c\n`);
+    const inferred = await runCli('probe', path);
+    expect(inferred.exitCode).toBe(0);
+    expect(inferred.stdout.toString()).toContain('Sampled records: 129\nSampled columns: 1–2');
   });
 
   test('probe accepts one file path and provides command help', async () => {

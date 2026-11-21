@@ -525,6 +525,7 @@ export const probeCsvFileFormat: CsvFileProbe = (path, prefix, sourceEnded, deli
 interface CsvFormatSample {
   bytes: Uint8Array;
   encoding: ReturnType<CsvFileProbe>['encoding'];
+  hasBom: boolean;
   skipBytes: number;
   scores?: DelimiterScores;
 }
@@ -556,7 +557,7 @@ export function scanCsvFileFormat(
   }
   if (bomEncoding !== undefined) {
     if (!scoreDelimiters) {
-      return { bytes, encoding: bomEncoding, skipBytes };
+      return { bytes, encoding: bomEncoding, hasBom: true, skipBytes };
     }
     if (bomEncoding !== 'utf8') {
       // Score whole UTF-16 characters. The replay decoder consumes the original BOM.
@@ -578,8 +579,9 @@ export function scanCsvFileFormat(
   if (encoding === undefined) {
     throw new Error('NUL in encoding probe: specify the encoding explicitly');
   }
+  const hasBom = bomEncoding !== undefined;
   if (customDialect) {
-    return { bytes, encoding, skipBytes, scores: scanDelimiterScores(bytes, sourceEnded, dialect) };
+    return { bytes, encoding, hasBom, skipBytes, scores: scanDelimiterScores(bytes, sourceEnded, dialect) };
   }
   const scores = counts === undefined ? undefined : {
     stableCounts: counts.subarray(0, candidateCount),
@@ -587,7 +589,7 @@ export function scanCsvFileFormat(
     hasCompleteRecords: (counts[2 * candidateCount] ?? 0) > 0,
     hasSeparator: counts[2 * candidateCount + 1] === 1,
   };
-  return { bytes, encoding, skipBytes, scores };
+  return { bytes, encoding, hasBom, skipBytes, scores };
 }
 
 function requireDelimiter(path: string, scores: DelimiterScores): CsvDelimiter {
@@ -612,7 +614,7 @@ function requireDelimiter(path: string, scores: DelimiterScores): CsvDelimiter {
 }
 
 type DelimiterChoice =
-  | { delimiter: CsvDelimiter; }
+  | { delimiter: CsvDelimiter; extensionHint?: string; extensionBrokeTie?: true; }
   | { reason: 'no-records' | 'no-stable-separator'; }
   | { reason: 'ambiguous'; candidates: readonly CsvDelimiter[]; conflictingHint?: true; };
 
@@ -644,11 +646,16 @@ export function selectDelimiter(path: string, scores: DelimiterScores): Delimite
 
   const bestQuoteCount = Math.max(...stableCandidates.map((candidate) => candidate.quotedFields));
   const bestQuotedCandidates = stableCandidates.filter((candidate) => candidate.quotedFields === bestQuoteCount);
-  const extensionHint = delimiterFromExtension(path);
+  const extension = extname(stripCompressionExtension(path.toLowerCase()));
+  const extensionHint = delimiterFromExtension(extension);
   const confirmedHint = stableCandidates.find((candidate) => candidate.delimiter === extensionHint);
   if (confirmedHint !== undefined) {
     if (confirmedHint.quotedFields === bestQuoteCount) {
-      return { delimiter: confirmedHint.delimiter };
+      return {
+        delimiter: confirmedHint.delimiter,
+        extensionHint: extension,
+        ...(bestQuotedCandidates.length > 1 ? { extensionBrokeTie: true } : {}),
+      };
     }
     return {
       reason: 'ambiguous',
@@ -745,8 +752,7 @@ export function isDelimiterCandidate(byte: number | undefined): boolean {
   return DELIMITER_CANDIDATES.some((candidate) => candidate.byte === byte);
 }
 
-function delimiterFromExtension(path: string): CsvDelimiter | undefined {
-  const extension = extname(stripCompressionExtension(path.toLowerCase()));
+function delimiterFromExtension(extension: string): CsvDelimiter | undefined {
   switch (extension) {
     case '.csv':
       return ',';

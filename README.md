@@ -245,8 +245,9 @@ bunx @konstit/csv lines data.csv --json --skip-rows 1 --limit 2
 ```
 
 The CLI detects input encoding and delimiter by default. `probe --json` reports the file size in bytes,
-how much of the decompressed payload it inspected, and whether it reached the end. Use `--delimiter` or
-`--encoding` to inspect a known format. Without `--json`, `lines` writes normalized UTF-8 CSV.
+how much of the decompressed payload it inspected, the sampled column range, and the detection evidence.
+Use `--sample-size` to inspect a larger prefix, or `--compression`, `--delimiter`, and `--encoding` to
+inspect a known format. Without `--json`, `lines` writes normalized UTF-8 CSV.
 `count` and `lines` support column filters; `lines` also supports
 column selection. Use `bunx @konstit/csv lines --help` or read the
 [CLI guide](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/cli.md) for flags and output behavior.
