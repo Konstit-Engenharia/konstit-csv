@@ -98,10 +98,38 @@ Select an archive file with --zip-entry <path>.
 $ csv probe tables.zip --zip-entry reports/june.csv
 ```
 
-When selection or inspection fails after the directory is read, the text tree is written to stderr and the command exits with code 1. With `--json`,
-stdout contains a JSON object with `fileSizeBytes`, `compression`, `zipEntries`, and `error` when the
-archive directory could be listed. Successful JSON reports for ZIPs with multiple entries or directories
-include `zipEntries`, an array of member paths in central-directory order, decoded as UTF-8. Directory paths end in `/`.
+A successful explicit `--zip-entry` reports the selected file. Use `probe` without `--zip-entry` to see the
+archive tree. When entry selection fails, the command exits with code 1, prints the available tree to
+stdout, and writes the error message to stderr.
+With `--json`, archive listings include `zipEntries`, an array of member paths in central-directory order,
+decoded as UTF-8. Directory paths end in `/`. Selection errors also include an `error` field.
+
+The tree expands nested `.zip` files under their member names, up to 32 levels inside the outer archive.
+The probe reads them one at a time through temporary storage and reports any unreadable nested archive
+under its name. JSON reports add `zipArchives` with each nested archive's `path`, `zipEntries`, and any
+further `zipArchives`. An unreadable member or one beyond the nesting limit has an `error` field.
+Use `/` in `--zip-entry` to cross into a nested ZIP and `!/` to mark a boundary explicitly.
+At each level, the probe checks for an exact member name first. Then it looks for a ZIP member followed
+by `!/` or `/`, preferring an explicit boundary and then the longest matching member name. Reports
+use `!/` to show the actual archive boundaries in `zipEntry`.
+
+```sh
+csv probe tables.zip --zip-entry 'imports.zip/Delimitado/LOG_BAIRRO.TXT'
+csv probe tables.zip --zip-entry 'imports.zip!/reports.zip/june.csv'
+```
+
+Pass a quoted [Bun glob](https://bun.com/docs/runtime/glob) to match file paths or nested ZIP names.
+Use `!/` after a ZIP name pattern to mark its boundary, or `/` when the pattern ends in `.zip`.
+Exact member names take priority. A bare `*` uses automatic single-file selection. A glob must
+match one file across the selected archives for the probe to succeed. When several files match,
+the command exits with code 1 and lists their full paths. With `--json`, the error report includes a
+`candidates` array.
+
+```sh
+csv probe tables.zip --zip-entry '**/june.csv'
+csv probe tables.zip --zip-entry 'imports.zip!/**/LOG_BAIRRO.TXT'
+csv probe tables.zip --zip-entry 'imports-*.zip/Delimitado/LOG_BAIRRO.TXT'
+```
 
 The report displays the selected member name as UTF-8. Its extension supplies the same delimiter hint whether the
 member was selected automatically or by name. For example, `parts.tsv` favors a tab when tabs and commas

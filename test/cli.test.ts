@@ -357,8 +357,8 @@ describe('csv CLI', () => {
     const tree = 'ZIP archive entries:\n  empty/\n  tables/\n    2025/\n      data.csv\n    2026/\n      data.psv';
     for (const [args, message,] of [[[], 'exactly one file'], [['--zip-entry', 'missing.csv'], 'was not found']] as const) {
       const result = await runCli('probe', path, ...args);
-      expectCommandError(result, message);
-      expect(result.stderr.toString()).toContain(`${tree}\nSelect an archive file with --zip-entry <path>.`);
+      expectCommandError(result, message, 'ZIP archive entries:');
+      expect(result.stdout.toString()).toContain(`${tree}\nSelect an archive file with --zip-entry <path>.`);
     }
 
     const unselected = await runCli('probe', path, '--json');
@@ -373,14 +373,15 @@ describe('csv CLI', () => {
     expect(chosen.exitCode).toBe(0);
     expect(chosen.stdout.toString()).toContain('Delimiter: "|"\nLine endings: CR\nCompression: zip\nFirst record columns: 2');
     expect(chosen.stdout.toString()).toContain('Encoding detail: Sample is invalid UTF-8 and contains no bytes in the range 0x80–0x9F');
-    expect(chosen.stdout.toString()).toContain(tree);
+    expect(chosen.stdout.toString()).not.toContain('ZIP archive entries:');
     const chosenJson = await runCli('probe', path, '--zip-entry', 'tables/2025/data.csv', '--json');
     expect(chosenJson.exitCode).toBe(0);
-    expect(JSON.parse(chosenJson.stdout.toString())).toMatchObject({
-      zipEntries: entries,
+    const report = JSON.parse(chosenJson.stdout.toString());
+    expect(report).toMatchObject({
       zipEntry: 'tables/2025/data.csv',
       explanation: { encoding: 'Sample bytes are consistent with UTF-8' },
     });
+    expect(report).not.toHaveProperty('zipEntries');
   });
 
   test('probe escapes control characters when listing ZIP names and shows directory-only archives', async () => {
@@ -388,11 +389,266 @@ describe('csv CLI', () => {
     const directory = 'parts/\n\u001b[31m\u009b/';
     await Bun.write(path, createZip([{ data: Buffer.alloc(0), method: 0, name: directory }]));
     const result = await runCli('probe', path);
-    expectCommandError(result, 'exactly one file');
-    expect(result.stderr.toString()).toContain('ZIP archive entries:\n  parts/\n    "\\n\\u001b[31m\\u{9b}/"');
-    expect(result.stderr.toString()).not.toContain('\u001b[31m');
-    expect(result.stderr.toString()).not.toContain('\u009b');
-    expect(result.stderr.toString()).not.toContain('Select an archive file');
+    expectCommandError(result, 'exactly one file', 'ZIP archive entries:');
+    expect(result.stdout.toString()).toContain('ZIP archive entries:\n  parts/\n    "\\n\\u001b[31m\\u{9b}/"');
+    expect(result.stdout.toString()).not.toContain('\u001b[31m');
+    expect(result.stdout.toString()).not.toContain('\u009b');
+    expect(result.stdout.toString()).not.toContain('Select an archive file');
+  });
+
+  test('probe shows nested ZIP trees in text and JSON, including damaged and empty archives', async () => {
+    const path = join(temporaryDirectory, 'nested-trees.zip');
+    const rows = Buffer.from('id,name\n1,Ada\n');
+    const inner = createZip([
+      { data: rows, method: 0, name: 'batch/data.csv' },
+      { data: createZip([{ data: rows, method: 0, name: 'deep.csv' }]), method: 0, name: 'more.zip' },
+      { data: createZip([]), method: 0, name: 'empty.zip' },
+    ]);
+    await Bun.write(
+      path,
+      createZip([
+        { data: inner, method: 8, name: 'uploads/first.ZIP' },
+        { data: Buffer.from('invalid'), method: 0, name: 'bad.zip' },
+        { data: rows, method: 0, name: 'root.csv' },
+      ]),
+    );
+    const output = await runCli('probe', path);
+    expectCommandError(output, 'exactly one file', 'ZIP archive entries:');
+    expect(output.stdout.toString()).toContain(
+      'ZIP archive entries:\n  bad.zip\n    (native ZIP reader failed: ZIP file is too small)\n  root.csv\n  uploads/\n'
+        + '    first.ZIP\n      batch/\n        data.csv\n      empty.zip\n        (empty archive)\n      more.zip\n        deep.csv\n',
+    );
+    expect(output.stdout.toString()).toContain('Use --zip-entry <archive.zip>/<path>');
+
+    const inventory = await runCli('probe', path, '--json');
+    expect(inventory.exitCode).toBe(1);
+    expect(JSON.parse(inventory.stdout.toString())).toMatchObject({
+      zipEntries: ['uploads/first.ZIP', 'bad.zip', 'root.csv'],
+      zipArchives: [
+        {
+          path: 'uploads/first.ZIP',
+          zipEntries: ['batch/data.csv', 'more.zip', 'empty.zip'],
+          zipArchives: [{ path: 'more.zip', zipEntries: ['deep.csv'] }, { path: 'empty.zip', zipEntries: [] }],
+        },
+        { path: 'bad.zip', error: expect.stringContaining('ZIP file is too small') },
+      ],
+    });
+
+    const deepEntry = 'uploads/first.ZIP!/more.zip!/deep.csv';
+    for (const entry of [deepEntry, 'uploads/first.ZIP/more.zip/deep.csv', 'uploads/first.ZIP/more.zip!/deep.csv']) {
+      const deep = await runCli('probe', path, '--zip-entry', entry, '--sample-size', '8', '--json');
+      expect(deep.exitCode).toBe(0);
+      const report = JSON.parse(deep.stdout.toString());
+      expect(report).toMatchObject({
+        zipEntry: deepEntry,
+        sampleBytes: 8,
+        sampleReachedEof: false,
+        firstRecordColumns: 2,
+        delimiter: ',',
+      });
+      expect(report).not.toHaveProperty('zipEntries');
+      expect(report).not.toHaveProperty('zipArchives');
+    }
+    const container = await runCli('probe', path, '--zip-entry', 'uploads/first.ZIP');
+    expectCommandError(container, 'Selected entry is a nested ZIP archive', 'ZIP archive entries:');
+    for (const entry of ['uploads/first.ZIP/missing.csv', 'missing.zip/rows.csv']) {
+      const missing = await runCli('probe', path, '--zip-entry', entry);
+      expectCommandError(missing, 'requested ZIP entry was not found', 'ZIP archive entries:');
+      expect(missing.stdout.toString()).toContain('first.ZIP');
+    }
+    const damaged = await runCli('probe', path, '--zip-entry', 'bad.zip!/rows.csv');
+    expectCommandError(damaged, 'Cannot open nested ZIP "bad.zip"', 'ZIP archive entries:');
+  });
+
+  test('probe preserves literal ZIP member names with the nested separator', async () => {
+    const path = join(temporaryDirectory, 'literal-nested-path.zip');
+    const literal = 'parts.zip!/table.psv';
+    await Bun.write(
+      path,
+      createZip([
+        {
+          name: 'parts.zip',
+          data: createZip([{ name: 'table.psv', method: 0, data: Buffer.from('a|b,c\n1|2,3\n') }]),
+          method: 8,
+        },
+        { name: literal, data: Buffer.from('a;b;c\n1;2;3\n'), method: 0 },
+      ]),
+    );
+    for (const [entry, delimiter, columns,] of [[literal, ';', 3], ['parts.zip!/*', '|', 2]] as const) {
+      const result = await runCli('probe', path, '--zip-entry', entry, '--json');
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout.toString())).toMatchObject({
+        zipEntry: literal,
+        delimiter,
+        firstRecordColumns: columns,
+      });
+    }
+  });
+
+  test('probe checks literal member paths first and lets explicit ZIP boundaries disambiguate', async () => {
+    const path = join(temporaryDirectory, 'ambiguous-zip-path.zip');
+    const bundle = createZip([
+      { name: 'rows.csv', data: Buffer.from('a,b\n1,2\n'), method: 0 },
+      {
+        name: 'reports.zip',
+        data: createZip([{ name: 'table.psv', data: Buffer.from('a|b|c\n1|2|3\n'), method: 0 }]),
+        method: 0,
+      },
+    ]);
+    await Bun.write(
+      path,
+      createZip([
+        { name: 'bundle.zip', data: bundle, method: 0 },
+        { name: 'bundle.zip/rows.csv', data: Buffer.from('a;b;c\n1;2;3\n'), method: 0 },
+        {
+          name: 'bundle.zip/reports.zip',
+          data: createZip([{ name: 'table.psv', data: Buffer.from('a|b\n1|2\n'), method: 0 }]),
+          method: 0,
+        },
+      ]),
+    );
+    for (
+      const [entry, selected, columns,] of [
+        ['bundle.zip/rows.csv', 'bundle.zip/rows.csv', 3],
+        ['bundle.zip!/rows.csv', 'bundle.zip!/rows.csv', 2],
+        ['bundle.zip/reports.zip/table.psv', 'bundle.zip/reports.zip!/table.psv', 2],
+        ['bundle.zip!/reports.zip/table.psv', 'bundle.zip!/reports.zip!/table.psv', 3],
+      ] as const
+    ) {
+      const result = await runCli('probe', path, '--zip-entry', entry, '--json');
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout.toString())).toMatchObject({ zipEntry: selected, firstRecordColumns: columns });
+    }
+  });
+
+  test('probe matches ZIP member globs after exact names and skips directory entries', async () => {
+    const path = join(temporaryDirectory, 'glob-members.zip');
+    await Bun.write(
+      path,
+      createZip([
+        { name: 'reports/price[1].csv', data: Buffer.from('a;b;c\n1;2;3\n'), method: 0 },
+        { name: 'reports/price1.csv', data: Buffer.from('a,b\n1,2\n'), method: 0 },
+        { name: 'single/rows.csv', data: Buffer.from('a,b\n1,2\n'), method: 0 },
+        { name: 'single/empty/', data: Buffer.alloc(0), method: 0 },
+      ]),
+    );
+    for (
+      const [entry, selected, columns,] of [
+        ['reports/price[1].csv', 'reports/price[1].csv', 3],
+        ['**/price[01].csv', 'reports/price1.csv', 2],
+        ['single/**', 'single/rows.csv', 2],
+      ] as const
+    ) {
+      const result = await runCli('probe', path, '--zip-entry', entry, '--json');
+      expect(result.exitCode).toBe(0);
+      const report = JSON.parse(result.stdout.toString());
+      expect(report).toMatchObject({ zipEntry: selected, firstRecordColumns: columns });
+      expect(report).not.toHaveProperty('zipEntries');
+    }
+    expectCommandError(
+      await runCli('probe', path, '--zip-entry', '**/*.tsv'),
+      'ZIP entry glob did not match any files',
+      'ZIP archive entries:',
+    );
+    expectCommandError(await runCli('probe', path, '--zip-entry', '*'), 'requires exactly one file', 'ZIP archive entries:');
+  });
+
+  test('probe matches globs inside nested ZIPs and reports qualified candidates for ambiguous patterns', async () => {
+    const path = join(temporaryDirectory, 'nested-glob-members.zip');
+    const data = Buffer.from('a;b\n1;2\n');
+    const archive = createZip([
+      { name: 'Delimitado/LOG_CEP.TXT', data, method: 0 },
+      { name: 'Delimitado/LOG_BAIRRO.TXT', data, method: 0 },
+      { name: 'ignore.TXT/', data: Buffer.alloc(0), method: 0 },
+    ]);
+    await Bun.write(path, createZip([{ name: 'imports.zip', data: archive, method: 8 }]));
+    for (const separator of ['/', '!/']) {
+      const selected = await runCli('probe', path, '--zip-entry', `imports.zip${separator}**/LOG_BAIRRO.TXT`, '--json');
+      expect(selected.exitCode).toBe(0);
+      expect(JSON.parse(selected.stdout.toString())).toMatchObject({
+        zipEntry: 'imports.zip!/Delimitado/LOG_BAIRRO.TXT',
+        delimiter: ';',
+      });
+    }
+    const candidates = ['imports.zip!/Delimitado/LOG_BAIRRO.TXT', 'imports.zip!/Delimitado/LOG_CEP.TXT'];
+    const ambiguous = await runCli('probe', path, '--zip-entry', 'imports.zip!/**/*.TXT');
+    expectCommandError(ambiguous, 'ZIP entry glob matches 2 files');
+    expect(ambiguous.stderr.toString()).toContain(`Matching ZIP entries:\n  ${candidates.join('\n  ')}\n`);
+    expect(ambiguous.stderr.toString()).not.toContain('ZIP archive entries:');
+    const json = await runCli('probe', path, '--zip-entry', 'imports.zip/**/*.TXT', '--json');
+    expect(json.exitCode).toBe(1);
+    expect(JSON.parse(json.stdout.toString())).toEqual({
+      compression: 'zip',
+      error: 'ZIP entry glob matches 2 files',
+      candidates,
+    });
+  });
+
+  test('probe resolves a glob in a nested ZIP name and checks file matches across the matching archives', async () => {
+    const path = join(temporaryDirectory, 'glob-archive-names.zip');
+    const data = Buffer.from('a;b\n1;2\n');
+    const archives = ['LOG_BAIRRO.TXT', 'LOG_CEP.TXT'].map((name, index) => ({
+      name: `batch-${index + 1}.zip`,
+      method: 8 as const,
+      data: createZip([{
+        name: 'wrap.zip',
+        method: 0,
+        data: createZip([{ name: `Delimitado/${name}`, method: 0, data }]),
+      }]),
+    }));
+    await Bun.write(path, createZip(archives));
+
+    for (
+      const pattern of [
+        'batch-1*.zip/wrap.zip/Delimitado/LOG_BAIRRO.TXT',
+        'batch-*.zip/wrap.zip/Delimitado/LOG_BAIRRO.TXT',
+        'batch-*!/wrap.zip!/Delimitado/LOG_BAIRRO.TX?',
+      ]
+    ) {
+      const result = await runCli('probe', path, '--zip-entry', pattern, '--json');
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout.toString())).toMatchObject({
+        zipEntry: 'batch-1.zip!/wrap.zip!/Delimitado/LOG_BAIRRO.TXT',
+        delimiter: ';',
+      });
+    }
+
+    const ambiguous = await runCli('probe', path, '--zip-entry', 'batch-*.zip!/wrap.zip!/**/*.TXT', '--json');
+    expect(ambiguous.exitCode).toBe(1);
+    expect(JSON.parse(ambiguous.stdout.toString())).toMatchObject({
+      candidates: ['batch-1.zip!/wrap.zip!/Delimitado/LOG_BAIRRO.TXT', 'batch-2.zip!/wrap.zip!/Delimitado/LOG_CEP.TXT'],
+    });
+    const automatic = await runCli('probe', path, '--zip-entry', 'batch-*.zip!/*', '--json');
+    expect(automatic.exitCode).toBe(1);
+    expect(JSON.parse(automatic.stdout.toString())).toMatchObject({
+      candidates: ['batch-1.zip!/wrap.zip', 'batch-2.zip!/wrap.zip'],
+    });
+    for (const pattern of ['missing-*.zip/rows.csv', 'batch-*.zip/wrap.zip/missing.csv']) {
+      expectCommandError(
+        await runCli('probe', path, '--zip-entry', pattern),
+        'ZIP entry glob did not match any files',
+        'ZIP archive entries:',
+      );
+    }
+  });
+
+  test('probe lists a sole nested archive and reports when the nesting limit is reached', async () => {
+    const path = join(temporaryDirectory, 'deep-trees.zip');
+    let archive = createZip([{ data: Buffer.from('a,b\n'), method: 0, name: 'rows.csv' }]);
+    for (let depth = 0; depth < 33; ++depth) {
+      archive = createZip([{ data: archive, method: 0, name: 'next.zip' }]);
+    }
+    await Bun.write(path, archive);
+    const result = await runCli('probe', path, '--json');
+    expect(result.exitCode).toBe(1);
+    const report = JSON.parse(result.stdout.toString());
+    expect(report).toMatchObject({
+      error: 'Selected entry is a nested ZIP archive',
+      zipArchives: [{ path: 'next.zip', zipEntries: ['next.zip'] }],
+    });
+    expect(result.stdout.toString()).toContain('ZIP nesting exceeds 32 levels');
+    const tooDeep = `${'next.zip!/'.repeat(33)}rows.csv`;
+    expectCommandError(await runCli('probe', path, '--zip-entry', tooDeep), 'ZIP nesting exceeds 32 levels', 'ZIP archive entries:');
   });
 
   test('probe ignores OS metadata when automatically selecting a ZIP entry', async () => {
@@ -2079,9 +2335,14 @@ function expectUsageError(result: CliResult, message: string, command = 'count')
   expect(result.stderr.toString()).not.toContain('\n    at ');
 }
 
-function expectCommandError(result: CliResult, message: string): void {
+function expectCommandError(result: CliResult, message: string, stdoutPrefix?: string): void {
   expect(result.exitCode).toBe(1);
-  expect(result.stdout.toString()).toBe('');
+  if (stdoutPrefix === undefined) {
+    expect(result.stdout.toString()).toBe('');
+  } else {
+    expect(result.stdout.toString()).toStartWith(stdoutPrefix);
+    expect(result.stderr.toString()).not.toContain(stdoutPrefix);
+  }
   expect(result.stderr.toString()).toStartWith('csv: ');
   expect(result.stderr.toString()).toContain(message);
   expect(result.stderr.toString()).not.toContain('\n    at ');

@@ -16,6 +16,10 @@ import {
   ZipProbeError,
 } from './inspect-file.js';
 import {
+  AmbiguousZipGlobError,
+  type ZipTree,
+} from './inspect-zip.js';
+import {
   normalizeFilterColumn,
   validateRegex,
 } from './normalize.js';
@@ -114,33 +118,53 @@ async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number
       lines.push(`Delimiter detail: ${delimiterDetail}`);
     }
     if (result.zipEntries !== undefined) {
-      lines.push(formatZipTree(result.zipEntries));
+      lines.push(formatZipTree({ zipEntries: result.zipEntries, zipArchives: result.zipArchives }));
     }
     output.log(lines.join('\n'));
     return 0;
   } catch (error) {
     output.error(`csv: ${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof AmbiguousZipGlobError) {
+      if (args.json) {
+        output.log(JSON.stringify({ compression: 'zip', error: error.message, candidates: error.candidates }));
+      } else {
+        const candidates = error.candidates.map((entry) => `  ${formatZipLabel(entry)}`);
+        output.error(['Matching ZIP entries:', ...candidates].join('\n'));
+      }
+      return 1;
+    }
     if (error instanceof ZipProbeError) {
       if (args.json) {
         output.log(JSON.stringify({
           fileSizeBytes: error.fileSizeBytes,
           compression: 'zip',
-          zipEntries: error.zipEntries,
+          ...error.archive,
           error: error.message,
         }));
       } else {
-        output.error(formatZipTree(error.zipEntries));
-        if (error.zipEntries.some((path) => !path.endsWith('/'))) {
-          output.error('Select an archive file with --zip-entry <path>.');
+        const listing = [formatZipTree(error.archive)];
+        const nestedPaths = new Set(error.archive.zipArchives?.filter((archive) => 'zipEntries' in archive).map((archive) => archive.path));
+        if (error.archive.zipEntries.some((path) => !path.endsWith('/') && !nestedPaths.has(path))) {
+          listing.push('Select an archive file with --zip-entry <path>.');
         }
+        if (nestedPaths.size > 0) {
+          listing.push('Use --zip-entry <archive.zip>/<path> for a nested file. Use !/ to mark the ZIP boundary explicitly.');
+        }
+        output.log(listing.join('\n'));
       }
     }
     return 1;
   }
 }
 
-function formatZipTree(entries: readonly string[]): string {
-  const paths = entries.toSorted();
+function formatZipTree(tree: ZipTree): string {
+  const lines = ['ZIP archive entries:'];
+  appendZipTree(tree, lines, 1);
+  return lines.join('\n');
+}
+
+function appendZipTree(tree: ZipTree, lines: string[], depth: number): void {
+  const paths = tree.zipEntries.toSorted();
   const treePaths = new Set(paths);
   let previous = '';
   for (const path of paths) {
@@ -161,22 +185,35 @@ function formatZipTree(entries: readonly string[]): string {
     previous = path;
   }
 
-  const lines = ['ZIP archive entries:'];
+  const archives = new Map(tree.zipArchives?.map((archive) => [archive.path, archive]));
   const directories: string[] = [];
   for (const path of [...treePaths].sort()) {
     while (directories.length > 0 && !path.startsWith(directories[directories.length - 1] ?? '')) {
       directories.pop();
     }
     const name = path.slice(directories.at(-1)?.length ?? 0);
-    const label = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || name.trim() !== name
-      ? JSON.stringify(name).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => `\\u{${(char.codePointAt(0) ?? 0).toString(16)}}`)
-      : name;
-    lines.push(`${'  '.repeat(directories.length + 1)}${label}`);
+    const indent = depth + directories.length;
+    lines.push(`${'  '.repeat(indent)}${formatZipLabel(name)}`);
     if (path.endsWith('/')) {
       directories.push(path);
     }
+    const archive = archives.get(path);
+    if (archive !== undefined) {
+      if ('error' in archive) {
+        lines.push(`${'  '.repeat(indent + 1)}(${archive.error})`);
+      } else if (archive.zipEntries.length === 0) {
+        lines.push(`${'  '.repeat(indent + 1)}(empty archive)`);
+      } else {
+        appendZipTree(archive, lines, indent + 1);
+      }
+    }
   }
-  return lines.join('\n');
+}
+
+function formatZipLabel(name: string): string {
+  return /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || name.trim() !== name
+    ? JSON.stringify(name).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => `\\u{${(char.codePointAt(0) ?? 0).toString(16)}}`)
+    : name;
 }
 
 async function runCount(args: CountArguments, output: CliOutput): Promise<number> {

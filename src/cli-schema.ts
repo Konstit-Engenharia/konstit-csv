@@ -238,7 +238,8 @@ const probe = command('probe', {
     flag('json', { describe: 'Emit the inspection as one JSON object' }),
   ],
   conflicts: [['explain', 'no-explain']],
-  afterHelp: 'Shows the ZIP archive tree when it contains multiple entries or directories. Select a file with --zip-entry.',
+  afterHelp:
+    'Omit --zip-entry to see the ZIP tree. Select by exact path or Bun glob. For a nested ZIP, use nested.zip/path or nested.zip!/path.',
 });
 export type ProbeArguments = Infer<typeof probe>;
 

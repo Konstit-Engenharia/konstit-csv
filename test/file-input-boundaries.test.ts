@@ -253,11 +253,53 @@ test('ZIP directory listing rejects invalid central directories and releases its
   using destroy = spyOn(native.symbols, 'csv_zip_reader_destroy');
   expect(() => readZipDirectory(path)).toThrow('ZIP central directory header is invalid');
   expect(destroy).toHaveBeenCalledTimes(1);
+  await assert.rejects(inspectCsvFile(path, { zipEntry: 'nested.zip!/rows.csv' }), /ZIP central directory header is invalid/);
 
   using openDirectory = spyOn(native.symbols, 'csv_zip_directory_open');
   openDirectory.mockReturnValueOnce(null);
   expect(() => readZipDirectory(path)).toThrow('failed to open native ZIP directory');
-  expect(destroy).toHaveBeenCalledTimes(1);
+  expect(destroy).toHaveBeenCalledTimes(3);
+});
+
+test('ZIP probe reports nested reader failures alongside the outer directory', async () => {
+  const path = join(directory, 'nested-reader-failure.zip');
+  await Bun.write(
+    path,
+    createZip([
+      { data: createZip([]), method: 0, name: 'nested.zip' },
+      { data: Buffer.from('a,b\n'), method: 0, name: 'rows.csv' },
+    ]),
+  );
+  using create = spyOn(native.symbols, 'csv_zip_reader_create');
+  create.mockReturnValueOnce(null).mockReturnValueOnce(null);
+  await assert.rejects(inspectCsvFile(path, { zipEntry: 'rows.csv' }), {
+    message: 'failed to create native ZIP reader',
+    archive: {
+      zipEntries: ['nested.zip', 'rows.csv'],
+      zipArchives: [{ path: 'nested.zip', error: 'Failed to read nested ZIP archive' }],
+    },
+  });
+});
+
+test('explicit ZIP probes open only the selected archive chain', async () => {
+  const path = join(directory, 'selected-chain.zip');
+  const data = Buffer.from('a,b\n');
+  await Bun.write(
+    path,
+    createZip([
+      { data, method: 0, name: 'reports/outer.csv' },
+      { data: createZip([{ data, method: 0, name: 'inner.csv' }]), method: 8, name: 'nested.zip' },
+      { data: createZip([]), method: 0, name: 'unrelated.zip' },
+    ]),
+  );
+  using create = spyOn(native.symbols, 'csv_zip_reader_create');
+  using openDirectory = spyOn(native.symbols, 'csv_zip_directory_open');
+  expect(await inspectCsvFile(path, { zipEntry: 'reports/outer.csv' })).toMatchObject({ zipEntry: 'reports/outer.csv' });
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(openDirectory).not.toHaveBeenCalled();
+  expect(await inspectCsvFile(path, { zipEntry: 'nested.zip/inner.csv' })).toMatchObject({ zipEntry: 'nested.zip!/inner.csv' });
+  expect(create).toHaveBeenCalledTimes(3);
+  expect(openDirectory).toHaveBeenCalledTimes(1);
 });
 
 test('probe reports an explicit Latin-1 encoding even when the sample is ASCII', async () => {

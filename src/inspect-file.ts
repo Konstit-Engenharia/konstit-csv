@@ -13,15 +13,16 @@ import {
 } from './file-stream.js';
 import { formatBytes } from './format-bytes.js';
 import {
+  inspectZipArchive,
+  type NestedZipArchive,
+  type ZipTree,
+} from './inspect-zip.js';
+import {
   delimiterByte,
   hasUtf8Bom,
   resolveInputEncoding,
   UTF8_BOM,
 } from './normalize.js';
-import {
-  NativeZipReader,
-  readZipDirectory,
-} from './zip-reader.js';
 
 export const MAX_INSPECTION_SAMPLE_SIZE = 1024 * 1024;
 type InspectionCompression = Bun.CompressionFormat | 'zip' | 'none';
@@ -49,6 +50,7 @@ interface FileInspection {
   compressionSource: FormatSource;
   zipEntry: string | null;
   zipEntries?: readonly string[];
+  zipArchives?: readonly NestedZipArchive[];
   encoding: string;
   encodingSource: FormatSource;
   delimiter: string | null;
@@ -66,7 +68,7 @@ export class ZipProbeError extends Error {
   constructor(
     cause: Error,
     readonly fileSizeBytes: number,
-    readonly zipEntries: readonly string[],
+    readonly archive: ZipTree,
   ) {
     super(cause.message, { cause });
   }
@@ -99,15 +101,25 @@ export async function inspectCsvFile(path: string, options: InspectionOptions = 
     : configuredCompression === 'auto'
     ? compressionFromPrefix(path, raw) ?? 'none'
     : configuredCompression;
-  const zipEntries = compression === 'zip' ? readZipDirectory(path) : [];
+  const zipInspection = compression === 'zip'
+    ? await inspectZipArchive(path, {
+      entry: options.zipEntry,
+      chunkSize,
+      readSample: (chunks) => readCompressedSample(chunks, readSize),
+    })
+    : undefined;
+  const archive = zipInspection?.archive;
   try {
     let zipEntry: string | null = null;
     let sample = raw.subarray(0, readSize);
-    if (compression === 'zip') {
-      using reader = new NativeZipReader(path, { format: 'zip', entry: options.zipEntry ?? '*' });
-      zipEntry = reader.entryName;
-      sample = await readCompressedSample(reader.chunks(chunkSize), readSize);
-    } else if (compression !== 'none') {
+    if (zipInspection !== undefined) {
+      const selection = zipInspection.selection;
+      if ('error' in selection) {
+        throw selection.error;
+      }
+      zipEntry = selection.zipEntry;
+      sample = selection.sample;
+    } else if (compression !== 'none' && compression !== 'zip') {
       try {
         sample = await readCompressedSample(readCsvFileChunks(path, { compression, chunkSize }), readSize);
       } catch (error) {
@@ -133,12 +145,15 @@ export async function inspectCsvFile(path: string, options: InspectionOptions = 
       compression,
       compressionSource,
       zipEntry,
-      ...(zipEntries.length > 1 || zipEntries.some((entry) => entry.includes('/')) ? { zipEntries } : {}),
+      ...(archive !== undefined
+          && (archive.zipArchives !== undefined || archive.zipEntries.length > 1 || archive.zipEntries.some((entry) => entry.includes('/')))
+        ? archive
+        : {}),
       ...format,
     };
   } catch (error) {
-    if (zipEntries.length > 0 && error instanceof Error) {
-      throw new ZipProbeError(error, info.size, zipEntries);
+    if (archive !== undefined && archive.zipEntries.length > 0 && error instanceof Error) {
+      throw new ZipProbeError(error, info.size, archive);
     }
     throw error;
   }
