@@ -10,46 +10,85 @@ namespace {
 namespace hn = hwy::HWY_NAMESPACE;
 constexpr size_t row_limit = 128;
 constexpr auto candidates = std::to_array<uint8_t>({',', '\t', ';', '|', ':', '^', '~', '@'});
-constexpr uint8_t not_a_candidate = candidates.size();
-constexpr auto candidate_index = [] {
-  std::array<uint8_t, 256> indices{};
-  indices.fill(not_a_candidate);
-  for (size_t i = 0; i < candidates.size(); ++i)
-    indices[candidates[i]] = i;
-  return indices;
-}();
-
-struct RowCounts {
-  std::array<uint32_t, candidates.size()> current{};
-  uint32_t* stable;
+struct DelimiterScore {
+  size_t row_start = 0;
   uint32_t rows = 0;
+  uint32_t separators = 0;
+  uint32_t stable = 0;
+  uint32_t quoted_fields = 0;
+  uint32_t complete_quoted_fields = 0;
+  bool saw_separator = false;
+  bool quoted = false;
+  bool escaped_quote = false;
+
+  bool needs_scoring(bool saw_any_separator) const {
+    // Once the width is disqualified, the only remaining evidence is whether
+    // any candidate saw a separator in a completed record.
+    return rows < row_limit && (rows == 0 || stable != 0 || !saw_any_separator);
+  }
 
   void finish() {
-    for (size_t i = 0; i < current.size(); ++i) {
-      if (rows == 0)
-        stable[i] = current[i];
-      else if (current[i] != stable[i])
-        stable[i] = 0;
-    }
+    if (rows == 0)
+      stable = separators;
+    else if (stable != separators)
+      stable = 0;
     ++rows;
-    current.fill(0);
+    saw_separator |= separators != 0;
+    complete_quoted_fields += quoted_fields;
+    separators = 0;
+    quoted_fields = 0;
+  }
+
+  void scan(const uint8_t* bytes, size_t size, bool eof, size_t offset, uint8_t delimiter, uint64_t events) {
+    while (events != 0) {
+      const size_t i = offset + std::countr_zero(events);
+      events &= events - 1;
+      const uint8_t byte = bytes[i];
+      if (byte == '"') {
+        if (escaped_quote) {
+          escaped_quote = false;
+        } else if (quoted) {
+          if (i + 1 == size) {
+            quoted_fields += eof;
+            quoted = false;
+          } else if (const uint8_t next = bytes[i + 1]; next == '"') {
+            escaped_quote = true;
+          } else {
+            quoted_fields += next == delimiter || next == '\n' || next == '\r';
+            quoted = false;
+          }
+        } else if (i == row_start || bytes[i - 1] == delimiter) {
+          quoted = true;
+        }
+      } else if (!quoted) {
+        if (byte == delimiter) {
+          ++separators;
+        } else {
+          if (i > row_start)
+            finish();
+          row_start = i + 1;
+          if (rows == row_limit)
+            break;
+        }
+      }
+    }
   }
 };
 
 enum Encoding : uint32_t { utf8, latin1, windows1252, contains_nul };
 } // namespace
 
-// A non-null output receives one stable count per candidate followed by the number of complete nonempty rows.
-extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_format_v2(const uint8_t* bytes,
+// Output holds stable counts, then valid quoted-field counts, then the largest
+// complete row count and an indicator for a separator in any complete row.
+extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_format_v3(const uint8_t* bytes,
                                                                                         uint32_t size, bool eof,
                                                                                         bool infer_encoding,
                                                                                         uint32_t* output) {
   const hn::CappedTag<uint8_t, 32> d;
   const size_t width = hn::Lanes(d);
-  RowCounts counts{{}, output};
-  bool quoted = false;
-  bool escaped_quote = false;
-  size_t row_start = 0;
+  std::array<DelimiterScore, candidates.size()> scores{};
+  bool score_delimiters = output != nullptr;
+  bool saw_separator = false;
   bool valid_utf8 = true;
   bool has_c1 = false;
   uint64_t carry = 0;
@@ -90,51 +129,50 @@ extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_fo
       }
     }
 
-    if (output == nullptr || counts.rows == row_limit) {
+    if (!score_delimiters) {
       if (!infer_encoding)
         break;
       continue;
     }
-    auto structural = hn::Or(eq('"'), hn::Or(eq('\n'), eq('\r')));
-    for (const uint8_t c : candidates)
-      structural = hn::Or(structural, eq(c));
-    auto events = bits(structural);
-    while (events != 0) {
-      const size_t i = offset + std::countr_zero(events);
-      events &= events - 1;
-      const uint8_t c = bytes[i];
-      if (c == '"') {
-        if (quoted) {
-          if (escaped_quote) {
-            escaped_quote = false;
-          } else if (i + 1 < size && bytes[i + 1] == '"') {
-            escaped_quote = true;
-          } else {
-            quoted = false;
-          }
-        } else if (i == row_start || candidate_index[bytes[i - 1]] != not_a_candidate) {
-          // Before choosing a delimiter, any candidate can start a field.
-          quoted = true;
-        }
-      } else if (!quoted) {
-        if (c == '\n' || c == '\r') {
-          if (i > row_start)
-            counts.finish();
-          row_start = i + 1;
-          if (counts.rows == row_limit)
-            break;
-        } else {
-          ++counts.current[candidate_index[c]];
-        }
-      }
+    const auto structural = bits(hn::Or(eq('"'), hn::Or(eq('\n'), eq('\r'))));
+    score_delimiters = false;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      auto& score = scores[i];
+      if (!score.needs_scoring(saw_separator))
+        continue;
+      score.scan(bytes, size, eof, offset, candidates[i], structural | bits(eq(candidates[i])));
+      saw_separator |= score.saw_separator;
+      score_delimiters |= score.needs_scoring(saw_separator);
     }
   }
   if (output != nullptr) {
-    if (eof && !quoted && row_start < size && counts.rows < row_limit)
-      counts.finish();
-    output[candidates.size()] = counts.rows;
+    uint32_t complete_rows = 0;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      auto& score = scores[i];
+      if (eof && !score.quoted && score.row_start < size && score.needs_scoring(saw_separator))
+        score.finish();
+      output[i] = score.stable;
+      output[i + candidates.size()] = score.complete_quoted_fields;
+      complete_rows = std::max(complete_rows, score.rows);
+      saw_separator |= score.saw_separator;
+    }
+    output[2 * candidates.size()] = complete_rows;
+    output[2 * candidates.size() + 1] = saw_separator;
   }
   if (valid_utf8 && (!eof || carry == 0))
     return utf8;
   return has_c1 ? windows1252 : latin1;
+}
+
+// Compatibility for callers that only read stable counts and the complete row count.
+extern "C" __attribute__((visibility("default"))) uint32_t csv_probe_format_v2(const uint8_t* bytes, uint32_t size,
+                                                                               bool eof, bool infer_encoding,
+                                                                               uint32_t* output) {
+  if (output == nullptr)
+    return csv_probe_format_v3(bytes, size, eof, infer_encoding, nullptr);
+  std::array<uint32_t, 2 * candidates.size() + 2> scores{};
+  const uint32_t encoding = csv_probe_format_v3(bytes, size, eof, infer_encoding, scores.data());
+  std::copy_n(scores.begin(), candidates.size(), output);
+  output[candidates.size()] = scores[2 * candidates.size()];
+  return encoding;
 }

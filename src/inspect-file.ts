@@ -7,7 +7,7 @@ import {
   isZipSignature,
   readCsvFileChunks,
   scanCsvFileFormat,
-  scanDelimiterCounts,
+  scanDelimiterScores,
   selectDelimiter,
 } from './file-stream.js';
 import {
@@ -99,12 +99,12 @@ async function readCompressedSample(chunks: Iterable<Uint8Array> | AsyncIterable
 
 function inspectFormat(path: string, prefix: Uint8Array, eof: boolean, encoding: string, delimiter: string) {
   let bytes = prefix;
-  let counts: ReturnType<typeof scanCsvFileFormat>['counts'] | undefined;
+  let scores: ReturnType<typeof scanCsvFileFormat>['scores'];
   const encodingSource = encoding === 'auto' ? 'inferred' : 'explicit';
   if (encoding === 'auto') {
     const sample = scanCsvFileFormat(prefix, eof, true);
     bytes = sample.bytes;
-    counts = sample.counts;
+    scores = sample.scores;
     encoding = sample.encoding;
   } else {
     const decoder = resolveInputEncoding(encoding, delimiter);
@@ -119,21 +119,18 @@ function inspectFormat(path: string, prefix: Uint8Array, eof: boolean, encoding:
     delimiterByte(delimiter, encoding === 'latin1' ? 'latin1' : 'utf8');
   }
   const choice = delimiter === 'auto'
-    ? inspectDelimiter(path, bytes, eof, counts, prefix.length)
+    ? inspectDelimiter(path, scores ?? scanDelimiterScores(bytes, eof), eof, prefix.length)
     : { delimiter, delimiterSource: 'explicit', delimiterReason: null } as const;
   return { encoding, encodingSource, ...choice, ...inspectRecords(bytes, eof, choice.delimiter) } as const;
 }
 
 function inspectDelimiter(
   path: string,
-  bytes: Uint8Array,
+  scores: ReturnType<typeof scanDelimiterScores>,
   eof: boolean,
-  counts: ReturnType<typeof scanCsvFileFormat>['counts'] | undefined,
   sampleBytes: number,
 ) {
-  // The native probe summarizes stable counts. Per-record counts distinguish an absent separator from an inconsistent one.
-  const rows = counts ?? scanDelimiterCounts(bytes, eof);
-  const choice = selectDelimiter(path, rows);
+  const choice = selectDelimiter(path, scores);
   if ('delimiter' in choice) {
     return { delimiter: choice.delimiter, delimiterSource: 'inferred', delimiterReason: null } as const;
   }
@@ -147,8 +144,7 @@ function inspectDelimiter(
         : 'No complete non-empty record in the 64 KiB sample';
       break;
     case 'no-stable-separator': {
-      const perRecord = counts === undefined ? rows : scanDelimiterCounts(bytes, eof);
-      reason = perRecord.some((row) => row.some((count) => count > 0))
+      reason = scores.hasSeparator
         ? 'Separator counts vary across sampled records'
         : 'No supported separator found in sampled records';
       break;

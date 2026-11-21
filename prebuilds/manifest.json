@@ -30,25 +30,25 @@
       "toolchains/darwin-x64-clang.cmake",
       "toolchains/linux-x64-clang.cmake"
     ],
-    "sha256": "98866c2dc6865ecafbb43d80562ae80504d248a6886ae30e2be55a68f6daa65c"
+    "sha256": "af1f71b007458a62aaabedef38d3495137778ef4d3357ff08a19da6f8bb8bc31"
   },
   "targets": [
     {
       "file": "darwin-arm64/libcsv_native.dylib",
-      "sha256": "028edb06bcf95923158b7bdea59ec55570b422699735cdc0109d1013fe531ad1",
-      "size": 987200,
+      "sha256": "96f6b88c7b4c49aba781effabf34f2a4020714c9e6621099a38590471c764172",
+      "size": 987248,
       "target": "darwin-arm64"
     },
     {
       "file": "darwin-x64/libcsv_native.dylib",
-      "sha256": "ba569ff27d8328cb7d4a7ce1e4aa9dd305a28807646fdd98280c2be7a7a3d162",
-      "size": 1040488,
+      "sha256": "dab4cbe6d589ac7ddec74f654cab128d41dee66d7e0b92860a9b3dac52e8fd7d",
+      "size": 1040536,
       "target": "darwin-x64"
     },
     {
       "file": "linux-x64/libcsv_native.so",
-      "sha256": "c178ad5adcaa920b75ac3140d1bea9c34c6f6c58cb8c9f59af0390147292fb94",
-      "size": 1613096,
+      "sha256": "fac9518e8cb2a7afc21550864ef5503036d6c874883b3cd4d4071de82b5f251a",
+      "size": 1613144,
       "target": "linux-x64"
     }
   ]

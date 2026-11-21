@@ -107,6 +107,30 @@ test('manual schema errors stay active across counting and materialization until
   expect(parser.write(Buffer.from('name\nvalue\n'), true)).toEqual([['name'], ['value']]);
 });
 
+test('manual parsers reject count writes until a pending materialized record is finished', () => {
+  for (const options of [{}, { encoding: 'latin1' }, { columns: [0, 1] }, { fixedColumns: 2 }, { strict: true }] as const) {
+    using parser = new NativeCsvParser(options);
+    expect(parser.write(Buffer.from('alpha,be'))).toEqual([]);
+    expect(() => parser.writeCount(Buffer.from('ta\n'))).toThrow('materialized record is pending');
+    expect(() => parser.endCount()).toThrow('materialized record is pending');
+    expect(parser.write(Buffer.from('ta\n'))).toEqual([['alpha', 'beta']]);
+    expect(parser.writeCount(Buffer.from('count,row\n'))).toBe(1);
+    expect(parser.write(Buffer.from('next,row\n'))).toEqual([['next', 'row']]);
+  }
+});
+
+test('limited streams validate the consumed prefix before the last batch is visible', async () => {
+  const options = { encoding: 'utf8', compression: 'none', strict: true, limit: 1, minDataRows: 1 } as const;
+  await rejects(csv.rows(new Blob(['name\nAda\n']).stream(), options).next(), /got 0/);
+  await rejects(csv.batches(new Blob(['name\nAda\n']).stream(), options).next(), /got 0/);
+  await rejects(parseCsvFile(path, { ...options, delimiter: ';' }).next(), /got 0/);
+  await rejects(parseCsvFileProjected(path, { ...options, delimiter: ';' }).next(), /got 0/);
+
+  const rows = csv.rows(new Blob(['name\nAda\n']).stream(), { ...options, skipRows: 1 });
+  expect(await rows.next()).toEqual({ done: false, value: [['Ada']] });
+  expect(await rows.next()).toEqual({ done: true, value: undefined });
+});
+
 test.each(['utf8', 'latin1'] as const)('strict %s validation includes the skipped prefix and stops at the limit', async (encoding) => {
   const bytes = Buffer.from('id,name\r\n1,one\r\n2,two\r\ninvalid"suffix', encoding);
   const options = { encoding, strict: true, skipRows: 2, limit: 1, expectedHeaders: ['id', 'name'], minDataRows: 2 } as const;

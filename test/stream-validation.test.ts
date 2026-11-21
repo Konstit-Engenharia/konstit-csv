@@ -210,6 +210,20 @@ test('delimiter probing treats quotes inside unquoted fields as literal bytes', 
   }
 });
 
+test('delimiter probing interprets quotes using each candidate separator', async () => {
+  for (const encoding of ['auto', 'utf8'] as const) {
+    const options = { encoding, delimiter: 'auto' } as const;
+    const literal = Buffer.from('a:"b,c\nfoo,bar\n');
+    expect((await Array.fromAsync(csv.rows(bytes(literal), options))).flat()).toEqual([['a:"b', 'c'], ['foo', 'bar']]);
+
+    // Commas inside semicolon-quoted fields have a stable count of their own.
+    const quoted = Buffer.from('id;"a,b,c,d"\n1;"x,y,z,w"\n');
+    expect((await Array.fromAsync(csv.rows(bytes(quoted), options))).flat()).toEqual([['id', 'a,b,c,d'], ['1', 'x,y,z,w']]);
+    const atSign = Buffer.from('id@"a,b"\n1@"x,y"\n');
+    expect((await Array.fromAsync(csv.rows(bytes(atSign), options))).flat()).toEqual([['id', 'a,b'], ['1', 'x,y']]);
+  }
+});
+
 test('automatic stream compression distinguishes printable zlib headers from plain CSV', async () => {
   const plain = Buffer.from('H,name\n1,Ada\n');
   const deflated = deflateSync(plain, { level: 2 });

@@ -86,6 +86,8 @@ test('combined delimiter scoring matches delimiter-only scoring across truncated
       ['tie.csv', 'a,b;c\nx,y;z'],
       ['tie.data', 'a,b;c\nx,y;z'],
       ['strong.data', 'a|b|c,d\nx|y|z,t'],
+      ['quotes.csv', 'id;"a,b,c,d"\n1;"x,y,z,w"\n'],
+      ['quotes.data', 'a:"b,c\nfoo,bar\n'],
       ['empty.csv', ''],
       ['unstable.csv', 'a,b\na,b,c\n'],
       ['no-rows.csv', '\r\n\n'],

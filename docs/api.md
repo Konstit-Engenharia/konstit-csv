@@ -102,7 +102,8 @@ const rows = await csv.parse(source, { skipRows: 1, limit: 1 });
 These options apply to buffer parsing, file streams, native batches, counts, and manual parsers.
 Strict validation starts at the first input record, including skipped rows. The original header is checked
 against `expectedHeaders`, and skipped data rows contribute to `minDataRows`. Parsing stops when the output
-limit is reached, so schema requirements must be satisfied within the consumed prefix. A zero limit
+limit is reached, so schema requirements must be satisfied within the consumed prefix. The iterator validates
+that prefix before yielding the batch that reaches the limit. A zero limit
 validates an empty prefix. File format detection and decompression can read ahead.
 
 ## Filters
@@ -238,9 +239,10 @@ by default to 64 GiB and a declared compression ratio of 1000; use `maxDecompres
 to apply stricter limits or to permit a larger trusted entry.
 
 `delimiter: 'auto'` is supported for file operations. With an explicit encoding it probes at most 64 KiB after decompression and any transcoding,
-ignores separators inside quoted fields, and considers comma, tab, semicolon, pipe, colon, caret, and tilde. The at sign
-(`@`) is selected only when it has a stable positive count and none of those delimiters do. File
-extensions such as `.csv`, `.tsv`, `.tab`, and `.psv` are confirmed hints and can resolve an otherwise tied result,
+considers comma, tab, semicolon, pipe, colon, caret, tilde, and the at sign (`@`).
+Each candidate uses its own field boundaries to identify quoted fields. Among candidates with stable positive separator counts,
+the probe prefers those that recognize more correctly quoted fields. The at sign is a fallback when other candidates have
+equal quoting evidence. File extensions such as `.csv`, `.tsv`, `.tab`, and `.psv` can resolve a choice among candidates with equal quoting evidence,
 including before a compression suffix such as `.gz`. Empty, single-column, inconsistent, and ambiguous probes fail;
 specify a delimiter explicitly in those cases. Omitted `delimiter` remains comma. In-memory parsing and the byte-boundary
 helpers use a fixed one-character delimiter, defaulting to comma.
@@ -561,6 +563,5 @@ final flag to writes. The parser owns its configuration across writes, flushes, 
 `fixedColumns`, `skipRows`, and `limit` at construction. The skip and limit apply across writes and restart on `reset()`.
 `writeCount()` validates and counts records directly. Schema options use the physical header and row count across writes. `maxRecordBytes` applies across writes and resets with the stream. Use a fixed delimiter and dispose the parser with `close()` or `using`. Its `closed` property reports whether the native handle has been released.
 
-Switch from counting to materializing at a record boundary. If a count write leaves an incomplete record, complete it with
-another count write or flush it with `endCount()` before requesting materialized rows. A strict schema error persists
-until `reset()`.
+Switch between counting and materializing at a record boundary. A rejected switch consumes no input. Complete the record
+with the current write mode or flush it with the matching end method. A strict schema error persists until `reset()`.

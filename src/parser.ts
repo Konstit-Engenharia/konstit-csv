@@ -54,16 +54,23 @@ export async function* parseFileChunks<TBatch extends NativeCsvBatch | NativeCsv
     for await (const chunk of input.chunks()) {
       const batch = parser.writeBatch(chunk);
       const count = batch.rowCount;
+      if (remaining !== undefined) {
+        remaining -= count;
+        if (remaining === 0) {
+          try {
+            parser.writeBatch(EMPTY_BUFFER, true).close();
+          } catch (error) {
+            batch.close();
+            throw error;
+          }
+          yield batch;
+          return;
+        }
+      }
       if (count > 0) {
         yield batch;
       } else {
         batch.close();
-      }
-      if (remaining !== undefined) {
-        remaining -= count;
-        if (remaining === 0) {
-          break;
-        }
       }
     }
   }
@@ -296,7 +303,7 @@ const createSchemaParser = Symbol('createSchemaParser');
  */
 export class NativeCsvParser {
   #handle: NativePointer | null;
-  #counting = false;
+  #writeMode: 'materialize' | 'count' | undefined;
   #schemaFailure: { error: unknown; } | undefined;
   readonly #fixedColumns: number | undefined;
   readonly #writer: PreparedNativeWriter | undefined;
@@ -383,8 +390,7 @@ export class NativeCsvParser {
    * Call `batch.close()` or use `using` for the returned batch. The parser may
    * retain an incomplete row between calls. `final: true` marks the input end
    * and flushes that row.
-   * After a count write, finish any incomplete record with another count write
-   * before requesting materialized rows.
+   * Switch between count and materialized writes at record boundaries.
    *
    * @param chunk Input bytes.
    * @param final Whether this is the final input chunk.
@@ -392,12 +398,9 @@ export class NativeCsvParser {
    * @throws {Error} If the parser is closed or native parsing fails.
    */
   writeBatch(chunk: NodeJS.TypedArray | DataView, final = false): NativeCsvBatch {
-    const handle = this.#requireWritableHandle();
-    if (this.#counting && native.symbols.csv_parser_has_pending_record(handle)) {
-      throw new Error('cannot materialize CSV rows while a count record is pending');
-    }
+    const handle = this.#requireWritableHandle('materialize');
     const batch = this.#writeBatch(handle, chunk, final);
-    this.#counting = false;
+    this.#writeMode = 'materialize';
     return batch;
   }
 
@@ -461,10 +464,10 @@ export class NativeCsvParser {
    * @throws {Error} If the parser is closed or a consumed record fails validation.
    */
   writeCount(chunk: NodeJS.TypedArray | DataView, final = false): number {
-    const handle = this.#requireWritableHandle();
+    const handle = this.#requireWritableHandle('count');
     if (this.#writer === undefined && this.#fixedColumns !== undefined) {
       using batch = this.#writeBatch(handle, chunk, final);
-      this.#counting = true;
+      this.#writeMode = 'count';
       return batch.rowCount;
     }
 
@@ -476,7 +479,7 @@ export class NativeCsvParser {
       'CSV parsed row count',
     );
     this.#validateSchema(final);
-    this.#counting = true;
+    this.#writeMode = 'count';
     return count;
   }
 
@@ -499,7 +502,7 @@ export class NativeCsvParser {
    */
   reset(): void {
     native.symbols.csv_parser_reset_stream(this.#requireHandle());
-    this.#counting = false;
+    this.#writeMode = undefined;
     this.#schemaFailure = undefined;
   }
 
@@ -537,10 +540,15 @@ export class NativeCsvParser {
     return native.symbols.csv_parser_last_error(this.#requireHandle()) ?? 'native parser error unavailable';
   }
 
-  #requireWritableHandle(): NativePointer {
+  #requireWritableHandle(mode: 'materialize' | 'count'): NativePointer {
     const handle = this.#requireHandle();
     if (this.#schemaFailure !== undefined) {
       throw this.#schemaFailure.error;
+    }
+    const previous = this.#writeMode;
+    if (previous !== undefined && previous !== mode && native.symbols.csv_parser_has_pending_record(handle)) {
+      const pending = previous === 'count' ? 'count record' : 'materialized record';
+      throw new Error(`cannot switch CSV write modes while a ${pending} is pending`);
     }
     return handle;
   }

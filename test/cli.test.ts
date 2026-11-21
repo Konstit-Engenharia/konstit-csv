@@ -302,7 +302,7 @@ describe('csv CLI', () => {
 
   test('probe counts records and columns when quotes are literal or escaped', async () => {
     const path = join(temporaryDirectory, 'literal-quotes.csv');
-    await Bun.write(path, 'a"b,c\r\nx,"a""b\nc"\r\n');
+    await Bun.write(path, 'a:"b,c\r\nx,"a""b\nc"\r\n');
     for (const delimiter of [',', 'auto']) {
       const result = await runCli('probe', path, '--delimiter', delimiter, '--json');
       expect(result.exitCode).toBe(0);

@@ -78,6 +78,14 @@ export interface CsvFileInput extends AsyncDisposable {
 interface StableDelimiterCandidate {
   delimiter: CsvDelimiter;
   separatorCount: number;
+  quotedFields: number;
+}
+
+interface DelimiterScores {
+  stableCounts: ArrayLike<number>;
+  quotedFields: ArrayLike<number>;
+  hasCompleteRecords: boolean;
+  hasSeparator: boolean;
 }
 
 type ProbeDialect = Pick<CsvFileOptions, 'quote' | 'recordDelimiter'>;
@@ -526,20 +534,20 @@ function copyProbePrefix(chunks: readonly Uint8Array[], totalByteLength: number)
 }
 
 export function detectDelimiter(path: string, probe: Uint8Array, sourceEnded: boolean, dialect?: ProbeDialect): CsvDelimiter {
-  return requireDelimiter(path, scanDelimiterCounts(probe, sourceEnded, dialect));
+  return requireDelimiter(path, scanDelimiterScores(probe, sourceEnded, dialect));
 }
 
 /** Detect the encoding and, when requested, score delimiters on the same prefix. */
 export const probeCsvFileFormat: CsvFileProbe = (path, prefix, sourceEnded, delimiter, dialect) => {
-  const { encoding, skipBytes, counts } = scanCsvFileFormat(prefix, sourceEnded, delimiter === 'auto', dialect);
-  return { encoding, delimiter: delimiter === 'auto' ? requireDelimiter(path, counts) : delimiter, skipBytes };
+  const { encoding, skipBytes, scores } = scanCsvFileFormat(prefix, sourceEnded, delimiter === 'auto', dialect);
+  return { encoding, delimiter: scores === undefined ? delimiter : requireDelimiter(path, scores), skipBytes };
 };
 
 interface CsvFormatSample {
   bytes: Uint8Array;
   encoding: ReturnType<CsvFileProbe>['encoding'];
   skipBytes: number;
-  counts: readonly (Uint32Array | number[])[];
+  scores?: DelimiterScores;
 }
 
 /** When scoring delimiters, structural bytes exclude the BOM and use UTF-8 for UTF-16 input. */
@@ -569,7 +577,7 @@ export function scanCsvFileFormat(
   }
   if (bomEncoding !== undefined) {
     if (!scoreDelimiters) {
-      return { bytes, encoding: bomEncoding, skipBytes, counts: [] };
+      return { bytes, encoding: bomEncoding, skipBytes };
     }
     if (bomEncoding !== 'utf8') {
       // Score whole UTF-16 characters. The replay decoder consumes the original BOM.
@@ -578,8 +586,9 @@ export function scanCsvFileFormat(
     }
   }
   const customDialect = scoreDelimiters && (dialect?.quote === false || dialect?.recordDelimiter !== undefined);
-  const counts = scoreDelimiters && !customDialect ? new Uint32Array(DELIMITER_CANDIDATES.length + 1) : undefined;
-  const encodingCode = native.symbols.csv_probe_format_v2(
+  const candidateCount = DELIMITER_CANDIDATES.length;
+  const counts = scoreDelimiters && !customDialect ? new Uint32Array(2 * candidateCount + 2) : undefined;
+  const encodingCode = native.symbols.csv_probe_format_v3(
     bytes.length === 0 ? EMPTY_BUFFER : bytes,
     bytes.length,
     sourceEnded,
@@ -591,13 +600,19 @@ export function scanCsvFileFormat(
     throw new Error('NUL in encoding probe: specify the encoding explicitly');
   }
   if (customDialect) {
-    return { bytes, encoding, skipBytes, counts: scanDelimiterCounts(bytes, sourceEnded, dialect) };
+    return { bytes, encoding, skipBytes, scores: scanDelimiterScores(bytes, sourceEnded, dialect) };
   }
-  return { bytes, encoding, skipBytes, counts: counts === undefined || counts[DELIMITER_CANDIDATES.length] === 0 ? [] : [counts] };
+  const scores = counts === undefined ? undefined : {
+    stableCounts: counts.subarray(0, candidateCount),
+    quotedFields: counts.subarray(candidateCount, 2 * candidateCount),
+    hasCompleteRecords: (counts[2 * candidateCount] ?? 0) > 0,
+    hasSeparator: counts[2 * candidateCount + 1] === 1,
+  };
+  return { bytes, encoding, skipBytes, scores };
 }
 
-function requireDelimiter(path: string, rows: readonly ArrayLike<number>[]): CsvDelimiter {
-  const result = selectDelimiter(path, rows);
+function requireDelimiter(path: string, scores: DelimiterScores): CsvDelimiter {
+  const result = selectDelimiter(path, scores);
   if ('delimiter' in result) {
     return result.delimiter;
   }
@@ -626,43 +641,39 @@ type DelimiterChoice =
   | { reason: 'no-records' | 'no-stable-separator'; }
   | { reason: 'ambiguous'; candidates: readonly CsvDelimiter[]; };
 
-export function selectDelimiter(path: string, rows: readonly ArrayLike<number>[]): DelimiterChoice {
-  if (rows.length === 0) {
+export function selectDelimiter(path: string, scores: DelimiterScores): DelimiterChoice {
+  if (!scores.hasCompleteRecords) {
     return { reason: 'no-records' };
   }
 
   const stableCandidates: StableDelimiterCandidate[] = [];
-  let hasStableAtSign = false;
-  for (let candidateIndex = 0; candidateIndex < DELIMITER_CANDIDATES.length; ++candidateIndex) {
-    const separatorCount = rows[0]?.[candidateIndex] ?? 0;
+  for (const [candidateIndex, candidate,] of DELIMITER_CANDIDATES.entries()) {
+    const separatorCount = scores.stableCounts[candidateIndex] ?? 0;
     if (separatorCount === 0) {
       continue;
     }
-    if (rows.every((row) => row[candidateIndex] === separatorCount)) {
-      const candidate = DELIMITER_CANDIDATES[candidateIndex];
-      if (candidate?.delimiter === '@') {
-        // Unquoted email addresses can give @ a stable count in a file with another separator.
-        hasStableAtSign = true;
-      } else if (candidate !== undefined) {
-        stableCandidates.push({ delimiter: candidate.delimiter, separatorCount });
-      }
-    }
+    stableCandidates.push({ delimiter: candidate.delimiter, separatorCount, quotedFields: scores.quotedFields[candidateIndex] ?? 0 });
   }
 
   if (stableCandidates.length === 0) {
-    return hasStableAtSign ? { delimiter: '@' } : { reason: 'no-stable-separator' };
+    return { reason: 'no-stable-separator' };
   }
 
+  const bestQuoteCount = Math.max(...stableCandidates.map((candidate) => candidate.quotedFields));
+  const bestQuotedCandidates = stableCandidates.filter((candidate) => candidate.quotedFields === bestQuoteCount);
+  // Unquoted email addresses can give @ a stable count in a file with another separator.
+  const preferredCandidates = bestQuotedCandidates.filter((candidate) => candidate.delimiter !== '@');
+  if (preferredCandidates.length === 0) {
+    return { delimiter: '@' };
+  }
   const extensionHint = delimiterFromExtension(path);
-  const confirmedHint = stableCandidates.find((candidate) => candidate.delimiter === extensionHint);
+  const confirmedHint = preferredCandidates.find((candidate) => candidate.delimiter === extensionHint);
   if (confirmedHint !== undefined) {
     return { delimiter: confirmedHint.delimiter };
   }
 
-  const maximumSeparatorCount = Math.max(...stableCandidates.map((candidate) => candidate.separatorCount));
-  const strongestCandidates = stableCandidates.filter(
-    (candidate) => candidate.separatorCount === maximumSeparatorCount,
-  );
+  const maximumSeparatorCount = Math.max(...preferredCandidates.map((candidate) => candidate.separatorCount));
+  const strongestCandidates = preferredCandidates.filter((candidate) => candidate.separatorCount === maximumSeparatorCount);
   if (strongestCandidates.length === 1) {
     return { delimiter: strongestCandidates[0]?.delimiter ?? ',' };
   }
@@ -670,58 +681,75 @@ export function selectDelimiter(path: string, rows: readonly ArrayLike<number>[]
   return { reason: 'ambiguous', candidates: strongestCandidates.map((candidate) => candidate.delimiter) };
 }
 
-export function scanDelimiterCounts(
+export function scanDelimiterScores(
   probe: Uint8Array,
   sourceEnded: boolean,
   { quote = true, recordDelimiter }: ProbeDialect = {},
-): number[][] {
-  const rows: number[][] = [];
-  let counts = Array.from({ length: DELIMITER_CANDIDATES.length }, () => 0);
-  let inQuotes = false;
-  let rowHasContent = false;
+): DelimiterScores {
+  const stableCounts = new Uint32Array(DELIMITER_CANDIDATES.length);
+  const quotedFields = new Uint32Array(DELIMITER_CANDIDATES.length);
+  let hasCompleteRecords = false;
+  let hasSeparator = false;
 
-  for (let index = 0; index < probe.byteLength; ++index) {
-    const byte = probe[index];
-    if (quote && byte === 0x22) {
-      if (inQuotes && probe[index + 1] === 0x22) {
-        ++index;
-      } else if (inQuotes || !rowHasContent || isDelimiterCandidate(probe[index - 1])) {
-        // Before choosing a delimiter, any candidate can start a field.
-        inQuotes = !inQuotes;
+  for (const [candidateIndex, { byte: delimiter },] of DELIMITER_CANDIDATES.entries()) {
+    let rows = 0;
+    let rowStart = 0;
+    let separators = 0;
+    let completeQuotes = 0;
+    let quoted = false;
+
+    function finishRecord() {
+      if (rows === 0) {
+        stableCounts[candidateIndex] = separators;
+      } else if (stableCounts[candidateIndex] !== separators) {
+        stableCounts[candidateIndex] = 0;
       }
-      rowHasContent = true;
-      continue;
+      ++rows;
+      hasCompleteRecords = true;
+      hasSeparator ||= separators > 0;
+      quotedFields[candidateIndex] = (quotedFields[candidateIndex] ?? 0) + completeQuotes;
+      separators = 0;
+      completeQuotes = 0;
     }
 
-    if (!inQuotes && (byte === 0x0a || (recordDelimiter === undefined && byte === 0x0d))) {
-      if (rowHasContent) {
-        rows.push(counts);
-        if (rows.length === MAX_DELIMITER_PROBE_ROWS) {
-          return rows;
+    for (let index = 0; index < probe.byteLength; ++index) {
+      const byte = probe[index];
+      if (quote && byte === 0x22) {
+        if (quoted) {
+          const next = probe[index + 1];
+          if (next === 0x22) {
+            ++index;
+          } else {
+            quoted = false;
+            if (
+              next === delimiter || next === 0x0a || (recordDelimiter === undefined && next === 0x0d) || (next === undefined && sourceEnded)
+            ) {
+              ++completeQuotes;
+            }
+          }
+        } else if (index === rowStart || probe[index - 1] === delimiter) {
+          quoted = true;
+        }
+      } else if (!quoted) {
+        if (byte === delimiter) {
+          ++separators;
+        } else if (byte === 0x0a || (recordDelimiter === undefined && byte === 0x0d)) {
+          if (index > rowStart) {
+            finishRecord();
+            if (rows === MAX_DELIMITER_PROBE_ROWS) {
+              break;
+            }
+          }
+          rowStart = index + 1;
         }
       }
-      counts = Array.from({ length: DELIMITER_CANDIDATES.length }, () => 0);
-      rowHasContent = false;
-      if (byte === 0x0d && probe[index + 1] === 0x0a) {
-        ++index;
-      }
-      continue;
     }
 
-    rowHasContent = true;
-    if (!inQuotes) {
-      for (let candidateIndex = 0; candidateIndex < DELIMITER_CANDIDATES.length; ++candidateIndex) {
-        if (byte === DELIMITER_CANDIDATES[candidateIndex]?.byte) {
-          counts[candidateIndex] = (counts[candidateIndex] ?? 0) + 1;
-        }
-      }
+    if (sourceEnded && !quoted && rowStart < probe.byteLength && rows < MAX_DELIMITER_PROBE_ROWS) {
+      finishRecord();
     }
   }
-
-  if (sourceEnded && !inQuotes && rowHasContent && rows.length < MAX_DELIMITER_PROBE_ROWS) {
-    rows.push(counts);
-  }
-  return rows;
+  return { stableCounts, quotedFields, hasCompleteRecords, hasSeparator };
 }
 
 export function isDelimiterCandidate(byte: number | undefined): boolean {
