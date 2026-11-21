@@ -343,18 +343,56 @@ describe('csv CLI', () => {
     const single = await runCli('probe', join(temporaryDirectory, 'input.zip'));
     expect(single.exitCode).toBe(0);
     expect(single.stdout.toString()).toContain('Delimiter: ";"\nLine endings: LF\nCompression: zip\nFirst record columns: 2');
+    expect(single.stdout.toString()).toContain('ZIP archive entries:\n  nested/\n    input.csv');
     const path = join(temporaryDirectory, 'tables.zip');
+    const entries = ['tables/2026/data.psv', 'empty/', 'tables/2025/data.csv'] as const;
     await Bun.write(
       path,
       createZip([
-        { data: Buffer.from('a,b\n'), method: 8, name: 'data.csv' },
-        { data: Buffer.from('a|b,c\r1|2,3'), method: 0, name: 'data.psv' },
+        { data: Buffer.from('a|b,c\r1|2,ç', 'latin1'), method: 0, name: entries[0] },
+        { data: Buffer.alloc(0), method: 0, name: entries[1] },
+        { data: Buffer.from('á,b\n'), method: 8, name: entries[2] },
       ]),
     );
-    expectCommandError(await runCli('probe', path), 'exactly one file');
-    const chosen = await runCli('probe', path, '--zip-entry', 'data.psv');
+    const tree = 'ZIP archive entries:\n  empty/\n  tables/\n    2025/\n      data.csv\n    2026/\n      data.psv';
+    for (const [args, message,] of [[[], 'exactly one file'], [['--zip-entry', 'missing.csv'], 'was not found']] as const) {
+      const result = await runCli('probe', path, ...args);
+      expectCommandError(result, message);
+      expect(result.stderr.toString()).toContain(`${tree}\nSelect an archive file with --zip-entry <path>.`);
+    }
+
+    const unselected = await runCli('probe', path, '--json');
+    expect(unselected.exitCode).toBe(1);
+    expect(unselected.stderr.toString()).toContain('exactly one file');
+    expect(JSON.parse(unselected.stdout.toString())).toMatchObject({
+      compression: 'zip',
+      zipEntries: entries,
+      error: expect.stringContaining('exactly one file'),
+    });
+    const chosen = await runCli('probe', path, '--zip-entry', 'tables/2026/data.psv');
     expect(chosen.exitCode).toBe(0);
     expect(chosen.stdout.toString()).toContain('Delimiter: "|"\nLine endings: CR\nCompression: zip\nFirst record columns: 2');
+    expect(chosen.stdout.toString()).toContain('Encoding detail: Sample is invalid UTF-8 and contains no bytes in the range 0x80–0x9F');
+    expect(chosen.stdout.toString()).toContain(tree);
+    const chosenJson = await runCli('probe', path, '--zip-entry', 'tables/2025/data.csv', '--json');
+    expect(chosenJson.exitCode).toBe(0);
+    expect(JSON.parse(chosenJson.stdout.toString())).toMatchObject({
+      zipEntries: entries,
+      zipEntry: 'tables/2025/data.csv',
+      explanation: { encoding: 'Sample bytes are consistent with UTF-8' },
+    });
+  });
+
+  test('probe escapes control characters when listing ZIP names and shows directory-only archives', async () => {
+    const path = join(temporaryDirectory, 'names.zip');
+    const directory = 'parts/\n\u001b[31m\u009b/';
+    await Bun.write(path, createZip([{ data: Buffer.alloc(0), method: 0, name: directory }]));
+    const result = await runCli('probe', path);
+    expectCommandError(result, 'exactly one file');
+    expect(result.stderr.toString()).toContain('ZIP archive entries:\n  parts/\n    "\\n\\u001b[31m\\u{9b}/"');
+    expect(result.stderr.toString()).not.toContain('\u001b[31m');
+    expect(result.stderr.toString()).not.toContain('\u009b');
+    expect(result.stderr.toString()).not.toContain('Select an archive file');
   });
 
   test('probe ignores OS metadata when automatically selecting a ZIP entry', async () => {

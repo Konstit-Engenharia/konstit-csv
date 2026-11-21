@@ -238,7 +238,7 @@ const probe = command('probe', {
     flag('json', { describe: 'Emit the inspection as one JSON object' }),
   ],
   conflicts: [['explain', 'no-explain']],
-  afterHelp: 'For a ZIP archive with multiple data files, select one with --zip-entry.',
+  afterHelp: 'Shows the ZIP archive tree when it contains multiple entries or directories. Select a file with --zip-entry.',
 });
 export type ProbeArguments = Infer<typeof probe>;
 

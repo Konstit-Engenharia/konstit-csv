@@ -24,9 +24,7 @@ export class NativeZipReader {
   #handle: ZipReaderPointer | null;
 
   constructor(path: string, options: CsvZipCompression) {
-    if (path.includes('\0')) {
-      throw new Error('ZIP path must not contain a null byte');
-    }
+    const pathBytes = zipPathBytes(path);
     if (options.entry.length === 0) {
       throw new Error('ZIP entry name must not be empty');
     }
@@ -41,7 +39,7 @@ export class NativeZipReader {
       'ZIP maximum compression ratio',
     );
     const handle = native.symbols.csv_zip_reader_create(
-      Buffer.from(`${path}\0`),
+      pathBytes,
       entry,
       entry,
       BigInt(maximumOutputSize),
@@ -138,6 +136,33 @@ export class NativeZipReader {
   }
 }
 
+/** Read the names recorded in the central directory without opening an entry. */
+export function readZipDirectory(path: string): string[] {
+  const handle = native.symbols.csv_zip_directory_open(zipPathBytes(path));
+  if (handle === null) {
+    throw new Error('failed to open native ZIP directory');
+  }
+  try {
+    const names: string[] = [];
+    const length = new Uint32Array(1);
+    for (
+      let name = native.symbols.csv_zip_directory_next(handle, length);
+      name !== null;
+      name = native.symbols.csv_zip_directory_next(handle, length)
+    ) {
+      // The native reader reuses the name buffer on the next call.
+      names.push(Buffer.from(toArrayBuffer(name, 0, length[0])).toString('utf8'));
+    }
+    if (native.symbols.csv_zip_reader_status(handle) === ZIP_READER_ERROR) {
+      const message = native.symbols.csv_zip_reader_last_error(handle)?.toString() ?? 'ZIP reader error unavailable';
+      throw new Error(`native ZIP reader failed: ${message}`);
+    }
+    return names;
+  } finally {
+    destroyNativeZipReader(handle);
+  }
+}
+
 export async function* readZipEntryChunks(
   path: string,
   options: CsvZipCompression,
@@ -154,6 +179,13 @@ function positiveSafeInteger(value: number, label: string): number {
     throw new RangeError(`${label} must be a positive safe integer`);
   }
   return value;
+}
+
+function zipPathBytes(path: string): Buffer<ArrayBuffer> {
+  if (path.includes('\0')) {
+    throw new Error('ZIP path must not contain a null byte');
+  }
+  return Buffer.from(`${path}\0`);
 }
 
 function positiveUint32(value: number, label: string): number {

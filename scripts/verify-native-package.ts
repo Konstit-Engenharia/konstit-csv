@@ -49,6 +49,8 @@ const requiredNativeSymbols = [
   'csv_gzip_reader_read',
   'csv_gzip_reader_last_error',
   'csv_zip_reader_entry_name',
+  'csv_zip_directory_open',
+  'csv_zip_directory_next',
   'csv_zip_reader_enable_read_ahead',
   'csv_runtime_supports_avx2',
   'csv_parser_prepare',

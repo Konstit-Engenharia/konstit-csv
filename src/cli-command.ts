@@ -11,7 +11,10 @@ import {
   type ProbeArguments,
 } from './cli-schema.js';
 import { formatBytes } from './format-bytes.js';
-import { inspectCsvFile } from './inspect-file.js';
+import {
+  inspectCsvFile,
+  ZipProbeError,
+} from './inspect-file.js';
 import {
   normalizeFilterColumn,
   validateRegex,
@@ -110,12 +113,70 @@ async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number
     if (delimiterDetail !== undefined) {
       lines.push(`Delimiter detail: ${delimiterDetail}`);
     }
+    if (result.zipEntries !== undefined) {
+      lines.push(formatZipTree(result.zipEntries));
+    }
     output.log(lines.join('\n'));
     return 0;
   } catch (error) {
     output.error(`csv: ${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof ZipProbeError) {
+      if (args.json) {
+        output.log(JSON.stringify({
+          fileSizeBytes: error.fileSizeBytes,
+          compression: 'zip',
+          zipEntries: error.zipEntries,
+          error: error.message,
+        }));
+      } else {
+        output.error(formatZipTree(error.zipEntries));
+        if (error.zipEntries.some((path) => !path.endsWith('/'))) {
+          output.error('Select an archive file with --zip-entry <path>.');
+        }
+      }
+    }
     return 1;
   }
+}
+
+function formatZipTree(entries: readonly string[]): string {
+  const paths = entries.toSorted();
+  const treePaths = new Set(paths);
+  let previous = '';
+  for (const path of paths) {
+    // Include immediate parents and shared branches. Longer directory chains can share one line.
+    const parent = path.lastIndexOf('/', path.length - (path.endsWith('/') ? 2 : 1));
+    if (parent !== -1) {
+      treePaths.add(path.slice(0, parent + 1));
+    }
+    let sharedDirectoryEnd = 0;
+    for (let index = 0; index < path.length && path[index] === previous[index]; ++index) {
+      if (path[index] === '/') {
+        sharedDirectoryEnd = index + 1;
+      }
+    }
+    if (sharedDirectoryEnd !== 0) {
+      treePaths.add(path.slice(0, sharedDirectoryEnd));
+    }
+    previous = path;
+  }
+
+  const lines = ['ZIP archive entries:'];
+  const directories: string[] = [];
+  for (const path of [...treePaths].sort()) {
+    while (directories.length > 0 && !path.startsWith(directories[directories.length - 1] ?? '')) {
+      directories.pop();
+    }
+    const name = path.slice(directories.at(-1)?.length ?? 0);
+    const label = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || name.trim() !== name
+      ? JSON.stringify(name).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => `\\u{${(char.codePointAt(0) ?? 0).toString(16)}}`)
+      : name;
+    lines.push(`${'  '.repeat(directories.length + 1)}${label}`);
+    if (path.endsWith('/')) {
+      directories.push(path);
+    }
+  }
+  return lines.join('\n');
 }
 
 async function runCount(args: CountArguments, output: CliOutput): Promise<number> {

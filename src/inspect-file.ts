@@ -18,7 +18,10 @@ import {
   resolveInputEncoding,
   UTF8_BOM,
 } from './normalize.js';
-import { NativeZipReader } from './zip-reader.js';
+import {
+  NativeZipReader,
+  readZipDirectory,
+} from './zip-reader.js';
 
 export const MAX_INSPECTION_SAMPLE_SIZE = 1024 * 1024;
 type InspectionCompression = Bun.CompressionFormat | 'zip' | 'none';
@@ -45,6 +48,7 @@ interface FileInspection {
   compression: InspectionCompression;
   compressionSource: FormatSource;
   zipEntry: string | null;
+  zipEntries?: readonly string[];
   encoding: string;
   encodingSource: FormatSource;
   delimiter: string | null;
@@ -56,6 +60,16 @@ interface FileInspection {
   minRecordColumns: number | null;
   maxRecordColumns: number | null;
   explanation?: InspectionExplanation;
+}
+
+export class ZipProbeError extends Error {
+  constructor(
+    cause: Error,
+    readonly fileSizeBytes: number,
+    readonly zipEntries: readonly string[],
+  ) {
+    super(cause.message, { cause });
+  }
 }
 
 /** Inspect a bounded sample of the CSV payload; size always refers to the file on disk. */
@@ -85,40 +99,49 @@ export async function inspectCsvFile(path: string, options: InspectionOptions = 
     : configuredCompression === 'auto'
     ? compressionFromPrefix(path, raw) ?? 'none'
     : configuredCompression;
-  let zipEntry: string | null = null;
-  let sample = raw.subarray(0, readSize);
-  if (compression === 'zip') {
-    using reader = new NativeZipReader(path, { format: 'zip', entry: options.zipEntry ?? '*' });
-    zipEntry = reader.entryName;
-    sample = await readCompressedSample(reader.chunks(chunkSize), readSize);
-  } else if (compression !== 'none') {
-    try {
-      sample = await readCompressedSample(readCsvFileChunks(path, { compression, chunkSize }), readSize);
-    } catch (error) {
-      // Two printable bytes (e.g. "H,") can satisfy the zlib header check.
-      // Without a compression extension, accept plain text if inflation rejects it.
-      if (
-        configuredCompression !== 'auto' || compression !== 'deflate' || compressionFromExtension(path) !== undefined
-        || !(error instanceof TypeError)
-        || raw.some((b) => b < 32 && b !== 9 && b !== 10 && b !== 13)
-      ) {
-        throw error;
+  const zipEntries = compression === 'zip' ? readZipDirectory(path) : [];
+  try {
+    let zipEntry: string | null = null;
+    let sample = raw.subarray(0, readSize);
+    if (compression === 'zip') {
+      using reader = new NativeZipReader(path, { format: 'zip', entry: options.zipEntry ?? '*' });
+      zipEntry = reader.entryName;
+      sample = await readCompressedSample(reader.chunks(chunkSize), readSize);
+    } else if (compression !== 'none') {
+      try {
+        sample = await readCompressedSample(readCsvFileChunks(path, { compression, chunkSize }), readSize);
+      } catch (error) {
+        // Two printable bytes (e.g. "H,") can satisfy the zlib header check.
+        // Without a compression extension, accept plain text if inflation rejects it.
+        if (
+          configuredCompression !== 'auto' || compression !== 'deflate' || compressionFromExtension(path) !== undefined
+          || !(error instanceof TypeError)
+          || raw.some((b) => b < 32 && b !== 9 && b !== 10 && b !== 13)
+        ) {
+          throw error;
+        }
+        compression = 'none';
       }
-      compression = 'none';
     }
+    const eof = sample.length <= sampleSize;
+    const prefix = sample.subarray(0, sampleSize);
+    const format = inspectFormat(zipEntry ?? path, prefix, eof, options);
+    return {
+      fileSizeBytes: info.size,
+      sampleBytes: prefix.byteLength,
+      sampleReachedEof: eof,
+      compression,
+      compressionSource,
+      zipEntry,
+      ...(zipEntries.length > 1 || zipEntries.some((entry) => entry.includes('/')) ? { zipEntries } : {}),
+      ...format,
+    };
+  } catch (error) {
+    if (zipEntries.length > 0 && error instanceof Error) {
+      throw new ZipProbeError(error, info.size, zipEntries);
+    }
+    throw error;
   }
-  const eof = sample.length <= sampleSize;
-  const prefix = sample.subarray(0, sampleSize);
-  const format = inspectFormat(zipEntry ?? path, prefix, eof, options);
-  return {
-    fileSizeBytes: info.size,
-    sampleBytes: prefix.byteLength,
-    sampleReachedEof: eof,
-    compression,
-    compressionSource,
-    zipEntry,
-    ...format,
-  };
 }
 
 async function readCompressedSample(

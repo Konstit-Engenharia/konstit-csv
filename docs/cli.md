@@ -83,7 +83,26 @@ and reports whether the sample covers the whole payload. Use `--sample-size 1MiB
 
 The probe recognizes the same stream compression signatures and filename hints as `--compression auto`,
 plus plain files and ZIP archives. It reads the only file in a ZIP automatically after
-ignoring directories and OS metadata. For archives containing multiple data files, pass `--zip-entry path/to/table.csv`.
+ignoring directories and OS metadata. When a ZIP has multiple entries or contains directories, the probe shows
+its file tree. Use a file's full path within the archive to select it.
+
+```text
+$ csv probe tables.zip
+csv: native ZIP reader failed: ZIP entry '*' requires exactly one file in the archive
+ZIP archive entries:
+  reports/
+    june.csv
+    may.csv
+Select an archive file with --zip-entry <path>.
+
+$ csv probe tables.zip --zip-entry reports/june.csv
+```
+
+When selection or inspection fails after the directory is read, the text tree is written to stderr and the command exits with code 1. With `--json`,
+stdout contains a JSON object with `fileSizeBytes`, `compression`, `zipEntries`, and `error` when the
+archive directory could be listed. Successful JSON reports for ZIPs with multiple entries or directories
+include `zipEntries`, an array of member paths in central-directory order, decoded as UTF-8. Directory paths end in `/`.
+
 The report displays the selected member name as UTF-8. Its extension supplies the same delimiter hint whether the
 member was selected automatically or by name. For example, `parts.tsv` favors a tab when tabs and commas
 both occur consistently.

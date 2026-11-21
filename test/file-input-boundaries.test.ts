@@ -29,6 +29,7 @@ import { native } from '../src/native.ts';
 import { CsvStrictSchemaValidator } from '../src/strict-schema.ts';
 import {
   NativeZipReader,
+  readZipDirectory,
   readZipEntryChunks,
 } from '../src/zip-reader.ts';
 import { createZip } from './zip-fixture.ts';
@@ -238,8 +239,25 @@ test('file inspection distinguishes false deflate signatures from corrupt binary
   expect((await inspectCsvFile(path)).compression).toBe('none');
   await assert.rejects(inspectCsvFile(path, { zipEntry: 'data.csv' }), /requires a ZIP archive/);
   await assert.rejects(inspectCsvFile(directory), /requires a regular file/);
+  await assert.rejects(inspectCsvFile(path, { sampleSize: 0 }), /sample size must be between 1 byte and 1 MiB/);
   await Bun.write(path, Buffer.from([0x48, 0x2c, 0xff, 0x01]));
   await assert.rejects(inspectCsvFile(path), TypeError);
+});
+
+test('ZIP directory listing rejects invalid central directories and releases its native reader', async () => {
+  const path = join(directory, 'invalid-central-directory.zip');
+  const archive = Buffer.from(createZip([{ data: Buffer.from('a,b\n'), method: 0, name: 'rows.csv' }]));
+  const centralDirectoryOffset = archive.readUInt32LE(archive.length - 6);
+  archive[centralDirectoryOffset] = 0;
+  await Bun.write(path, archive);
+  using destroy = spyOn(native.symbols, 'csv_zip_reader_destroy');
+  expect(() => readZipDirectory(path)).toThrow('ZIP central directory header is invalid');
+  expect(destroy).toHaveBeenCalledTimes(1);
+
+  using openDirectory = spyOn(native.symbols, 'csv_zip_directory_open');
+  openDirectory.mockReturnValueOnce(null);
+  expect(() => readZipDirectory(path)).toThrow('failed to open native ZIP directory');
+  expect(destroy).toHaveBeenCalledTimes(1);
 });
 
 test('probe reports an explicit Latin-1 encoding even when the sample is ASCII', async () => {

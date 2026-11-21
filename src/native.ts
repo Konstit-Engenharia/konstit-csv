@@ -273,6 +273,12 @@ const CSV_SYMBOLS = {
     returns: 'ptr',
   },
   // C signature:
+  // void* csv_zip_directory_open(const char* path);
+  csv_zip_directory_open: { args: ['cstring'], returns: 'ptr' },
+  // C signature:
+  // const char* csv_zip_directory_next(void* reader, uint32_t* length);
+  csv_zip_directory_next: { args: ['ptr', 'buffer'], returns: 'ptr' },
+  // C signature:
   // void csv_zip_reader_enable_read_ahead(void* reader, uint32_t chunk_size);
   csv_zip_reader_enable_read_ahead: {
     args: ['ptr', 'u32'],

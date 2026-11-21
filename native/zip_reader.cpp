@@ -96,10 +96,29 @@ struct zip_entry_metadata {
   uint64_t local_header_offset = 0;
 };
 
+struct zip_directory {
+  uint64_t cursor = 0;
+  uint64_t end = 0;
+  uint64_t entries_remaining = 0;
+};
+
+struct zip_directory_entry {
+  std::array<uint8_t, central_directory_header_size> header{};
+  std::vector<uint8_t> name;
+  uint64_t extra_offset = 0;
+  uint16_t extra_size = 0;
+};
+
 } // namespace
 
 class zip_reader {
 public:
+  explicit zip_reader(const char* path) {
+    if (open_file(path)) {
+      locate_central_directory(directory_);
+    }
+  }
+
   zip_reader(const char* path, const uint8_t* entry_name, size_t entry_name_len, uint64_t maximum_output_size,
              uint32_t maximum_compression_ratio)
       : maximum_output_size_(maximum_output_size), maximum_compression_ratio_(maximum_compression_ratio) {
@@ -126,13 +145,8 @@ public:
       return;
     }
 
-    file_ = std::fopen(path, "rb");
-    if (file_ == nullptr) {
-      fail("failed to open ZIP file");
-      return;
-    }
-    if (!find_file_size() || !locate_entry() || !open_entry()) {
-      return;
+    if (open_file(path) && locate_entry()) {
+      open_entry();
     }
   }
 
@@ -180,11 +194,39 @@ public:
 
   std::string_view entry_name() const { return entry_name_; }
 
+  std::string_view next_directory_name() {
+    if (status_ != chunk_status::reading) {
+      return {};
+    }
+    while (directory_.entries_remaining != 0) {
+      if (!read_directory_entry(directory_, directory_entry_)) {
+        return {};
+      }
+      const auto& name = directory_entry_.name;
+      if (!name.empty()) {
+        return {reinterpret_cast<const char*>(name.data()), name.size()};
+      }
+    }
+    status_ = chunk_status::done;
+    return {};
+  }
+
   const char* last_error() const { return status() == chunk_status::error ? error_.c_str() : ""; }
 
 private:
   uint64_t read_entry(uint8_t* output, uint32_t capacity) {
     return entry_.method == stored_method ? read_stored(output, capacity) : read_deflated(output, capacity);
+  }
+
+  bool open_file(const char* path) {
+    if (path == nullptr) {
+      return fail("ZIP path is null");
+    }
+    file_ = std::fopen(path, "rb");
+    if (file_ == nullptr) {
+      return fail("failed to open ZIP file");
+    }
+    return find_file_size();
   }
 
   bool find_file_size() {
@@ -223,7 +265,7 @@ private:
     return true;
   }
 
-  bool locate_entry() {
+  bool locate_central_directory(zip_directory& directory) {
     if (file_size_ < end_of_central_directory_size) {
       return fail("ZIP file is too small");
     }
@@ -309,32 +351,54 @@ private:
     if (entry_count > central_directory_size / central_directory_header_size) {
       return fail("ZIP central directory entry count is invalid");
     }
+    directory = {central_directory_offset, central_directory_end, entry_count};
+    return true;
+  }
 
+  bool read_directory_entry(zip_directory& directory, zip_directory_entry& entry) {
+    if (!read_exact_at(directory.cursor, entry.header.data(), entry.header.size())) {
+      return false;
+    }
+    const uint8_t* header = entry.header.data();
+    if (read_u32(header) != central_directory_header_signature) {
+      return fail("ZIP central directory header is invalid");
+    }
+
+    const uint16_t name_size = read_u16(header + 28);
+    const uint16_t extra_size = read_u16(header + 30);
+    const uint16_t comment_size = read_u16(header + 32);
+    const uint64_t record_size =
+        central_directory_header_size + static_cast<uint64_t>(name_size) + extra_size + comment_size;
+    uint64_t next_cursor = 0;
+    if (!add_within(directory.cursor, record_size, directory.end, next_cursor)) {
+      return fail("ZIP central directory entry is truncated");
+    }
+
+    entry.name.resize(name_size);
+    if (!read_exact_at(directory.cursor + central_directory_header_size, entry.name.data(), entry.name.size())) {
+      return false;
+    }
+    entry.extra_offset = directory.cursor + central_directory_header_size + name_size;
+    entry.extra_size = extra_size;
+    directory.cursor = next_cursor;
+    --directory.entries_remaining;
+    return true;
+  }
+
+  bool locate_entry() {
+    zip_directory directory;
+    if (!locate_central_directory(directory)) {
+      return false;
+    }
+    central_directory_offset_ = directory.cursor;
     const bool select_only_file = entry_name_ == "*";
     bool found = false;
-    uint64_t cursor = central_directory_offset;
-    for (uint64_t entry_index = 0; entry_index < entry_count; ++entry_index) {
-      std::array<uint8_t, central_directory_header_size> header{};
-      if (!read_exact_at(cursor, header.data(), header.size())) {
+    zip_directory_entry candidate;
+    while (directory.entries_remaining != 0) {
+      if (!read_directory_entry(directory, candidate)) {
         return false;
       }
-      if (read_u32(header.data()) != central_directory_header_signature) {
-        return fail("ZIP central directory header is invalid");
-      }
-
-      const uint16_t name_size = read_u16(header.data() + 28);
-      const uint16_t extra_size = read_u16(header.data() + 30);
-      const uint16_t comment_size = read_u16(header.data() + 32);
-      uint64_t variable_size = static_cast<uint64_t>(name_size) + extra_size + comment_size;
-      uint64_t next_cursor = 0;
-      if (!add_within(cursor, central_directory_header_size + variable_size, central_directory_end, next_cursor)) {
-        return fail("ZIP central directory entry is truncated");
-      }
-
-      std::vector<uint8_t> name(name_size);
-      if (!read_exact_at(cursor + central_directory_header_size, name.data(), name.size())) {
-        return false;
-      }
+      const auto& name = candidate.name;
       const bool is_file = !name.empty() && name.back() != '/';
       const bool matches =
           select_only_file
@@ -348,11 +412,11 @@ private:
           }
           return fail("ZIP contains duplicate entries with the requested name");
         }
-        std::vector<uint8_t> extra(extra_size);
-        if (!read_exact_at(cursor + central_directory_header_size + name_size, extra.data(), extra.size())) {
+        std::vector<uint8_t> extra(candidate.extra_size);
+        if (!read_exact_at(candidate.extra_offset, extra.data(), extra.size())) {
           return false;
         }
-        if (!parse_entry_metadata(header, extra)) {
+        if (!parse_entry_metadata(candidate.header, extra)) {
           return false;
         }
         if (select_only_file) {
@@ -360,7 +424,6 @@ private:
         }
         found = true;
       }
-      cursor = next_cursor;
     }
 
     if (!found) {
@@ -369,7 +432,6 @@ private:
       }
       return fail("requested ZIP entry was not found");
     }
-    central_directory_offset_ = central_directory_offset;
     return true;
   }
 
@@ -634,6 +696,8 @@ private:
   std::string entry_name_;
   std::string error_;
   zip_entry_metadata entry_;
+  zip_directory directory_;
+  zip_directory_entry directory_entry_;
   chunk_status status_ = chunk_status::reading;
   uint64_t file_size_ = 0;
   uint64_t central_directory_offset_ = 0;
@@ -659,6 +723,17 @@ CSV_EXPORT void* csv_zip_reader_create(const char* path, const uint8_t* entry_na
 }
 
 CSV_EXPORT void csv_zip_reader_destroy(void* reader) { delete static_cast<csv_native::zip_reader*>(reader); }
+
+CSV_EXPORT void* csv_zip_directory_open(const char* path) { return new (std::nothrow) csv_native::zip_reader(path); }
+
+CSV_EXPORT const char* csv_zip_directory_next(void* reader, uint32_t* length) {
+  if (reader == nullptr || length == nullptr) {
+    return nullptr;
+  }
+  const auto name = static_cast<csv_native::zip_reader*>(reader)->next_directory_name();
+  *length = static_cast<uint32_t>(name.size());
+  return name.data();
+}
 
 CSV_EXPORT const char* csv_zip_reader_entry_name(void* reader, uint32_t* length) {
   if (reader == nullptr || length == nullptr) {
