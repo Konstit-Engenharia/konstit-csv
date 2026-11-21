@@ -683,12 +683,13 @@ export function scanDelimiterCounts(
   for (let index = 0; index < probe.byteLength; ++index) {
     const byte = probe[index];
     if (quote && byte === 0x22) {
-      rowHasContent = true;
       if (inQuotes && probe[index + 1] === 0x22) {
         ++index;
-        continue;
+      } else if (inQuotes || !rowHasContent || isDelimiterCandidate(probe[index - 1])) {
+        // Before choosing a delimiter, any candidate can start a field.
+        inQuotes = !inQuotes;
       }
-      inQuotes = !inQuotes;
+      rowHasContent = true;
       continue;
     }
 
@@ -721,6 +722,10 @@ export function scanDelimiterCounts(
     rows.push(counts);
   }
   return rows;
+}
+
+export function isDelimiterCandidate(byte: number | undefined): boolean {
+  return DELIMITER_CANDIDATES.some((candidate) => candidate.byte === byte);
 }
 
 function delimiterFromExtension(path: string): CsvDelimiter | undefined {

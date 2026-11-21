@@ -300,6 +300,16 @@ describe('csv CLI', () => {
     );
   });
 
+  test('probe counts records and columns when quotes are literal or escaped', async () => {
+    const path = join(temporaryDirectory, 'literal-quotes.csv');
+    await Bun.write(path, 'a"b,c\r\nx,"a""b\nc"\r\n');
+    for (const delimiter of [',', 'auto']) {
+      const result = await runCli('probe', path, '--delimiter', delimiter, '--json');
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout.toString())).toMatchObject({ delimiter: ',', lineEnding: 'CRLF', firstRecordColumns: 2 });
+    }
+  });
+
   test('probe uses the only ZIP entry or the named entry in a multi-file archive', async () => {
     const single = await runCli('probe', join(temporaryDirectory, 'input.zip'));
     expect(single.exitCode).toBe(0);

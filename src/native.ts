@@ -102,6 +102,9 @@ const CSV_SYMBOLS = {
   // uint64_t csv_parser_physical_rows(void* parser);
   csv_parser_physical_rows: { args: ['ptr'], returns: 'u64' },
   // C signature:
+  // bool csv_parser_has_pending_record(void* parser);
+  csv_parser_has_pending_record: { args: ['ptr'], returns: 'bool' },
+  // C signature:
   // void* csv_parser_take_skipped_header(void* parser);
   csv_parser_take_skipped_header: { args: ['ptr'], returns: 'ptr' },
   // C signature:
@@ -212,9 +215,9 @@ const CSV_SYMBOLS = {
     returns: 'cstring',
   },
   // C signature:
-  // void* csv_parser_find_split_offsets(const char* path, uint64_t shard_count, uint8_t delimiter);
-  csv_parser_find_split_offsets: {
-    args: ['cstring', 'u64', 'u8'],
+  // void* csv_parser_find_split_offsets_v2(const char* path, uint64_t shard_count, uint8_t delimiter, bool strip_utf8_bom);
+  csv_parser_find_split_offsets_v2: {
+    args: ['cstring', 'u64', 'u8', 'bool'],
     returns: 'ptr',
   },
   // C signature:

@@ -10,8 +10,10 @@ namespace {
 namespace hn = hwy::HWY_NAMESPACE;
 constexpr size_t row_limit = 128;
 constexpr auto candidates = std::to_array<uint8_t>({',', '\t', ';', '|', ':', '^', '~', '@'});
+constexpr uint8_t not_a_candidate = candidates.size();
 constexpr auto candidate_index = [] {
-  std::array<uint8_t, 128> indices{};
+  std::array<uint8_t, 256> indices{};
+  indices.fill(not_a_candidate);
   for (size_t i = 0; i < candidates.size(); ++i)
     indices[candidates[i]] = i;
   return indices;
@@ -46,6 +48,7 @@ extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_fo
   const size_t width = hn::Lanes(d);
   RowCounts counts{{}, output};
   bool quoted = false;
+  bool escaped_quote = false;
   size_t row_start = 0;
   bool valid_utf8 = true;
   bool has_c1 = false;
@@ -101,8 +104,18 @@ extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_fo
       events &= events - 1;
       const uint8_t c = bytes[i];
       if (c == '"') {
-        // An escaped pair toggles twice with no separator between the quotes.
-        quoted = !quoted;
+        if (quoted) {
+          if (escaped_quote) {
+            escaped_quote = false;
+          } else if (i + 1 < size && bytes[i + 1] == '"') {
+            escaped_quote = true;
+          } else {
+            quoted = false;
+          }
+        } else if (i == row_start || candidate_index[bytes[i - 1]] != not_a_candidate) {
+          // Before choosing a delimiter, any candidate can start a field.
+          quoted = true;
+        }
       } else if (!quoted) {
         if (c == '\n' || c == '\r') {
           if (i > row_start)

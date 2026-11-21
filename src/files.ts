@@ -103,21 +103,25 @@ export function countTrustedNewlineRows(buffer: NodeJS.TypedArray | DataView): n
  * one-character delimiter.
  *
  * @param path Path to the uncompressed CSV file.
- * @param shardCount Desired number of shards. It must be a positive integer.
+ * @param shardCount Desired number of shards. It must be a positive safe integer.
  * @param delimiter One-byte CSV delimiter; defaults to `,`.
  * @returns Nondecreasing byte offsets suitable as half-open shard starts and ends.
- * @throws {RangeError} If `shardCount` is not a positive integer.
+ * @throws {RangeError} If `shardCount` is not a positive safe integer.
  * @throws If `delimiter` is not exactly one character or the native scan fails.
  */
-export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimiter = ','): number[] {
-  if (!Number.isInteger(shardCount) || shardCount <= 0) {
+export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimiter = ',', encoding: 'utf8' | 'latin1' = 'utf8'): number[] {
+  if (!Number.isSafeInteger(shardCount) || shardCount <= 0) {
     throw new RangeError(`invalid shard count: ${shardCount}`);
   }
+  if (path.includes('\0')) {
+    throw new TypeError('CSV path must not contain a null byte');
+  }
 
-  const batch = native.symbols.csv_parser_find_split_offsets(
+  const batch = native.symbols.csv_parser_find_split_offsets_v2(
     Buffer.from(`${path}\0`),
     BigInt(shardCount),
-    delimiterByte(delimiter, 'latin1'),
+    delimiterByte(delimiter, encoding),
+    encoding === 'utf8',
   );
   if (batch === null) {
     throw new Error(`native CSV split offset scan failed: ${path}`);
@@ -142,14 +146,14 @@ export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimi
  * are inclusive.
  *
  * @param path Path to the uncompressed CSV file.
- * @param shardCount Desired number of shards. It must be a positive integer.
+ * @param shardCount Desired number of shards. It must be a positive safe integer.
  * @param delimiter One-byte CSV delimiter; defaults to `,`.
  * @returns Non-empty, record-safe ranges in file order.
- * @throws {RangeError} If `shardCount` is not a positive integer.
+ * @throws {RangeError} If `shardCount` is not a positive safe integer.
  * @throws If `delimiter` is not exactly one character or the native scan fails.
  */
-export function findCsvSafeShards(path: string, shardCount: number, delimiter = ','): CsvShard[] {
-  const offsets = findCsvSafeSplitOffsets(path, shardCount, delimiter);
+export function findCsvSafeShards(path: string, shardCount: number, delimiter = ',', encoding: 'utf8' | 'latin1' = 'utf8'): CsvShard[] {
+  const offsets = findCsvSafeSplitOffsets(path, shardCount, delimiter, encoding);
   const shards: CsvShard[] = [];
   for (let index = 0; index < offsets.length - 1; ++index) {
     const start = offsets[index] ?? 0;

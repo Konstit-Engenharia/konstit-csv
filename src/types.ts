@@ -505,14 +505,23 @@ interface CsvStrictOperationOptions {
 /** Mapping the shared properties once gives both validation modes the same documented editor symbols. */
 type CsvValidationOptions<TOptions> = Readonly<TOptions> & (CsvNonStrictOperationOptions | CsvStrictOperationOptions);
 
-/** Options for parsing an in-memory buffer into materialized rows. */
-export type CsvParseOptions<TColumns extends CsvColumns | undefined = undefined> =
-  & CsvValidationOptions<CsvOperationOptions<TColumns>>
+type CsvParseBaseOptions =
+  & Omit<CsvOperationOptions<undefined>, 'columns'>
   & CsvTransformOptions
   & {
     /** Input field encoding used when decoding bytes into JavaScript strings. Defaults to `'utf8'`. */
     readonly encoding?: CsvEncoding;
   };
+
+/** Options for parsing an in-memory buffer into materialized rows. */
+export type CsvParseOptions<TColumns extends CsvColumns | undefined = undefined> = CsvValidationOptions<
+  CsvParseBaseOptions & CsvColumnSelection<TColumns>
+>;
+
+/** Buffer options that guarantee the specified projection for every returned record. */
+export type CsvProjectedParseOptions<TColumns extends CsvColumns> = CsvValidationOptions<
+  CsvParseBaseOptions & Required<CsvColumnSelection<TColumns>>
+>;
 
 type CsvRowsBaseOptions =
   & Omit<CsvFileOperationOptions<undefined>, 'columns'>

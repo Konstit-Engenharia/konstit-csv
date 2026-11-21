@@ -4,6 +4,8 @@ import type {
   CsvRowsOptions,
 } from './types.js';
 
+type UnknownOptionKeys<TOptions, TShape> = TOptions extends unknown ? Exclude<keyof TOptions, keyof TShape> : never;
+
 /**
  * Preserve literal column inference for `csv.rows()` options.
  *
@@ -27,7 +29,7 @@ import type {
 export function defineRowsOptions<
   const TColumns extends CsvColumns | undefined,
   const TOptions extends CsvRowsOptions<TColumns>,
->(options: TOptions): TOptions {
+>(options: TOptions & Record<UnknownOptionKeys<TOptions, CsvRowsOptions<TColumns>>, never>): TOptions {
   return options;
 }
 
@@ -40,6 +42,8 @@ export function defineRowsOptions<
  * @param options - Type-checked count options.
  * @returns The same options object, with its literal type preserved.
  */
-export function defineCountOptions<const TOptions extends CsvCountOptions>(options: TOptions): TOptions {
+export function defineCountOptions<const TOptions extends CsvCountOptions>(
+  options: TOptions & Record<UnknownOptionKeys<TOptions, CsvCountOptions>, never>,
+): TOptions {
   return options;
 }

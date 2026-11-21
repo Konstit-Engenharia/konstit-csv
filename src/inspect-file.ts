@@ -2,8 +2,8 @@ import { stat } from 'node:fs/promises';
 import {
   compressionFromExtension,
   compressionFromPrefix,
-  DELIMITER_CANDIDATES,
   FILE_PROBE_SIZE,
+  isDelimiterCandidate,
   isZipSignature,
   readCsvFileChunks,
   scanCsvFileFormat,
@@ -160,38 +160,47 @@ function inspectDelimiter(
   return { delimiter: null, delimiterSource: null, delimiterReason: reason } as const;
 }
 
-// A newline inside a quoted field is data. Two escaped quotes toggle the state
-// twice without exposing any intervening bytes as structural characters.
 function inspectRecords(bytes: Uint8Array, eof: boolean, delimiter: string | null) {
   const separator = delimiter?.charCodeAt(0);
   const endings = new Set<string>();
   let quoted = false;
+  let atFieldStart = true;
   let firstRecord = true;
   let columns = 1;
   let unknownWidth = false;
   for (let i = 0; i < bytes.length; ++i) {
     const byte = bytes[i];
-    if (byte === 0x22) {
-      quoted = !quoted;
-    } else if (!quoted) {
-      if (byte === 13 || byte === 10) {
-        firstRecord = false;
-        if (byte === 13 && bytes[i + 1] === 10) {
-          endings.add('CRLF');
+    if (quoted) {
+      if (byte === 0x22) {
+        if (bytes[i + 1] === 0x22) {
           ++i;
-        } else if (byte === 13 && i + 1 === bytes.length && !eof) {
-          // The LF of a CRLF pair might be outside the sample.
-          break;
         } else {
-          endings.add(byte === 10 ? 'LF' : 'CR');
-        }
-      } else if (firstRecord) {
-        if (byte === separator) {
-          ++columns;
-        } else if (separator === undefined && DELIMITER_CANDIDATES.some((candidate) => candidate.byte === byte)) {
-          unknownWidth = true;
+          quoted = false;
         }
       }
+      continue;
+    }
+    if (byte === 13 || byte === 10) {
+      firstRecord = false;
+      atFieldStart = true;
+      if (byte === 13 && bytes[i + 1] === 10) {
+        endings.add('CRLF');
+        ++i;
+      } else if (byte === 13 && i + 1 === bytes.length && !eof) {
+        // The LF of a CRLF pair might be outside the sample.
+        break;
+      } else {
+        endings.add(byte === 10 ? 'LF' : 'CR');
+      }
+      continue;
+    }
+    if (byte === 0x22 && atFieldStart) {
+      quoted = true;
+    }
+    atFieldStart = separator === undefined ? isDelimiterCandidate(byte) : byte === separator;
+    if (firstRecord && atFieldStart) {
+      ++columns;
+      unknownWidth = separator === undefined;
     }
   }
   const firstComplete = !firstRecord || (eof && !quoted);

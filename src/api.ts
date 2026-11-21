@@ -26,7 +26,6 @@ import {
 } from './latin1-rows.js';
 import { latin1RowsParser } from './native.js';
 import {
-  delimiterByte,
   normalizeFixedColumnsCount,
   prepareCsvBufferInput,
   resolveInputEncoding,
@@ -50,6 +49,7 @@ import type {
   CsvNativeFilterProgramEntry,
   CsvParseOptions,
   CsvParserOptions,
+  CsvProjectedParseOptions,
   CsvProjectedRow,
   CsvProjectedRowsOptions,
   CsvRawRecordBatchesOptions,
@@ -73,10 +73,18 @@ import type {
  * @returns A promise that resolves to the materialized rows in input order.
  * @throws {Error} If buffer options are invalid or a consumed record fails validation.
  */
-export async function parse<TColumns extends CsvColumns | undefined = undefined>(
+export function parse<TColumns extends CsvColumns>(
   buffer: NodeJS.TypedArray | DataView,
-  suppliedOptions: CsvParseOptions<TColumns> = {},
-): Promise<CsvProjectedRow<TColumns>[]> {
+  suppliedOptions: CsvProjectedParseOptions<TColumns>,
+): Promise<CsvProjectedRow<TColumns>[]>;
+export function parse<TColumns extends CsvColumns | undefined = undefined>(
+  buffer: NodeJS.TypedArray | DataView,
+  suppliedOptions?: CsvParseOptions<TColumns>,
+): Promise<CsvRow[]>;
+export async function parse(
+  buffer: NodeJS.TypedArray | DataView,
+  suppliedOptions: CsvParseOptions<CsvColumns | undefined> = {},
+): Promise<CsvRow[]> {
   const options = snapshotCsvOptions(suppliedOptions);
   if ('compression' in options && options.compression !== undefined) {
     throw new Error('parse() does not support compression; pass decompressed bytes or use a file API');
@@ -94,7 +102,7 @@ export async function parse<TColumns extends CsvColumns | undefined = undefined>
     filters,
     options.transform,
   );
-  return consumeBatchRows<TColumns>(parser.writeBatch(input.bytes, true), columns, projected);
+  return consumeBatchRows(parser.writeBatch(input.bytes, true), columns, projected);
 }
 
 /**
@@ -230,12 +238,13 @@ export async function count(path: CsvInput, suppliedOptions: CsvCountOptions = {
  * @param shardCount - Desired number of partitions; the result may contain fewer non-empty shards.
  * @param suppliedOptions - Explicit delimiter and file parser options. Compression is unavailable.
  * @returns Monotonically increasing byte offsets, including `0` and the file-length boundary.
- * @throws {RangeError} If `shardCount` is not a positive integer.
+ * @throws {RangeError} If `shardCount` is not a positive safe integer.
  * @throws {Error} If the input is compressed, the encoding requires transcoding, or the delimiter is automatic or invalid.
  */
 function findCsvSafeSplitOffsets(path: string, shardCount: number, suppliedOptions: CsvShardingOptions = {}): number[] {
   const options = snapshotCsvOptions(suppliedOptions);
-  return findCsvSafeSplitOffsetsNative(path, shardCount, shardingDelimiter(options, 'CSV split offset scanning'));
+  const encoding = shardingEncoding(options, 'CSV split offset scanning');
+  return findCsvSafeSplitOffsetsNative(path, shardCount, options.delimiter, encoding);
 }
 
 /**
@@ -249,15 +258,16 @@ function findCsvSafeSplitOffsets(path: string, shardCount: number, suppliedOptio
  * @param shardCount - Desired number of partitions; the result may contain fewer shards.
  * @param suppliedOptions - Explicit delimiter and file parser options. Compression is unavailable.
  * @returns Non-empty, ordered byte ranges with inclusive endpoints.
- * @throws {RangeError} If `shardCount` is not a positive integer.
+ * @throws {RangeError} If `shardCount` is not a positive safe integer.
  * @throws {Error} If the input is compressed, the encoding requires transcoding, or the delimiter is automatic or invalid.
  */
 function findCsvSafeShards(path: string, shardCount: number, suppliedOptions: CsvShardingOptions = {}): CsvShard[] {
   const options = snapshotCsvOptions(suppliedOptions);
-  return findCsvSafeShardsNative(path, shardCount, shardingDelimiter(options, 'CSV shard scanning'));
+  const encoding = shardingEncoding(options, 'CSV shard scanning');
+  return findCsvSafeShardsNative(path, shardCount, options.delimiter, encoding);
 }
 
-function shardingDelimiter(options: CsvShardingOptions, operation: string): string {
+function shardingEncoding(options: CsvShardingOptions, operation: string): 'utf8' | 'latin1' {
   rejectCompressedSharding(options, operation);
   rejectAutoDelimiterSharding(options, operation);
   if (('quote' in options && options.quote === false) || ('recordDelimiter' in options && options.recordDelimiter !== undefined)) {
@@ -267,8 +277,7 @@ function shardingDelimiter(options: CsvShardingOptions, operation: string): stri
   if (typeof encoding !== 'string') {
     throw new Error(`${operation} requires a native UTF-8 or Latin-1 encoding because offsets refer to the source file`);
   }
-  delimiterByte(options.delimiter ?? ',', encoding);
-  return options.delimiter ?? ',';
+  return encoding;
 }
 
 /**
@@ -354,8 +363,9 @@ export const csv = {
   batches,
   /**
    * Count CSV records without materializing them.
-   * Counting supports compression and automatic encoding and delimiter detection. Filters require non-strict parsing.
-   * @param path - Path to the CSV file.
+   * Counting supports compression and automatic encoding and delimiter detection.
+   * Strict validation checks physical records before applying filters.
+   * @param path - A filesystem path or a single-pass source of CSV byte chunks.
    * @param suppliedOptions - File, filter, and validation settings.
    * @returns A promise containing the record count.
    * @example
@@ -407,14 +417,14 @@ function toParserOptions(
   };
 }
 
-function consumeBatchRows<TColumns extends CsvColumns | undefined>(
+function consumeBatchRows(
   nativeBatch: NativeCsvBatch,
   columns: CsvColumns | undefined,
   projected: boolean,
   target: CsvRow[] = [],
-): CsvProjectedRow<TColumns>[] {
+): CsvRow[] {
   using batch = nativeBatch;
-  return batch.rowsInto(target, projected ? undefined : columns) as CsvProjectedRow<TColumns>[];
+  return batch.rowsInto(target, projected ? undefined : columns);
 }
 
 function toNativeFilters(where: CsvFilter | undefined): readonly CsvNativeFilterProgramEntry[] | undefined {

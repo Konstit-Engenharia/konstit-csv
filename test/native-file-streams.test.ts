@@ -3,6 +3,12 @@ import {
   expect,
   test,
 } from 'bun:test';
+import {
+  mkdtemp,
+  rm,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { csv } from '../src/index.ts';
 import { csvFixturePath } from './fixtures.ts';
 
@@ -22,5 +28,20 @@ describe('NativeCsvParser file streams', () => {
     expect(csv.findCsvSafeSplitOffsets(crlfPath, 2, { delimiter: ';' })).toEqual([0, 15, 20]);
     expect(csv.findCsvSafeSplitOffsets(crlfPath, 4, { delimiter: ';' })).toEqual([0, 5, 15, 20]);
     expect(csv.findCsvSafeSplitOffsets(escapedPath, 2, { delimiter: ';' })).toEqual([0, 12, 18]);
+  });
+
+  test('shards BOM-prefixed UTF-8 without splitting the first record', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'csv-shard-bom-'));
+    try {
+      const path = join(directory, 'data.csv');
+      await Bun.write(path, '\uFEFF"first\nsecond",x\nnext,y\n');
+      expect(csv.findCsvSafeSplitOffsets(path, 4)).toEqual([0, 20, 27]);
+      expect(csv.findCsvSafeShards(path, Number.MAX_SAFE_INTEGER)).toEqual([{ start: 0, end: 19 }, { start: 20, end: 26 }]);
+      expect(csv.findCsvSafeSplitOffsets(path, 4, { encoding: 'latin1' })).toEqual([0, 10, 20, 27]);
+      expect(() => csv.findCsvSafeSplitOffsets(path, Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError);
+      expect(() => csv.findCsvSafeShards(`${path}\0suffix`, 4)).toThrow('null byte');
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

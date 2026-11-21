@@ -78,6 +78,35 @@ test('shares one skip and limit across manual projected batches and count calls'
   expect(parser.end()).toEqual([]);
 });
 
+test('manual parsers reject materialization until a pending count record is finished', () => {
+  for (const options of [{}, { encoding: 'latin1' }, { columns: [0, 1] }, { fixedColumns: 2 }, { strict: true }] as const) {
+    using parser = new NativeCsvParser(options);
+    expect(parser.writeCount(Buffer.from('alpha,"be'))).toBe(0);
+    expect(() => parser.write(Buffer.from('ta"\n'))).toThrow('count record is pending');
+    expect(() => parser.endBatch()).toThrow('count record is pending');
+    expect(parser.writeCount(Buffer.from('ta"\r'))).toBe(1);
+    expect(parser.write(Buffer.from('\nnext,row\n'))).toEqual([['next', 'row']]);
+    expect(parser.writeCount(Buffer.from('another,partial'))).toBe(0);
+    parser.reset();
+    expect(parser.write(Buffer.from('clean,row'), true)).toEqual([['clean', 'row']]);
+  }
+
+  using skipped = new NativeCsvParser({ skipRows: 1 });
+  expect(skipped.writeCount(Buffer.from('skipped'))).toBe(0);
+  expect(() => skipped.write(Buffer.from('\nkept\n'))).toThrow('count record is pending');
+  expect(skipped.endCount()).toBe(0);
+  expect(skipped.write(Buffer.from('kept\n'), true)).toEqual([['kept']]);
+});
+
+test('manual schema errors stay active across counting and materialization until reset', () => {
+  using parser = new NativeCsvParser({ strict: true, expectedHeaders: ['name'] });
+  expect(() => parser.writeCount(Buffer.from('wrong\n'))).toThrow('header mismatch');
+  expect(() => parser.write(Buffer.from('value\n'))).toThrow('header mismatch');
+  expect(() => parser.endCount()).toThrow('header mismatch');
+  parser.reset();
+  expect(parser.write(Buffer.from('name\nvalue\n'), true)).toEqual([['name'], ['value']]);
+});
+
 test.each(['utf8', 'latin1'] as const)('strict %s validation includes the skipped prefix and stops at the limit', async (encoding) => {
   const bytes = Buffer.from('id,name\r\n1,one\r\n2,two\r\ninvalid"suffix', encoding);
   const options = { encoding, strict: true, skipRows: 2, limit: 1, expectedHeaders: ['id', 'name'], minDataRows: 2 } as const;

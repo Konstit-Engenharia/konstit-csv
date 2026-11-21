@@ -342,87 +342,80 @@ HWY_ATTR uint64_t count_trusted_newlines(const uint8_t* data, size_t len) {
 }
 
 std::unique_ptr<csv_split_offsets_batch> find_csv_safe_split_offsets(const char* path, size_t shard_count,
-                                                                     uint8_t delimiter) {
+                                                                     uint8_t delimiter, bool strip_utf8_bom) {
   if (path == nullptr || path[0] == '\0' || shard_count == 0 || delimiter == 0 || delimiter == '\n' ||
       delimiter == '\r' || delimiter == '"') {
     return nullptr;
   }
 
-  std::FILE* file = std::fopen(path, "rb");
-  if (file == nullptr) {
+  const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), std::fclose);
+  if (!file) {
     return nullptr;
   }
 
-  if (std::fseek(file, 0, SEEK_END) != 0) {
-    std::fclose(file);
+  if (std::fseek(file.get(), 0, SEEK_END) != 0) {
     return nullptr;
   }
-  const int64_t size_long = std::ftell(file);
+  const int64_t size_long = std::ftell(file.get());
   if (size_long < 0) {
-    std::fclose(file);
     return nullptr;
   }
   const uint64_t file_size = static_cast<uint64_t>(size_long);
-  if (std::fseek(file, 0, SEEK_SET) != 0) {
-    std::fclose(file);
+  auto batch = std::make_unique<csv_split_offsets_batch>();
+  batch->offsets.push_back(0);
+  if (file_size == 0) {
+    return batch;
+  }
+  if (shard_count == 1) {
+    batch->offsets.push_back(file_size);
+    return batch;
+  }
+  if (std::fseek(file.get(), 0, SEEK_SET) != 0) {
     return nullptr;
   }
 
-  auto batch = std::make_unique<csv_split_offsets_batch>();
-  batch->offsets.reserve(shard_count + 1);
-  batch->offsets.push_back(0);
-  if (file_size == 0) {
-    std::fclose(file);
-    return batch;
-  }
-
-  std::vector<uint64_t> targets;
-  targets.reserve(shard_count > 1 ? shard_count - 1 : 0);
-  for (size_t shard_index = 1; shard_index < shard_count; ++shard_index) {
-    targets.push_back((file_size * static_cast<uint64_t>(shard_index)) / static_cast<uint64_t>(shard_count));
-  }
-  if (targets.empty()) {
-    batch->offsets.push_back(file_size);
-    std::fclose(file);
-    return batch;
-  }
-
   std::vector<uint8_t> buffer(8 * 1024 * 1024);
-  size_t target_index = 0;
+  uint64_t target = file_size / shard_count;
   uint64_t absolute = 0;
   csv_structural_state state;
   const auto on_row_end = [&](uint64_t row_end) {
-    bool crossed_target = false;
-    while (target_index < targets.size() && row_end >= targets[target_index]) {
-      crossed_target = true;
-      ++target_index;
+    if (row_end < target) {
+      return true;
     }
-    if (crossed_target && row_end > batch->offsets.back()) {
-      batch->offsets.push_back(row_end);
+    batch->offsets.push_back(row_end);
+    if (row_end >= file_size) {
+      target = file_size;
+      return false;
     }
-    return target_index < targets.size();
+    // Jump to the first partition target strictly after this record. Several
+    // targets can land inside one record, even at the same byte.
+    const auto index = (static_cast<__uint128_t>(row_end + 1) * shard_count + file_size - 1) / file_size;
+    target = static_cast<uint64_t>((index * file_size) / shard_count);
+    return index < shard_count;
   };
 
-  while (target_index < targets.size()) {
-    const size_t bytes_read = std::fread(buffer.data(), 1, buffer.size(), file);
-    if (bytes_read == 0) {
-      break;
+  while (target < file_size && absolute < file_size) {
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(buffer.size(), file_size - absolute));
+    const size_t bytes_read = std::fread(buffer.data(), 1, to_read, file.get());
+    if (bytes_read != to_read) {
+      return nullptr;
     }
-
-    if (!scan_csv_row_ends<true>(buffer.data(), bytes_read, delimiter, absolute, state, on_row_end)) {
+    const size_t bom = strip_utf8_bom && absolute == 0 && bytes_read >= 3 && buffer[0] == 0xef && buffer[1] == 0xbb &&
+                               buffer[2] == 0xbf
+                           ? 3
+                           : 0;
+    if (!scan_csv_row_ends<true>(buffer.data() + bom, bytes_read - bom, delimiter, absolute + bom, state, on_row_end)) {
       break;
     }
     absolute += static_cast<uint64_t>(bytes_read);
   }
 
-  if (target_index < targets.size() && state.previous_was_cr) {
+  if (target < file_size && state.previous_was_cr) {
     state.previous_was_cr = false;
     const uint64_t row_end = state.deferred_cr_row_end;
     state.deferred_cr_row_end = 0;
     on_row_end(row_end);
   }
-
-  std::fclose(file);
 
   if (batch->offsets.back() != file_size) {
     batch->offsets.push_back(file_size);
@@ -638,6 +631,7 @@ public:
 
   csv_batch* take_skipped_header() { return capturing_header() ? nullptr : skipped_header_.release(); }
   uint64_t physical_rows() const { return physical_rows_; }
+  bool has_pending_record() const { return saw_row_data_ || skip_state_.saw_row_data; }
   void set_validation(bool strict, bool capture_header, uint64_t max_record_bytes) {
     strict_quote_syntax_ = strict;
     capture_physical_header_ = capture_header;
@@ -3541,6 +3535,10 @@ CSV_EXPORT uint64_t csv_parser_physical_rows(void* parser) {
   return parser == nullptr ? 0 : csv_native::checked_parser(parser)->physical_rows();
 }
 
+CSV_EXPORT bool csv_parser_has_pending_record(void* parser) {
+  return parser != nullptr && csv_native::checked_parser(parser)->has_pending_record();
+}
+
 CSV_EXPORT uint64_t csv_parser_skipped_rows(void* parser) {
   return parser == nullptr ? 0 : csv_native::checked_parser(parser)->skipped_rows();
 }
@@ -3906,12 +3904,17 @@ CSV_EXPORT uint64_t csv_parser_count_trusted_newlines(const uint8_t* data, uint6
   return csv_native::count_trusted_newlines(data, static_cast<size_t>(len));
 }
 
-CSV_EXPORT void* csv_parser_find_split_offsets(const char* path, uint64_t shard_count, uint8_t delimiter) {
+CSV_EXPORT void* csv_parser_find_split_offsets_v2(const char* path, uint64_t shard_count, uint8_t delimiter,
+                                                  bool strip_utf8_bom) {
   if (shard_count > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
     return nullptr;
   }
-  auto batch = csv_native::find_csv_safe_split_offsets(path, static_cast<size_t>(shard_count), delimiter);
-  return batch.release();
+  return csv_native::find_csv_safe_split_offsets(path, static_cast<size_t>(shard_count), delimiter, strip_utf8_bom)
+      .release();
+}
+
+CSV_EXPORT void* csv_parser_find_split_offsets(const char* path, uint64_t shard_count, uint8_t delimiter) {
+  return csv_parser_find_split_offsets_v2(path, shard_count, delimiter, true);
 }
 
 CSV_EXPORT void csv_split_offsets_batch_destroy(void* batch) { delete csv_native::checked_split_offsets_batch(batch); }

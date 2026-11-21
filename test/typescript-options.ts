@@ -5,6 +5,7 @@ import {
   type CsvDelimiter,
   type CsvParseOptions,
   type CsvRowsOptions,
+  defineCountOptions,
   defineRowsOptions,
   NativeCsvParser,
   type NativeCsvParserOptions,
@@ -62,6 +63,33 @@ const annotatedTuple: AsyncGenerator<[string, string][], void> = csv.rows(path, 
 void optionalTuple;
 void conditionalTuple;
 void annotatedTuple;
+
+const optionalParsed = csv.parse(new Uint8Array(), { columns: selectColumns ? columns : undefined });
+const annotatedParseOptions: CsvParseOptions<typeof columns> = {};
+const variableWidthParses: Promise<string[][]>[] = [
+  optionalParsed,
+  csv.parse(new Uint8Array(), annotatedParseOptions),
+  csv.parse<typeof columns>(new Uint8Array()),
+];
+void variableWidthParses;
+// @ts-expect-error In-memory parsing only promises a tuple when columns is required.
+const optionalParsedTuple: Promise<[string, string][]> = optionalParsed;
+// @ts-expect-error An options annotation does not supply a projection.
+const annotatedParsedTuple: Promise<[string, string][]> = csv.parse(new Uint8Array(), annotatedParseOptions);
+// @ts-expect-error A type argument does not supply a projection.
+const omittedParsedTuple: Promise<[string, string][]> = csv.parse<typeof columns>(new Uint8Array());
+void optionalParsedTuple;
+void annotatedParsedTuple;
+void omittedParsedTuple;
+
+const misspelledOptions = { columns, chunkSzie: 1024 };
+// @ts-expect-error Reject unknown keys even when options are declared separately.
+void defineRowsOptions(misspelledOptions);
+// @ts-expect-error Reject unknown keys alongside valid options.
+void defineCountOptions({ encoding: 'utf8', chunkSzie: 1024 });
+declare const conditionalCountOptions: { encoding: 'utf8'; } | { encoding: 'latin1'; chunkSzie: number; };
+// @ts-expect-error Every option branch must use known keys.
+void defineCountOptions(conditionalCountOptions);
 
 const reusableOptions = defineRowsOptions({ reuseArrays: true, columns: [0, 2] as const });
 const reusableRows: AsyncGenerator<[string, string][], void> = csv.rows(path, reusableOptions);

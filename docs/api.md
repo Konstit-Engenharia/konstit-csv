@@ -302,7 +302,8 @@ const rows = await csv.parse(
 Advanced applications that process an uncompressed CSV file in their own pipeline can use the boundary helpers to avoid
 starting a range in the middle of a quoted record. `csv.findCsvSafeSplitOffsets()` returns record-safe starts plus the
 terminal file boundary. `csv.findCsvSafeShards()` returns the same boundaries as non-empty inclusive `{ start, end }` ranges.
-These helpers only calculate offsets and ranges. They do not parse the ranges or schedule processing.
+These helpers calculate offsets and ranges. For UTF-8 files, an initial BOM is skipped during boundary detection
+and remains part of the first byte range.
 
 ```ts
 const offsets = csv.findCsvSafeSplitOffsets('data.csv', 4, { delimiter: ',' });
@@ -404,8 +405,9 @@ for await (const batch of csv.rows('data.csv', rowOptions)) {
 console.log(await csv.count('data.csv', countOptions));
 ```
 
-`csv.rows()` infers a fixed-width tuple when the options guarantee a literal `columns` tuple.
+`csv.rows()` and `csv.parse()` infer a fixed-width tuple when the options guarantee a literal `columns` tuple.
 If `columns` is optional or can be `undefined`, each row is typed as `string[]`.
+Both option factories reject unknown option keys at type-checking time.
 
 Projection and filter indexes are integers from `0` through `2024`. A
 projection may contain at most 2024 unique columns. A filter program may contain at most 2024 predicates and 4096 total
@@ -558,3 +560,7 @@ final flag to writes. The parser owns its configuration across writes, flushes, 
 `NativeCsvParser` accepts native UTF-8 and Latin-1 labels. It captures `encoding`, `delimiter`, `strict`,
 `fixedColumns`, `skipRows`, and `limit` at construction. The skip and limit apply across writes and restart on `reset()`.
 `writeCount()` validates and counts records directly. Schema options use the physical header and row count across writes. `maxRecordBytes` applies across writes and resets with the stream. Use a fixed delimiter and dispose the parser with `close()` or `using`. Its `closed` property reports whether the native handle has been released.
+
+Switch from counting to materializing at a record boundary. If a count write leaves an incomplete record, complete it with
+another count write or flush it with `endCount()` before requesting materialized rows. A strict schema error persists
+until `reset()`.

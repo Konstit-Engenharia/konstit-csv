@@ -195,6 +195,21 @@ test('byte streams share probing, decompression, replay and early cancellation',
   expect((await Array.fromAsync(csv.rows(borrowed(), { delimiter: 'auto' }))).flat()).toEqual([['id', 'name'], ['1', 'café']]);
 });
 
+test('delimiter probing treats quotes inside unquoted fields as literal bytes', async () => {
+  const data = Buffer.from('a"b,c\nfoo,"a""b\nc"\n');
+  const expected = [['a"b', 'c'], ['foo', 'a"b\nc']];
+  for (const encoding of ['auto', 'utf8'] as const) {
+    const options = { encoding, delimiter: 'auto' } as const;
+    expect((await Array.fromAsync(csv.rows(bytes(data), options))).flat()).toEqual(expected);
+    expect(await csv.count(bytes(data), options)).toBe(2);
+    const records = [];
+    for await (using batch of csv.batches(bytes(data), options)) {
+      records.push(...batch.rows());
+    }
+    expect(records).toEqual(expected);
+  }
+});
+
 test('automatic stream compression distinguishes printable zlib headers from plain CSV', async () => {
   const plain = Buffer.from('H,name\n1,Ada\n');
   const deflated = deflateSync(plain, { level: 2 });

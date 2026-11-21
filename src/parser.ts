@@ -296,6 +296,8 @@ const createSchemaParser = Symbol('createSchemaParser');
  */
 export class NativeCsvParser {
   #handle: NativePointer | null;
+  #counting = false;
+  #schemaFailure: { error: unknown; } | undefined;
   readonly #fixedColumns: number | undefined;
   readonly #writer: PreparedNativeWriter | undefined;
   readonly #validator: CsvStrictSchemaValidator | undefined;
@@ -381,6 +383,8 @@ export class NativeCsvParser {
    * Call `batch.close()` or use `using` for the returned batch. The parser may
    * retain an incomplete row between calls. `final: true` marks the input end
    * and flushes that row.
+   * After a count write, finish any incomplete record with another count write
+   * before requesting materialized rows.
    *
    * @param chunk Input bytes.
    * @param final Whether this is the final input chunk.
@@ -388,7 +392,16 @@ export class NativeCsvParser {
    * @throws {Error} If the parser is closed or native parsing fails.
    */
   writeBatch(chunk: NodeJS.TypedArray | DataView, final = false): NativeCsvBatch {
-    const handle = this.#requireHandle();
+    const handle = this.#requireWritableHandle();
+    if (this.#counting && native.symbols.csv_parser_has_pending_record(handle)) {
+      throw new Error('cannot materialize CSV rows while a count record is pending');
+    }
+    const batch = this.#writeBatch(handle, chunk, final);
+    this.#counting = false;
+    return batch;
+  }
+
+  #writeBatch(handle: NativePointer, chunk: NodeJS.TypedArray | DataView, final: boolean): NativeCsvBatch {
     const input = normalizeChunk(chunk);
     const batch = this.#writer !== undefined
       ? this.#writer.writeBatch(input, final)
@@ -448,12 +461,13 @@ export class NativeCsvParser {
    * @throws {Error} If the parser is closed or a consumed record fails validation.
    */
   writeCount(chunk: NodeJS.TypedArray | DataView, final = false): number {
+    const handle = this.#requireWritableHandle();
     if (this.#writer === undefined && this.#fixedColumns !== undefined) {
-      using batch = this.writeBatch(chunk, final);
+      using batch = this.#writeBatch(handle, chunk, final);
+      this.#counting = true;
       return batch.rowCount;
     }
 
-    const handle = this.#requireHandle();
     const input = normalizeChunk(chunk);
     const count = u64ToSafeNumber(
       this.#writer === undefined
@@ -462,6 +476,7 @@ export class NativeCsvParser {
       'CSV parsed row count',
     );
     this.#validateSchema(final);
+    this.#counting = true;
     return count;
   }
 
@@ -484,6 +499,8 @@ export class NativeCsvParser {
    */
   reset(): void {
     native.symbols.csv_parser_reset_stream(this.#requireHandle());
+    this.#counting = false;
+    this.#schemaFailure = undefined;
   }
 
   /**
@@ -520,18 +537,31 @@ export class NativeCsvParser {
     return native.symbols.csv_parser_last_error(this.#requireHandle()) ?? 'native parser error unavailable';
   }
 
+  #requireWritableHandle(): NativePointer {
+    const handle = this.#requireHandle();
+    if (this.#schemaFailure !== undefined) {
+      throw this.#schemaFailure.error;
+    }
+    return handle;
+  }
+
   #validateSchema(final: boolean): void {
     if (!this.#validator) {
       return;
     }
     const handle = this.#requireHandle();
-    const header = native.symbols.csv_parser_take_skipped_header(handle);
-    if (header !== null) {
-      using first = new NativeCsvBatch(header);
-      this.#validator.validateHeader(first);
-    }
-    if (final) {
-      this.#validator.finish(u64ToSafeNumber(native.symbols.csv_parser_physical_rows(handle), 'CSV physical row count'));
+    try {
+      const header = native.symbols.csv_parser_take_skipped_header(handle);
+      if (header !== null) {
+        using first = new NativeCsvBatch(header);
+        this.#validator.validateHeader(first);
+      }
+      if (final) {
+        this.#validator.finish(u64ToSafeNumber(native.symbols.csv_parser_physical_rows(handle), 'CSV physical row count'));
+      }
+    } catch (error) {
+      this.#schemaFailure = { error };
+      throw error;
     }
   }
 }
