@@ -62,6 +62,25 @@ test('file input with an explicit format can only be opened once', async () => {
   expect(() => input.chunks()).toThrow('can only be read once');
 });
 
+test('file counts replay probed bytes across repeated reads into the same buffers', async () => {
+  const path = join(directory, 'count-probe.csv');
+  const discarded = '"drop";"Lima"\n'.repeat(6_000);
+  const source = `"status";"city"\n"keep";"São Paulo"\n${discarded}"keep";"Belém"`;
+  await Bun.write(path, Buffer.from(source, 'latin1'));
+  for (const compression of ['none', 'auto'] as const) {
+    const count = await csv.count(path, {
+      chunkSize: 1024,
+      compression,
+      delimiter: 'auto',
+      expectedHeaders: ['status', 'city'],
+      skipRows: 1,
+      strict: true,
+      where: csv.column(0).equals('keep'),
+    });
+    expect(count).toBe(2);
+  }
+});
+
 test('empty input chunks do not end the probe and a cancellation error does not mask its failure', async () => {
   const path = join(directory, 'probe.csv');
   await Bun.write(path, 'a,b\n');

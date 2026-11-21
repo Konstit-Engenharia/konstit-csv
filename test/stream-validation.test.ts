@@ -80,6 +80,42 @@ test('strict filters validate the physical header and every consumed row', async
   expect((await Array.fromAsync(csv.rows(bytes(latin), latinOptions))).flat()).toEqual([['ÉLÈVE']]);
 });
 
+test('strict counts validate fully quoted records before skipping, filtering, and limiting', async () => {
+  const records = ['"status","city"', '"drop","X"', '"keep","São\nPaulo"', '"keep","EX"', '"keep","A""B"'];
+  const options = {
+    strict: true,
+    skipRows: 1,
+    expectedHeaders: ['status', 'city'],
+    minDataRows: 4,
+    where: csv.all(csv.column(0).equals('keep'), csv.column(1).doesNotEqual('EX')),
+  } as const;
+  for (const encoding of ['latin1', 'utf8'] as const) {
+    const input = Buffer.from([...records, '"drop"', ''].join('\n'), encoding);
+    for (const width of [1, 19, input.length]) {
+      expect(await csv.count(bytes(input, width), { ...options, encoding, limit: 2 })).toBe(2);
+      await assert.rejects(
+        csv.count(bytes(input, width), { ...options, encoding }),
+        /strict CSV row column count mismatch at record 6, field 1/,
+      );
+    }
+  }
+  using parser = new NativeCsvParser({ strict: true, fixedColumns: 2, skipRows: 1 });
+  expect(() => parser.writeCount(Buffer.from('"skip"\n'))).toThrow('fixed row column count mismatch at record 1, field 1');
+  parser.reset();
+  expect(parser.writeCount(Buffer.from('"a","b"\n"c","d"\n"e","f"'), true)).toBe(2);
+});
+
+test('strict counts handle long quoted fields and mixed record endings in one write', () => {
+  const long = `"keep","${'a'.repeat(65_536)}"\r\n`;
+  const short = '"keep","x"\n';
+  using parser = new NativeCsvParser({ strict: true, filters: [{ column: 0, value: 'keep' }] });
+  for (const data of [long + short, short + long]) {
+    parser.reset();
+    expect(parser.writeCount(Buffer.from(data))).toBe(2);
+    expect(() => parser.writeCount(Buffer.from('"drop"\n'), true)).toThrow('record 3, field 1');
+  }
+});
+
 test('maxRecordBytes measures quoted payload, escaped quotes and separators across writes', async () => {
   const record = 'a,"b\n""c"';
   const data = Buffer.from(`${record}\r\n${record}\n${record}`);

@@ -90,6 +90,10 @@ export type CsvFileProbe = (path: string, prefix: Uint8Array, sourceEnded: boole
 
 type FileReadMode = 'stream' | 'parse' | 'read-ahead' | 'count';
 
+function usesPlainFileReadAhead(mode: FileReadMode): boolean {
+  return mode === 'read-ahead' || mode === 'count';
+}
+
 export async function prepareCsvFileInput(
   path: CsvInput,
   suppliedOptions: Pick<CsvFileOptions, 'chunkSize' | 'compression' | 'delimiter' | 'encoding'> & ProbeDialect,
@@ -130,7 +134,7 @@ export async function prepareCsvFileInput(
   const compression = options.compression ?? 'auto';
   const reusesReadBuffer = typeof inputEncoding === 'string' && (
     typeof path !== 'string' || (readMode !== 'stream' && (compression === 'auto' || compression === 'gzip'))
-    || (readMode === 'read-ahead' && compression === 'none')
+    || (usesPlainFileReadAhead(readMode) && compression === 'none')
     || (isZipCompression(compression) && useZipReadAhead(readMode, options.chunkSize ?? DEFAULT_CHUNK_SIZE))
   );
   const bufferedChunks: Uint8Array[] = [];
@@ -261,7 +265,7 @@ export function readCsvFileChunks(
     return readAutoDetectedCsvFileChunks(path, chunkSize, readMode, zipReadAhead);
   }
   if (compression === 'none') {
-    return readMode === 'read-ahead'
+    return usesPlainFileReadAhead(readMode)
       ? readAheadFileChunks(path, chunkSize)
       : createReadStream(path, { highWaterMark: chunkSize });
   }
@@ -793,6 +797,11 @@ async function* readAutoDetectedCsvFileChunks(
       throw new Error(
         'compression auto-detection failed: no supported signature or extension and no delimited-text MIME type; specify compression explicitly (none for plain input)',
       );
+    }
+    if (regularFile && compression === undefined && readMode === 'count') {
+      validateReadAheadChunkSize(chunkSize);
+      yield* readAheadOpenFileChunks(file, chunkSize, true);
+      return;
     }
     const source = iterator === undefined ? raw() : replayCsvFileChunks(buffered, iterator);
     if (compression === undefined) {

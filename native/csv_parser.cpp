@@ -45,6 +45,7 @@ enum class batch_layout { utf8, latin1, latin1_quoted_spans, latin1_cleanup };
 // Shared with the private row materializer in src/latin1-rows.ts.
 enum row_storage : uint8_t { packed = 0, quoted_span = 1, packed_utf8 = 2 };
 constexpr size_t max_quoted_fields = 64;
+constexpr size_t max_quoted_record_bytes = std::numeric_limits<uint16_t>::max();
 using quoted_field_ends = std::array<uint16_t, max_quoted_fields>;
 
 enum class output_mode {
@@ -774,7 +775,11 @@ public:
     direct_projection_ = false;
     emitted_rows_ = 0;
     select_input(data, len, false);
-    parse(data, len);
+    if (strict_quote_syntax_ && prepared_quoted_records_ && likely_quoted_records(data, len)) {
+      parse<true>(data, len);
+    } else {
+      parse(data, len);
+    }
     if (final && !parse_failed_ && !limit_reached()) {
       finish_stream();
     }
@@ -1660,12 +1665,21 @@ private:
     }
   }
 
+  // Sample one line ending per count chunk. CRLF and unquoted endings favor the general field loop.
+  static bool likely_quoted_records(const uint8_t* data, size_t len) {
+    if (len == 0)
+      return false;
+    const size_t sample = std::min(len, max_quoted_record_bytes);
+    const auto* lf = static_cast<const uint8_t*>(std::memchr(data, '\n', sample));
+    return lf != nullptr && lf != data && lf[-1] == '"';
+  }
+
   // Return bytes consumed for a complete LF-terminated record of simple quoted fields.
   // Zero leaves all parser and batch state at the record start for the general parser.
   HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
     if (capturing_header())
       return 0;
-    const size_t len = std::min<size_t>(available, std::numeric_limits<uint16_t>::max());
+    const size_t len = std::min(available, max_quoted_record_bytes);
     quoted_field_ends ends;
 #if defined(__aarch64__)
     constexpr size_t lanes = 64;
@@ -1769,6 +1783,12 @@ private:
         ++physical_rows_;
         return cursor;
       }
+    }
+
+    if (mode_ == output_mode::count) {
+      record_emitted_row();
+      ++physical_rows_;
+      return cursor;
     }
 
     size_t output = batch_->data.size();
