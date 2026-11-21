@@ -716,6 +716,8 @@ public:
     prepared_configuration_ = true;
     prepared_direct_projection_ = direct_projection_;
     prepared_quoted_records_ = supports_quoted_records();
+    if (encoding_ == csv_encoding::latin1)
+      transforms_.prepare_latin1_cleanup();
     prepare_raw_pair_filter();
     if (prepared_quoted_records_ && layout_ == batch_layout::latin1_cleanup) {
       quoted_cleanup_columns_ = transforms_.bound_columns(max_quoted_fields);
@@ -1835,13 +1837,11 @@ private:
     const size_t row_start = batch_->data.size();
     std::string decoded;
     for (size_t column = 0; column < field_count; ++column) {
-      auto field = field_at(column);
-      if (!plain_ascii && encoding_ == csv_encoding::latin1) {
-        decoded.clear();
-        append_latin1(decoded, reinterpret_cast<const uint8_t*>(field.data()), field.size());
-        field = decoded;
-      }
-      if (!transforms_.append(batch_->data, column, field, plain_ascii))
+      const auto field = field_at(column);
+      const bool appended = !plain_ascii && encoding_ == csv_encoding::latin1
+                                ? append_latin1_transformed_field(column, field, decoded)
+                                : transforms_.append(batch_->data, column, field, plain_ascii);
+      if (!appended)
         return false;
       batch_->field_offsets.push_back(batch_->data.size());
     }
@@ -1849,6 +1849,21 @@ private:
       mark_utf8_output(row_start);
     }
     return true;
+  }
+
+  bool append_latin1_transformed_field(size_t column, std::string_view field, std::string& decoded) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(field.data());
+    if (!transforms_.has_steps(column)) {
+      append_latin1(batch_->data, bytes, field.size());
+      return true;
+    }
+    if (transforms_.has_latin1_cleanup(column)) {
+      transforms_.append_latin1_cleanup(batch_->data, column, field);
+      return true;
+    }
+    decoded.clear();
+    append_latin1(decoded, bytes, field.size());
+    return transforms_.append(batch_->data, column, decoded);
   }
 
   void mark_utf8_output(size_t row_start) {
@@ -2300,7 +2315,7 @@ private:
       return;
     }
 
-    if (encoding_ == csv_encoding::utf8) {
+    if (encoding_ == csv_encoding::utf8 || transforms_.has_latin1_cleanup(current_column_)) {
       field_.append(reinterpret_cast<const char*>(data), len);
       return;
     }
@@ -2692,8 +2707,10 @@ private:
       return;
     }
 
-    // Private row materialization stores Latin1 bytes, but predicates always consume UTF-8.
-    const bool raw_latin1 = layout_ == batch_layout::latin1 || layout_ == batch_layout::latin1_quoted_spans;
+    // Deferred transforms and private row materialization can keep the original bytes.
+    // Predicates always consume the untransformed UTF-8 value.
+    const bool raw_latin1 = layout_ == batch_layout::latin1 || layout_ == batch_layout::latin1_quoted_spans ||
+                            transforms_.has_latin1_cleanup(current_column_);
     if (raw_latin1) {
       utf8_filter_field_.clear();
       append_latin1(utf8_filter_field_, reinterpret_cast<const uint8_t*>(field.data()), field.size());
@@ -2860,9 +2877,13 @@ private:
       const size_t row_start = batch_->data.size();
       for (size_t i = 0; i < fields.size(); ++i) {
         const size_t column = projection_enabled_ ? selected_columns_[i] : i;
-        if (column < current_column_ && !transforms_.append(batch_->data, column, fields[i])) {
-          fail_parse("invalid field transform");
-          return;
+        if (column < current_column_) {
+          if (transforms_.has_latin1_cleanup(column)) {
+            transforms_.append_latin1_cleanup(batch_->data, column, fields[i]);
+          } else if (!transforms_.append(batch_->data, column, fields[i])) {
+            fail_parse("invalid field transform");
+            return;
+          }
         }
         batch_->field_offsets.push_back(batch_->data.size());
       }

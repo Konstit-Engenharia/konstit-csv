@@ -2,10 +2,12 @@
 #include "field_copy.hpp"
 #include "regex.hpp"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <uni_algo/case.h>
 #include <uni_algo/conv.h>
 #include <uni_algo/norm.h>
@@ -14,6 +16,15 @@
 #include <uni_algo/version.h>
 
 namespace csv_native {
+struct latin1_cleanup_table {
+  struct entry {
+    char first = 0;
+    char second = 0;
+    uint8_t size = 0;
+  };
+  std::array<entry, 256> entries;
+};
+
 namespace {
 static_assert(una::version::unicode == una::version::unicode_v{15, 1, 0});
 struct interval {
@@ -94,6 +105,40 @@ std::string_view trim(std::string_view field) {
     last = prev;
   }
   return {first.begin(), last.begin()};
+}
+
+enum class latin1_case { unchanged, upper, lower };
+enum class latin1_unaccent { unchanged, before_case, after_case };
+
+const latin1_cleanup_table* latin1_table(latin1_case casing, latin1_unaccent unaccent) {
+  struct cached_table {
+    std::once_flag once;
+    std::optional<latin1_cleanup_table> mapping;
+  };
+  static std::array<std::array<cached_table, 3>, 3> tables;
+  auto& table = tables[static_cast<size_t>(casing)][static_cast<size_t>(unaccent)];
+  std::call_once(table.once, [&] {
+    auto& entries = table.mapping.emplace().entries;
+    for (size_t byte = 0; byte < entries.size(); ++byte) {
+      const char32_t cp = static_cast<char32_t>(byte);
+      std::string value = una::utf32to8(std::u32string_view(&cp, 1));
+      if (unaccent == latin1_unaccent::before_case)
+        value = remove_diacritics(value);
+      if (casing == latin1_case::upper)
+        value = una::cases::to_uppercase_utf8(value);
+      if (casing == latin1_case::lower)
+        value = una::cases::to_lowercase_utf8(value);
+      if (unaccent == latin1_unaccent::after_case)
+        value = remove_diacritics(value);
+      if (value.size() > 2) {
+        table.mapping.reset();
+        return;
+      }
+      entries[byte] = {value.empty() ? '\0' : value[0], value.size() < 2 ? '\0' : value[1],
+                       static_cast<uint8_t>(value.size())};
+    }
+  });
+  return table.mapping ? &*table.mapping : nullptr;
 }
 
 unsigned date_number(std::string_view digits) {
@@ -213,6 +258,36 @@ void field_transforms::prepare_ascii_cleanup() {
     uniform_ascii_columns_ = std::numeric_limits<size_t>::max();
 }
 
+void field_transforms::prepare_latin1_cleanup() {
+  for (auto& chain : columns_) {
+    if (!chain.ascii_cleanup || chain.steps.empty())
+      continue;
+    auto casing = latin1_case::unchanged;
+    auto unaccent = latin1_unaccent::unchanged;
+    bool eligible = true;
+    // A single case conversion and unaccent can be composed per byte. The last trim
+    // determines whether deleted diacritics can expose whitespace at the edges.
+    for (const auto& step : chain.steps) {
+      if (step.kind == transform_kind::trim) {
+        chain.latin1_trim_after_unaccent = unaccent != latin1_unaccent::unchanged;
+      } else if (step.kind == transform_kind::remove_diacritics && unaccent == latin1_unaccent::unchanged) {
+        unaccent = casing == latin1_case::unchanged ? latin1_unaccent::before_case : latin1_unaccent::after_case;
+      } else if ((step.kind == transform_kind::upper || step.kind == transform_kind::lower) &&
+                 casing == latin1_case::unchanged) {
+        casing = step.kind == transform_kind::upper ? latin1_case::upper : latin1_case::lower;
+      } else {
+        eligible = false;
+        break;
+      }
+    }
+    if (eligible) {
+      chain.latin1_trim_only = casing == latin1_case::unchanged && unaccent == latin1_unaccent::unchanged;
+      if (!chain.latin1_trim_only)
+        chain.latin1_table = latin1_table(casing, unaccent);
+    }
+  }
+}
+
 std::vector<uint32_t> field_transforms::bound_columns(size_t limit) const {
   std::vector<uint32_t> bound;
   for (size_t i = 0; i < std::min(limit, columns_.size()); ++i) {
@@ -223,6 +298,40 @@ std::vector<uint32_t> field_transforms::bound_columns(size_t limit) const {
 }
 
 static constexpr bool ascii_whitespace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+void field_transforms::append_latin1_cleanup(std::string& destination, size_t column, std::string_view field) const {
+  const auto& chain = columns_[column];
+  if (!chain.latin1_trim_only && is_ascii_without_diacritics(field))
+    return append_ascii(destination, column, field);
+  if (chain.trim_ascii) {
+    // A trim after unaccent also sees whitespace exposed by deleted diacritics.
+    const auto removable = [&](unsigned char byte) {
+      return ascii_whitespace(static_cast<char>(byte)) || byte == 0x85 || byte == 0xA0 ||
+             (chain.latin1_trim_after_unaccent && chain.latin1_table->entries[byte].size == 0);
+    };
+    while (!field.empty() && removable(field.front()))
+      field.remove_prefix(1);
+    while (!field.empty() && removable(field.back()))
+      field.remove_suffix(1);
+  }
+  if (field.empty())
+    return;
+  if (chain.latin1_trim_only)
+    return append_latin1(destination, reinterpret_cast<const uint8_t*>(field.data()), field.size());
+
+  const auto& entries = chain.latin1_table->entries;
+  const size_t start = destination.size();
+  destination.resize(start + field.size() * 2);
+  char* const output = destination.data() + start;
+  size_t written = 0;
+  for (unsigned char byte : field) {
+    const auto& entry = entries[byte];
+    output[written] = entry.first;
+    output[written + 1] = entry.second;
+    written += entry.size;
+  }
+  destination.resize(start + written);
+}
 
 bool field_transforms::can_keep_latin1_span(size_t column, std::string_view field) const {
   if (field.empty())
@@ -258,18 +367,22 @@ size_t field_transforms::write_ascii(char* out, size_t column, std::string_view 
   return field.size();
 }
 
+void field_transforms::append_ascii(std::string& destination, size_t column, std::string_view field) const {
+  const size_t start = destination.size();
+  destination.resize(start + field.size());
+  const size_t written = write_ascii(destination.data() + start, column, field);
+  destination.resize(start + written);
+}
+
 bool field_transforms::append(std::string& destination, size_t column, std::string_view field,
                               bool known_ascii_without_diacritics) const {
-  if (column >= columns_.size() || columns_[column].steps.empty()) {
+  if (!has_steps(column)) {
     destination.append(field);
     return true;
   }
   const auto& chain = columns_[column];
   if (chain.ascii_cleanup && (known_ascii_without_diacritics || is_ascii_without_diacritics(field))) {
-    const size_t start = destination.size();
-    destination.resize(start + field.size());
-    const size_t written = write_ascii(destination.data() + start, column, field);
-    destination.resize(start + written);
+    append_ascii(destination, column, field);
     return true;
   }
   std::string value{field};

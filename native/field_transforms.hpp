@@ -13,6 +13,8 @@
 
 namespace csv_native {
 bool is_ascii_without_diacritics(std::string_view text);
+void append_latin1(std::string& out, const uint8_t* data, size_t len);
+struct latin1_cleanup_table;
 
 enum class transform_kind : uint32_t {
   trim,
@@ -47,11 +49,18 @@ public:
   bool add(uint32_t column, uint32_t kind, std::optional<std::string_view> default_value);
   bool add_pair(uint32_t column, std::string_view key, std::string_view value, std::string& error);
   void prepare_ascii_cleanup();
+  void prepare_latin1_cleanup();
   const ascii_cleanup* uniform_ascii_cleanup(size_t field_count) const {
     return field_count <= uniform_ascii_columns_ ? &uniform_ascii_cleanup_ : nullptr;
   }
   bool append(std::string& destination, size_t column, std::string_view field,
               bool known_ascii_without_diacritics = false) const;
+  bool has_steps(size_t column) const { return column < columns_.size() && !columns_[column].steps.empty(); }
+  bool has_latin1_cleanup(size_t column) const {
+    return column < columns_.size() && (columns_[column].latin1_trim_only || columns_[column].latin1_table);
+  }
+  // The column must have a prepared Latin-1 cleanup plan.
+  void append_latin1_cleanup(std::string& destination, size_t column, std::string_view field) const;
   bool only_ascii_cleanup() const { return only_ascii_cleanup_; }
   std::vector<uint32_t> bound_columns(size_t limit) const;
   bool can_keep_latin1_span(size_t column, std::string_view field) const;
@@ -59,12 +68,16 @@ public:
   size_t write_ascii(char* out, size_t column, std::string_view field) const;
 
 private:
+  void append_ascii(std::string& destination, size_t column, std::string_view field) const;
   struct column_chain {
     std::vector<field_transform> steps;
     // On ASCII without diacritics, only trimming and the last case conversion affect the output.
     bool ascii_cleanup = true;
     bool trim_ascii = false;
     std::optional<transform_kind> ascii_case;
+    const latin1_cleanup_table* latin1_table = nullptr;
+    bool latin1_trim_only = false;
+    bool latin1_trim_after_unaccent = false;
   };
   std::vector<column_chain> columns_;
   struct compiled_pattern {

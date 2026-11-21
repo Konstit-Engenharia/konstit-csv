@@ -118,6 +118,74 @@ test('ordered mappings interrupt ASCII case folding, including on empty fields',
   expect(rows).toEqual([['sao', 'keep'], ['c', 'keep']]);
 });
 
+test('Latin-1 cleanup matches Unicode casing and trimming for every input byte', () => {
+  const options = {
+    delimiter: ';' as const,
+    fixedColumns: 6,
+    transform: [
+      csv.column(0).trim().upper().unaccent(),
+      csv.column(1).unaccent().trim().lower(),
+      csv.column(2).upper(),
+      csv.column(3).trim(),
+      csv.column(4).upper().lower(),
+    ],
+  };
+  const lines = Array.from({ length: 256 }, (_, byte) => {
+    const character = String.fromCharCode(byte);
+    const escaped = `${character} Éßµÿ ${character}`.replaceAll('"', '""');
+    const field = `"${escaped}"`;
+    return `${field};${field};${field};${field};${field};"café"`;
+  });
+  lines.push('"skip";"skip";"skip";"skip";"skip";"thé"');
+  const text = `${lines.join('\n')}\n`;
+  const input = Buffer.from(text, 'latin1');
+
+  using unicode = new NativeCsvParser({ ...options, encoding: 'utf8' });
+  using latin1 = new NativeCsvParser({ ...options, encoding: 'latin1' });
+  const expected = unicode.write(Buffer.from(text, 'utf8'), true);
+  expect(latin1.write(input, true)).toEqual(expected);
+  expect(expected).toHaveLength(257);
+
+  const columns = [5, 2, 1, 0] as const;
+  using projected = new NativeCsvParser({
+    ...options,
+    encoding: 'latin1',
+    columns,
+    equalsFilter: { column: 5, value: 'café' },
+  });
+  const split = [];
+  for (let start = 0; start < input.length; start += 17) {
+    split.push(...projected.write(input.subarray(start, start + 17)));
+  }
+  expect([...split, ...projected.end()]).toEqual(expected.slice(0, -1).map((row) => columns.map((column) => row[column] ?? '')));
+});
+
+test('Latin-1 predicates see original values in cleanup, replacement and untouched output columns', () => {
+  const filters = [
+    { column: 0, value: 'ßÿ' },
+    { column: 1, value: '\u0085É\u00a0' },
+    { column: 2, value: 'café' },
+    { column: 3, value: 'été' },
+  ];
+  const input = Buffer.from('ßÿ;\u0085É\u00a0;café;été\nßÿ;É;café;été\n', 'latin1');
+  using parser = new NativeCsvParser({
+    columns: [3, 1, 2, 0],
+    delimiter: ';',
+    encoding: 'latin1',
+    filters,
+    transform: [csv.column(0).upper(), csv.column(1).trim(), csv.column(2).replace('é', '雪')],
+  });
+  for (const chunkSize of [1, input.length]) {
+    const rows = [];
+    for (let start = 0; start < input.length; start += chunkSize) {
+      rows.push(...parser.write(input.subarray(start, start + chunkSize)));
+    }
+    rows.push(...parser.end());
+    expect(rows).toEqual([['été', 'É', 'caf雪', 'SSŸ']]);
+    parser.reset();
+  }
+});
+
 test.each(['utf8', 'latin1'] as const)('materialized cleanup rows mix quoted spans and UTF-8 fallback (%s)', async (encoding) => {
   const path = join(directory, `cleanup-spans-${encoding}.csv`);
   const clean = csv.transform().upper().trim().unaccent().lower().upper();
