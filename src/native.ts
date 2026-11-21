@@ -97,6 +97,10 @@ const CSV_SYMBOLS = {
   // C signature:
   // void csv_parser_set_row_selection(void* parser, uint64_t skip, uint64_t limit, bool capture_header);
   csv_parser_set_row_selection: { args: ['ptr', 'u64', 'u64', 'bool'], returns: 'void' },
+  // void csv_parser_set_validation(void* parser, bool strict, bool capture_header, uint64_t max_record_bytes);
+  csv_parser_set_validation: { args: ['ptr', 'bool', 'bool', 'u64'], returns: 'void' },
+  // uint64_t csv_parser_physical_rows(void* parser);
+  csv_parser_physical_rows: { args: ['ptr'], returns: 'u64' },
   // C signature:
   // void* csv_parser_take_skipped_header(void* parser);
   csv_parser_take_skipped_header: { args: ['ptr'], returns: 'ptr' },

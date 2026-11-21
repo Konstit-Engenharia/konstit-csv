@@ -632,6 +632,14 @@ describe('csv CLI', () => {
     expect(result.stdout.toString()).toContain(`1,${character}\n`);
   });
 
+  test('filters strict input and reports the record that exceeds the size limit', async () => {
+    const path = csvFixturePath('api/comma-name.csv');
+    for (const flags of [['--where-eq', '1=Ada'], ['--where', '{"column":1,"equals":"Ada"}']]) {
+      expect((await runCli('count', path, '--strict', ...flags)).stdout.toString().trim()).toBe('1');
+    }
+    expect((await runCli('lines', path, '--max-record-bytes', '4')).stderr.toString()).toContain('maxRecordBytes exceeded at record 1');
+  });
+
   test('supports strict validation and a fixed column count', async () => {
     const result = await runCli(
       'count',
@@ -1407,7 +1415,8 @@ describe('csv CLI', () => {
     expect(stdout).toContain('--where-regex \'1=/^ana/i\'');
     expect(stdout).toContain('Friendly filter clauses use AND.');
     expect(stdout).toContain('Advanced JSON can nest all, any, and not.');
-    expect(stdout).toContain('Strict mode cannot use filter options.');
+    expect(stdout).toContain('Strict mode validates consumed records, including those rejected by filters.');
+    expect(stdout).toContain('--max-record-bytes');
     expect(stdout).not.toContain('--worker-count');
     expect(result.stderr.toString()).toBe('');
   });
@@ -1777,16 +1786,6 @@ describe('csv CLI', () => {
       arguments: ['--expected-header', 'id'],
       message: 'argument group \'schema\' requires \'--strict\'',
       name: 'strict schema options without strict mode',
-    },
-    {
-      arguments: ['--strict', '--where', '{"column":2,"equals":"SP"}'],
-      message: 'argument group \'filters\' conflicts with \'--strict\'',
-      name: 'strict mode and filtering',
-    },
-    {
-      arguments: ['--strict', '--where-eq', '2=SP'],
-      message: 'argument group \'filters\' conflicts with \'--strict\'',
-      name: 'strict mode and friendly filtering',
     },
   ];
 

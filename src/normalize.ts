@@ -79,6 +79,17 @@ export function encodingCode(encoding: CsvNativeEncoding = 'utf8'): number {
   throw new Error(`unsupported encoding: ${encoding}`);
 }
 
+export function delimiterByte(delimiter: string, encoding: 'utf8' | 'latin1'): number {
+  if (typeof delimiter !== 'string' || delimiter.length !== 1) {
+    throw new Error('delimiter must be one character');
+  }
+  const byte = delimiter.charCodeAt(0);
+  if (byte > (encoding === 'latin1' ? 255 : 127)) {
+    throw new RangeError(`delimiter must fit in one ${encoding} byte`);
+  }
+  return byte;
+}
+
 /**
  * Selects the byte encoding used by the native parser or a decoder for the input.
  * The three Latin-1 labels map bytes 0x80–0x9f directly to Unicode control characters.

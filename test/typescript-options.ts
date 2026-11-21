@@ -95,28 +95,22 @@ const batchOptions = {
 } satisfies CsvBatchesOptions;
 void csv.batches(path, batchOptions);
 
-// @ts-expect-error strict count supports no filters
-const invalidStrictCountWhere = { strict: true, where: csv.column(1).isOneOf(['SP']) } satisfies CsvCountOptions;
-void invalidStrictCountWhere;
+const strictCountWhere = { strict: true, where: csv.column(1).isOneOf(['SP']) } satisfies CsvCountOptions;
+void strictCountWhere;
 
-// @ts-expect-error strict count supports no filters
-const invalidStrictCountEquals = { strict: true, where: csv.column(1).equals('SP') } satisfies CsvCountOptions;
-void invalidStrictCountEquals;
+const strictCountEquals = { strict: true, where: csv.column(1).equals('SP') } satisfies CsvCountOptions;
+void strictCountEquals;
 
-// @ts-expect-error strict rows support no filters
-const invalidStrictRowsWhere = { strict: true, where: csv.column(1).equals('SP') } satisfies CsvRowsOptions;
-void invalidStrictRowsWhere;
+const strictRowsWhere = { strict: true, where: csv.column(1).equals('SP') } satisfies CsvRowsOptions;
+void strictRowsWhere;
 
-// @ts-expect-error option factories preserve strict/filter constraints
 defineRowsOptions({ strict: true, where: csv.column(1).equals('SP') });
 
-// @ts-expect-error strict batches do not support projection
-const invalidStrictBatchOptions = { columns, strict: true } satisfies CsvBatchesOptions;
-void invalidStrictBatchOptions;
+const strictBatchOptions = { columns, strict: true } satisfies CsvBatchesOptions;
+void strictBatchOptions;
 
-// @ts-expect-error strict batches do not support filters
-const invalidStrictFilteredBatch = { strict: true, where: csv.column(1).equals('SP') } satisfies CsvBatchesOptions;
-void invalidStrictFilteredBatch;
+const strictFilteredBatch = { strict: true, where: csv.column(1).equals('SP') } satisfies CsvBatchesOptions;
+void strictFilteredBatch;
 
 const projectedParseOptions = {
   columns,
@@ -130,11 +124,9 @@ const strictProjectedParsedRows: Promise<[string, string][]> = csv.parse(new Uin
 void strictProjectedRows;
 void strictProjectedParsedRows;
 
-// @ts-expect-error strict parsing supports no filters
 void csv.parse(new Uint8Array(), { strict: true, where: csv.column(1).equals('SP') });
 
 declare const dynamicStrict: boolean;
-// @ts-expect-error dynamic strict parsing cannot safely combine with filters
 void csv.parse(new Uint8Array(), { strict: dynamicStrict, where: csv.column(1).equals('SP') });
 
 // @ts-expect-error automatic encoding detection requires a file operation

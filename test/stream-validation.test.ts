@@ -1,0 +1,207 @@
+import {
+  expect,
+  test,
+} from 'bun:test';
+import assert from 'node:assert/strict';
+import {
+  brotliCompressSync,
+  deflateRawSync,
+  deflateSync,
+  gzipSync,
+  zstdCompressSync,
+} from 'node:zlib';
+import {
+  csv,
+  NativeCsvParser,
+} from '../src/index.ts';
+
+async function* bytes(input: Uint8Array, width = 1) {
+  for (let i = 0; i < input.length; i += width) {
+    yield input.subarray(i, i + width);
+  }
+}
+
+const format = { delimiter: ',', encoding: 'utf8', compression: 'none' } as const;
+
+test('delimiters must fit the parser encoding', async () => {
+  await assert.rejects(csv.parse(Buffer.from('left§right'), { delimiter: '§' }), /one utf8 byte/);
+  await assert.rejects(csv.count(bytes(Buffer.from('left,right')), { delimiter: 'Ĭ' }), /one utf8 byte/);
+  for (const encoding of ['utf8', 'latin1'] as const) {
+    expect(() => new NativeCsvParser({ encoding, delimiter: 'Ĭ' })).toThrow('one');
+  }
+  const input = Buffer.from('left§right', 'latin1');
+  expect((await Array.fromAsync(csv.rows(bytes(input), { delimiter: '§', encoding: 'latin1' }))).flat()).toEqual([['left', 'right']]);
+});
+
+test('strict filters validate the physical header and every consumed row', async () => {
+  const options = {
+    ...format,
+    strict: true,
+    expectedHeaders: ['id', 'name'],
+    minDataRows: 2,
+    where: csv.column(0).equals('keep'),
+  } as const;
+  const data = Buffer.from('id,name\r\ndrop,"two\nlines"\r\nkeep,"a""b"');
+  for (const width of [1, 5, data.length]) {
+    expect(await csv.count(bytes(data, width), options)).toBe(1);
+    const rows = [];
+    for await (using batch of csv.batches(bytes(data, width), { ...options, columns: [1] })) {
+      rows.push(...batch.rows());
+    }
+    expect(rows).toEqual([['a"b']]);
+  }
+  for (const suffix of ['\ndrop,x"y', '\ndrop', '\ndrop,"open']) {
+    await assert.rejects(csv.count(bytes(Buffer.concat([data, Buffer.from(suffix)])), options), /record 4, field [12]/);
+  }
+  await assert.rejects(csv.count(bytes(data), { ...options, expectedHeaders: ['ID', 'name'] }), /record 1, field 1/);
+  await assert.rejects(csv.count(bytes(data), { ...options, minDataRows: 3 }), /got 2/);
+  using parser = new NativeCsvParser({ strict: true, expectedHeaders: ['a'], filters: [{ column: 0, value: 'x' }] });
+  expect(parser.writeCount(Buffer.from('a\nx\n'), true)).toBe(1);
+  parser.reset();
+  expect(() => parser.writeCount(Buffer.from('b\n'), true)).toThrow('record 1');
+  const quoted = Buffer.from('"id","name"\n"skip","a"\n"drop","b"\n"keep","c"\n"drop"\n');
+  using filtered = new NativeCsvParser({
+    strict: true,
+    expectedHeaders: ['id', 'name'],
+    skipRows: 2,
+    filters: [{ column: 0, value: 'keep' }],
+  });
+  expect(() => filtered.write(quoted, true)).toThrow('record 5, field 1');
+  expect(() => filtered.endCount()).toThrow('record 5, field 1');
+  const latin = Buffer.from('"café","nom"\n"été","élève"\n', 'latin1');
+  const latinOptions = {
+    strict: true,
+    encoding: 'latin1',
+    expectedHeaders: ['café', 'nom'],
+    where: csv.column(0).equals('été'),
+    columns: [1] as const,
+    transform: [csv.column(1).upper()],
+  } as const;
+  expect((await Array.fromAsync(csv.rows(bytes(latin), latinOptions))).flat()).toEqual([['ÉLÈVE']]);
+});
+
+test('maxRecordBytes measures quoted payload, escaped quotes and separators across writes', async () => {
+  const record = 'a,"b\n""c"';
+  const data = Buffer.from(`${record}\r\n${record}\n${record}`);
+  for (const width of [1, 2, 7, data.length]) {
+    for (const strict of [false, true]) {
+      const options = { ...format, strict, maxRecordBytes: record.length };
+      expect(await csv.count(bytes(data, width), options)).toBe(3);
+      expect((await Array.fromAsync(csv.rows(bytes(data, width), options))).flat()).toEqual(
+        Array.from({ length: 3 }, () => ['a', 'b\n"c']),
+      );
+      await assert.rejects(
+        csv.count(bytes(data, width), { ...options, maxRecordBytes: record.length - 1 }),
+        /maxRecordBytes.*record 1, field 2/,
+      );
+    }
+  }
+  for (const maxRecordBytes of [0, -1, 1.5, Infinity]) {
+    expect(() => new NativeCsvParser({ maxRecordBytes })).toThrow('positive safe integer');
+  }
+  const input = Buffer.from('a,b\nno,oversize\n');
+  for (const options of [{ where: csv.column(0).equals('a') }, { skipRows: 2 }]) {
+    await assert.rejects(csv.count(bytes(input), { ...format, ...options, maxRecordBytes: 5 }), /record 2, field 2/);
+  }
+  expect(await csv.count(bytes(input, input.length), { ...format, maxRecordBytes: 5, limit: 1 })).toBe(1);
+  const raw = { ...format, quote: false, recordDelimiter: '\n', output: 'raw-records', maxRecordBytes: 3 } as const;
+  for (const width of [1, input.length]) {
+    await assert.rejects(async () => {
+      for await (using _batch of csv.batches(bytes(input, width), raw)) {
+        /* consume each record */
+      }
+    }, /record 2, field 2/);
+  }
+  using reusable = new NativeCsvParser({ maxRecordBytes: 2 });
+  expect(() => reusable.write(Buffer.from('abc'))).toThrow('record 1, field 1');
+  reusable.reset();
+  expect(reusable.write(Buffer.from('xy'), true)).toEqual([['xy']]);
+  const unicode = Buffer.from('é,é\n', 'utf16le');
+  expect(await csv.count(bytes(unicode), { encoding: 'utf-16le', maxRecordBytes: 5 })).toBe(1);
+  await assert.rejects(csv.count(bytes(unicode), { encoding: 'utf-16le', maxRecordBytes: 4 }), /record 1, field 2/);
+});
+
+test('byte streams share probing, decompression, replay and early cancellation', async () => {
+  const plain = Buffer.from('\uFEFFid;name\n1;café\n');
+  const gzip = gzipSync(plain);
+  for (const compression of ['gzip', 'auto'] as const) {
+    expect((await Array.fromAsync(csv.rows(bytes(gzip), { compression, delimiter: 'auto' }))).flat()).toEqual([['id', 'name'], [
+      '1',
+      'café',
+    ]]);
+  }
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(Buffer.from('a,b\n'));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  expect(await csv.count(stream, { ...format, limit: 1 })).toBe(1);
+  expect(cancelled).toBe(true);
+  await assert.rejects(csv.count(bytes(Buffer.from([80, 75, 3, 4]))), /ZIP input requires a regular file/);
+  await assert.rejects(csv.count(bytes(plain), { compression: { format: 'zip', entry: '*' } }), /ZIP input requires a regular file/);
+  async function* textChunks() {
+    yield 'text';
+  }
+  // @ts-expect-error External iterators must yield bytes.
+  await assert.rejects(csv.count(textChunks()), /Uint8Array/);
+  const reused = Buffer.alloc(1);
+  async function* borrowed() {
+    yield new Uint8Array(0);
+    for (const value of plain) {
+      reused[0] = value;
+      yield reused;
+    }
+  }
+  expect((await Array.fromAsync(csv.rows(borrowed(), { delimiter: 'auto' }))).flat()).toEqual([['id', 'name'], ['1', 'café']]);
+});
+
+test('compressed stream limits return before pulling more input', async () => {
+  const data = Buffer.from('a,b\n'.repeat(35_000));
+  for (
+    const [compression, compress,] of [
+      ['gzip', gzipSync],
+      ['auto', gzipSync],
+      ['deflate', deflateSync],
+      ['deflate-raw', deflateRawSync],
+      ['brotli', brotliCompressSync],
+      ['zstd', zstdCompressSync],
+    ] as const
+  ) {
+    let closed = false;
+    async function* source() {
+      try {
+        yield compress(data);
+        throw new Error('unexpected read after complete rows');
+      } finally {
+        closed = true;
+      }
+    }
+    expect(await csv.count(source(), { ...format, compression, limit: 1 })).toBe(1);
+    expect(closed).toBe(true);
+  }
+  await assert.rejects(csv.count(bytes(Buffer.from('broken')), { ...format, compression: 'gzip' }));
+});
+
+test('a failing byte source is closed and its read error reaches the caller', async () => {
+  for (const compression of ['auto', 'none'] as const) {
+    let closed = 0;
+    const failure = new Error('read failed');
+    const source = {
+      [Symbol.asyncIterator]() {
+        return {
+          next: () => Promise.reject(failure),
+          return: () => {
+            ++closed;
+            return Promise.resolve({ done: true, value: undefined } as const);
+          },
+        };
+      },
+    };
+    await assert.rejects(csv.count(source, { ...format, compression }), (error) => error === failure);
+    expect(closed).toBe(1);
+  }
+});

@@ -87,6 +87,8 @@ for await (const batch of csv.rows('data.csv')) {
 Each iteration yields a **batch of rows** in file order, so use the inner loop to process individual records. Process
 batches as they arrive to avoid collecting the complete file in memory. The header is returned as the first row.
 
+`csv.rows()`, `csv.batches()`, and `csv.count()` also accept a byte stream, such as a non-null `Response.body` or an async generator of `Uint8Array` chunks. Set `maxRecordBytes` to bound the size of an individual logical record.
+
 Pass `{ skipRows: 1, limit: 10 }` to skip the header and emit up to ten rows. With a filter, `skipRows` counts
 input records and `limit` counts matches across all batches.
 
@@ -224,10 +226,7 @@ const rows = await csv.parse(
 console.log(rows.length); // 3
 ```
 
-Strict mode validates quote syntax and can check header and row-count requirements. It supports column selection
-with `csv.parse()` and `csv.rows()`, but cannot be combined with filters. See
-[Strict validation](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#strict-validation)
-for supported combinations.
+Strict mode validates quote syntax and physical row widths before applying filters or projections. Header and minimum-row checks use the consumed input records. Syntax and width errors identify the one-based record and field. See [strict validation](docs/api.md#strict-validation).
 
 ## CLI
 

@@ -22,6 +22,7 @@ export type {
   CsvFilter,
   CsvFilterColumn,
   CsvInFilter,
+  CsvInput,
   CsvNativeEncoding,
   CsvNativeFilter,
   CsvNativeFilterOperator,

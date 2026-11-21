@@ -101,13 +101,10 @@ void csv.findCsvSafeShards(path, 2, { compression: 'gzip' });
 void csv.findCsvSafeSplitOffsets(path, 2, { delimiter: ';' });
 void csv.findCsvSafeShards(path, 2, { delimiter: ';' });
 
-// @ts-expect-error dynamic strict state cannot safely combine with filters
 void csv.rows(path, { strict: dynamicStrict, where: stateEquals });
 
-// @ts-expect-error strict count does not support filters
 void csv.count(path, { strict: true, where: stateEquals });
 
-// @ts-expect-error strict rows do not support filters
 void csv.rows(path, { strict: true, where: stateEquals });
 
 // @ts-expect-error columns is the only projection option
@@ -115,10 +112,8 @@ void csv.rows(path, { selectedColumns: [1] });
 
 void csv.batches(path, { where: stateIsOneOf });
 
-// @ts-expect-error strict batches require unprojected input
 void csv.batches(path, { columns: [0], strict: true });
 
 void csv.batches(path, { strict: dynamicStrict });
 
-// @ts-expect-error count() with strict mode does not support filters
 void csv.count(path, { strict: true, where: stateIsOneOf });

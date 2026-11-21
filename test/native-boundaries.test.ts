@@ -20,7 +20,6 @@ import {
   resolveNativeLibraryPath,
 } from '../src/native.ts';
 import { NativeCsvParser } from '../src/parser.ts';
-import { selectTransforms } from '../src/transforms.ts';
 import type {
   CsvRegex,
   CsvTransform,
@@ -98,7 +97,7 @@ test('prepared parsers distinguish native errors from empty results and reject u
 test('projection and Latin-1 parser preparation reject unbound transform chains', async () => {
   // @ts-expect-error An unbound chain is invalid input to either preparation path.
   const transforms: CsvTransform[] = [csv.transform().trim()];
-  expect(() => selectTransforms(transforms, [0])).toThrow('expected a bound transform chain');
+  expect(() => new NativeCsvParser({ columns: [0], transform: transforms })).toThrow('transform requires a bound chain');
   using destroy = spyOn(native.symbols, 'csv_parser_destroy');
   const rows = latin1Rows([], ',', undefined, undefined, latin1RowsParser(undefined, true), undefined, { transform: transforms });
   await assert.rejects(rows.next(), /expected a bound transform chain/);
@@ -118,21 +117,15 @@ test('native rejection of transform steps or operands releases the parser', () =
   expect(destroy).toHaveBeenCalledTimes(2);
 });
 
-test('a failed strict transform releases the validated batch', () => {
-  using parser = new NativeCsvParser({ strict: true, transform: [csv.column(0).upper()] });
-  using destroy = spyOn(native.symbols, 'csv_batch_destroy');
-  using transform = spyOn(native.symbols, 'csv_parser_transform_validated_batch');
-  transform.mockReturnValueOnce(null);
-  expect(() => parser.writeBatch(Buffer.from('a\n'), true)).toThrow('native CSV parser failed');
-  expect(destroy).toHaveBeenCalledTimes(1);
+test('strict writes capture the original header before applying transforms', () => {
+  using parser = new NativeCsvParser({ strict: true, expectedHeaders: ['a'], transform: [csv.column(0).upper()] });
+  expect(parser.write(Buffer.from('a\n'), true)).toEqual([['A']]);
 });
 
 test('incremental parsers enforce delimiter and strict-mode restrictions', () => {
   expect(() => new NativeCsvParser({ delimiter: ',,' })).toThrow('delimiter must be one character');
   expect(() => new NativeCsvParser({ delimiter: '"' })).toThrow('failed to create native CSV parser');
-  for (const options of [{ columns: [] }, { filters: [{ column: 0, value: 'x' }] }]) {
-    expect(() => new NativeCsvParser({ strict: true, ...options })).toThrow('strict CSV validation');
-  }
+  expect(() => new NativeCsvParser({ strict: true, quote: false })).toThrow('default quote');
 });
 
 test('missing columns return null and invalid row intervals fail before iteration', () => {

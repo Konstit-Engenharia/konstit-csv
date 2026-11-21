@@ -34,7 +34,7 @@ export function defineRowsOptions<
 /**
  * Preserve literal inference for `csv.count()` options.
  *
- * The helper checks that strict counts use unfiltered input and returns the original object.
+ * The helper checks counting, filtering, and validation options and returns the original object.
  *
  * @typeParam TOptions - The complete count option object to preserve.
  * @param options - Type-checked count options.

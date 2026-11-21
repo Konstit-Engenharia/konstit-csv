@@ -26,6 +26,7 @@ import {
 } from './latin1-rows.js';
 import { latin1RowsParser } from './native.js';
 import {
+  delimiterByte,
   normalizeFixedColumnsCount,
   prepareCsvBufferInput,
   resolveInputEncoding,
@@ -38,7 +39,6 @@ import {
   parseRawRecordChunks,
   validateRowSelection,
 } from './parser.js';
-import { rejectStrictSchemaUnsupported } from './strict-schema.js';
 import { transform } from './transforms.js';
 import type {
   CsvApiFileOptions,
@@ -46,6 +46,7 @@ import type {
   CsvColumns,
   CsvCountOptions,
   CsvFilter,
+  CsvInput,
   CsvNativeFilterProgramEntry,
   CsvParseOptions,
   CsvParserOptions,
@@ -69,8 +70,7 @@ import type {
  * @param buffer - CSV bytes in a typed array or `DataView`.
  * @param suppliedOptions - Parser options for uncompressed bytes with a fixed delimiter.
  * @returns A promise that resolves to the materialized rows in input order.
- * @throws {Error} If the options request compression, automatic delimiter detection, or an
- * unsupported filtered strict-validation combination.
+ * @throws {Error} If buffer options are invalid or a consumed record fails validation.
  */
 export async function parse<TColumns extends CsvColumns | undefined = undefined>(
   buffer: NodeJS.TypedArray | DataView,
@@ -83,10 +83,9 @@ export async function parse<TColumns extends CsvColumns | undefined = undefined>
   if (options.delimiter === 'auto') {
     throw new Error('parse() does not support automatic delimiter detection; specify delimiter or use a file API');
   }
-  rejectFilteredStrictSchema(options);
   const filters = toNativeFilters(options.where);
   const columns = options.columns;
-  const projected = filters !== undefined || (options.strict !== true && columns !== undefined);
+  const projected = filters !== undefined || columns !== undefined;
   const input = prepareCsvBufferInput(buffer, options.encoding, options.delimiter);
   using parser = createPreparedParser(
     toParserOptions(options, input.parserEncoding),
@@ -98,7 +97,7 @@ export async function parse<TColumns extends CsvColumns | undefined = undefined>
 }
 
 /**
- * Stream materialized rows from a CSV file.
+ * Stream materialized rows from a filesystem path or byte stream.
  *
  * Each yielded value is one parser batch represented as ordinary string arrays. Options are
  * captured when this function is called, before iteration starts, so mutating the caller-owned
@@ -106,32 +105,31 @@ export async function parse<TColumns extends CsvColumns | undefined = undefined>
  * rows are borrowed until the next iteration. Copy a row with `row.slice()` to retain it.
  *
  * @typeParam TColumns - Literal projected column indexes, when a projection is supplied.
- * @param path - Path to the CSV file.
- * @param options - File, projection, filter, and validation settings.
+ * @param path - A filesystem path or async iterable of byte chunks.
+ * @param options - Input, projection, filter, and validation settings.
  * @returns An async generator of row batches in file order.
- * @throws {Error} During iteration when the file cannot be read or the selected options are
- * incompatible, such as a filter combined with strict validation.
+ * @throws {Error} During iteration when reading, parsing, or validation fails.
  */
 export function rows<TColumns extends CsvColumns | undefined = undefined>(
-  path: string,
+  path: CsvInput,
   options: CsvRowsOptions<TColumns> = {},
 ): AsyncGenerator<CsvProjectedRow<TColumns>[], void> {
   return iterateRows(path, snapshotCsvOptions(options));
 }
 
 export async function* iterateRows<TColumns extends CsvColumns | undefined>(
-  path: string,
+  path: CsvInput,
   options: CsvRowsOptions<TColumns>,
   probeFormat?: CsvFileProbe,
 ): AsyncGenerator<CsvProjectedRow<TColumns>[], void> {
-  rejectFilteredStrictSchema(options);
   const filters = toNativeFilters(options.where);
   const columns = options.columns;
-  const projected = filters !== undefined || (options.strict !== true && columns !== undefined);
+  const projected = filters !== undefined || columns !== undefined;
   await using input = await prepareCsvFileInput(path, options, 'read-ahead', probeFormat);
   const reusableRows: CsvRow[] | undefined = options.reuseArrays === true ? [] : undefined;
   if (
-    options.strict !== true && input.parserEncoding === 'latin1' && options.quote !== false && options.recordDelimiter === undefined
+    options.strict !== true && options.maxRecordBytes === undefined && input.parserEncoding === 'latin1' && options.quote !== false
+    && options.recordDelimiter === undefined
     && (!options.transform?.length || canUseFilteredLatin1Cleanup(columns, filters, options.transform))
   ) {
     validateRowSelection(options);
@@ -161,21 +159,19 @@ type BatchOptions = CsvBatchesOptions | CsvRawRecordBatchesOptions;
  * dialect. Filters use physical input indexes. Options are captured at invocation time.
  * Use `for await (using batch of csv.batches(...))` to close each batch at the end of its iteration.
  *
- * @param path - Path to the CSV file.
- * @param options - File and parser options.
+ * @param path - A filesystem path or async iterable of byte chunks.
+ * @param options - Input and parser options.
  * @returns An async generator of disposable native batches.
- * @throws {Error} During iteration when the file or validation fails, or when strict validation
- * is combined with projection or filtering.
+ * @throws {Error} During iteration when reading, parsing, or validation fails.
  */
-export function batches(path: string, options: CsvRawRecordBatchesOptions): AsyncGenerator<NativeCsvRawRecordBatch, void>;
-export function batches(path: string, options?: CsvBatchesOptions): AsyncGenerator<NativeCsvBatch, void>;
-export function batches(path: string, options: BatchOptions): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void>;
-export function batches(path: string, options: BatchOptions = {}): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void> {
+export function batches(path: CsvInput, options: CsvRawRecordBatchesOptions): AsyncGenerator<NativeCsvRawRecordBatch, void>;
+export function batches(path: CsvInput, options?: CsvBatchesOptions): AsyncGenerator<NativeCsvBatch, void>;
+export function batches(path: CsvInput, options: BatchOptions): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void>;
+export function batches(path: CsvInput, options: BatchOptions = {}): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void> {
   return iterateBatches(path, snapshotCsvOptions(options));
 }
 
-async function* iterateBatches(path: string, options: BatchOptions): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void> {
-  rejectFilteredStrictSchema(options);
+async function* iterateBatches(path: CsvInput, options: BatchOptions): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void> {
   const filters = toNativeFilters(options.where);
   const { columns, encoding: requestedEncoding, strict, transform } = options;
   if (options.output === 'raw-records') {
@@ -196,9 +192,6 @@ async function* iterateBatches(path: string, options: BatchOptions): AsyncGenera
   if (options.output !== undefined && options.output !== 'fields') {
     throw new TypeError('output must be fields or raw-records');
   }
-  if (options.strict === true && columns !== undefined) {
-    throw new Error('strict CSV validation is not supported for projected batches; use csv.rows() for strict projection');
-  }
   await using input = await prepareCsvFileInput(path, options);
   using parser = createPreparedParser(toParserOptions(options, input.parserEncoding, input.delimiter), columns, filters, options.transform);
   yield* parseFileChunks(input, parser, options.limit);
@@ -211,18 +204,15 @@ async function* iterateBatches(path: string, options: BatchOptions): AsyncGenera
  * are evaluated by native fast paths. The input may be compressed or use automatic delimiter
  * detection.
  *
- * @param path - Path to the CSV file.
- * @param suppliedOptions - File, filter, and validation settings.
+ * @param path - A filesystem path or async iterable of byte chunks.
+ * @param suppliedOptions - Input, filter, and validation settings.
  * @returns A promise containing the record count.
- * @throws {Error} If strict validation is combined with a filter or reading or parsing fails.
+ * @throws {Error} If reading, parsing, or validation fails.
  */
-export async function count(path: string, suppliedOptions: CsvCountOptions = {}): Promise<number> {
+export async function count(path: CsvInput, suppliedOptions: CsvCountOptions = {}): Promise<number> {
   const options = snapshotCsvOptions(suppliedOptions);
   const filters = toNativeFilters(options.where);
   await using input = await prepareCsvFileInput(path, options, 'count');
-  if (options.strict === true && filters !== undefined) {
-    throw new Error('strict CSV validation is not supported for count filters');
-  }
   return await countFileChunks(input, toParserOptions(options, input.parserEncoding, input.delimiter), filters);
 }
 
@@ -270,9 +260,11 @@ function shardingDelimiter(options: CsvShardingOptions, operation: string): stri
   if (('quote' in options && options.quote === false) || ('recordDelimiter' in options && options.recordDelimiter !== undefined)) {
     throw new Error(`${operation} requires the default quote and record delimiter settings`);
   }
-  if (typeof resolveInputEncoding(options.encoding) !== 'string') {
+  const encoding = resolveInputEncoding(options.encoding);
+  if (typeof encoding !== 'string') {
     throw new Error(`${operation} requires a native UTF-8 or Latin-1 encoding because offsets refer to the source file`);
   }
+  delimiterByte(options.delimiter ?? ',', encoding);
   return options.delimiter ?? ',';
 }
 
@@ -334,7 +326,7 @@ export const csv = {
   /**
    * Stream materialized row batches from a CSV file.
    * Options are captured at invocation. Batches are yielded in file order.
-   * @param path - Path to the CSV file.
+   * @param path - A filesystem path or a single-pass source of CSV byte chunks.
    * @param options - File, projection, filter, and validation settings.
    * @returns An async generator of row batches.
    * @example
@@ -403,6 +395,7 @@ function toParserOptions(
     strict: options.strict,
     columns: options.columns,
     fixedColumns: options.fixedColumns,
+    maxRecordBytes: options.maxRecordBytes,
     skipRows: options.skipRows,
     limit: options.limit,
     expectedHeaders: options.expectedHeaders,
@@ -419,12 +412,6 @@ function consumeBatchRows<TColumns extends CsvColumns | undefined>(
 ): CsvProjectedRow<TColumns>[] {
   using batch = nativeBatch;
   return batch.rowsInto(target, projected ? undefined : columns) as CsvProjectedRow<TColumns>[];
-}
-
-function rejectFilteredStrictSchema(options: CsvApiFileOptions): void {
-  if (options.where !== undefined) {
-    rejectStrictSchemaUnsupported(options, 'filtered rows');
-  }
 }
 
 function toNativeFilters(where: CsvFilter | undefined): readonly CsvNativeFilterProgramEntry[] | undefined {

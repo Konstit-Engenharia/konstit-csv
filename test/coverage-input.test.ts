@@ -214,7 +214,7 @@ describe('coverage input boundaries', () => {
       }
       expect(projectedSerial).toEqual([['a'], ['1']]);
       const strictProjection = parseCsvFileProjected(noNewline, { columns: [0], strict: true });
-      expect((await rejectedError(strictProjection.next())).message).toBe('strict CSV validation is not supported for projected batches');
+      expect((await Array.fromAsync(strictProjection)).flat()).toEqual([['a'], ['1']]);
       const input = await prepareCsvFileInput(path, { chunkSize: 2, delimiter: ',' });
       for await (const _ of input.chunks()) {
       }

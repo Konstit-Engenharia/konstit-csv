@@ -10,6 +10,7 @@ import {
   u64ToSafeNumber,
 } from './native.js';
 import {
+  delimiterByte,
   encodingCode,
   normalizeChunk,
   normalizeColumns,
@@ -26,7 +27,6 @@ import {
 } from './strict-schema.js';
 import {
   prepareTransforms,
-  selectTransforms,
   snapshotTransforms,
 } from './transforms.js';
 import type {
@@ -111,12 +111,6 @@ export async function countFileChunks(
   const columns = options.fixedColumns !== undefined && options.strict !== true && filters === undefined ? [] : undefined;
   using parser = createPreparedParser(options, columns, filters);
   let total = 0;
-  if (options.strict === true) {
-    for await (using batch of parseFileChunks(input, parser, options.limit)) {
-      total += batch.rowCount;
-    }
-    return total;
-  }
   if (options.limit !== 0) {
     for await (const chunk of input.chunks()) {
       total += parser.writeCount(chunk);
@@ -145,6 +139,7 @@ export function createPreparedParser(
     quote: options.quote,
     recordDelimiter: options.recordDelimiter,
     fixedColumns: options.fixedColumns,
+    maxRecordBytes: options.maxRecordBytes,
     strict: options.strict,
     skipRows: options.skipRows,
     limit: options.limit,
@@ -153,7 +148,7 @@ export function createPreparedParser(
     minDataRows: options.minDataRows,
     columns,
     filterProgram: program,
-    transform: options.strict && options.columns && transform ? selectTransforms(transform, options.columns) : transform,
+    transform,
   }, output);
 }
 
@@ -225,13 +220,13 @@ export function validateRowSelection({ skipRows, limit }: Pick<CsvParserOptions,
   }
 }
 
-export function setRowSelection(handle: NativePointer, options: CsvParserOptions, captureHeader = false): void {
+export function setRowSelection(handle: NativePointer, options: CsvParserOptions): void {
   if (options.skipRows !== undefined || options.limit !== undefined) {
     native.symbols.csv_parser_set_row_selection(
       handle,
       BigInt(options.skipRows ?? 0),
       options.limit === undefined ? 0xffff_ffff_ffff_ffffn : BigInt(options.limit),
-      captureHeader,
+      false,
     );
   }
 }
@@ -244,25 +239,35 @@ function createNativeCsvParser(options: CsvParserOptions, prepared = false): Nat
   if (delimiter === 'auto') {
     throw new Error('automatic delimiter detection is only supported by file APIs');
   }
-  if (delimiter.length !== 1) {
-    throw new Error('delimiter must be one character');
-  }
   const encoding = encodingCode(options.encoding);
+  const separator = delimiterByte(delimiter, encoding === 1 ? 'latin1' : 'utf8');
+  const maxRecordBytes = options.maxRecordBytes;
+  if (maxRecordBytes !== undefined && (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes <= 0)) {
+    throw new RangeError('maxRecordBytes must be a positive safe integer');
+  }
   const handle = quote === false || recordDelimiter !== undefined
     ? native.symbols.csv_parser_create_dialect(
       encoding,
-      delimiter.charCodeAt(0),
+      separator,
       options.fixedColumns ?? 0,
       quote ?? true,
       recordDelimiter === '\n',
     )
     : prepared
-    ? native.symbols.csv_parser_create_prepared(encoding, delimiter.charCodeAt(0), options.fixedColumns ?? 0)
-    : native.symbols.csv_parser_create(encoding, delimiter.charCodeAt(0));
+    ? native.symbols.csv_parser_create_prepared(encoding, separator, options.fixedColumns ?? 0)
+    : native.symbols.csv_parser_create(encoding, separator);
   if (handle === null) {
     throw new Error('failed to create native CSV parser');
   }
   setRowSelection(handle, { skipRows, limit });
+  if (options.strict || maxRecordBytes !== undefined) {
+    native.symbols.csv_parser_set_validation(
+      handle,
+      options.strict === true,
+      options.strict === true && options.expectedHeaders !== undefined,
+      BigInt(maxRecordBytes ?? 0),
+    );
+  }
   return handle;
 }
 
@@ -291,23 +296,14 @@ const createSchemaParser = Symbol('createSchemaParser');
  */
 export class NativeCsvParser {
   #handle: NativePointer | null;
-  readonly #strict: boolean;
   readonly #fixedColumns: number | undefined;
   readonly #writer: PreparedNativeWriter | undefined;
-  readonly #transformStrictBatch: boolean;
-  #validator: CsvStrictSchemaValidator | undefined;
-  #captureSkippedHeader = false;
+  readonly #validator: CsvStrictSchemaValidator | undefined;
 
   static [createSchemaParser](options: NativeCsvParserOptions, output: 'batches' | 'rows'): NativeCsvParser {
-    const validator = strictSchemaValidator(options);
     const parser = new NativeCsvParser(options);
-    if (output === 'rows' && !parser.#strict && options.transform?.length) {
+    if (output === 'rows' && !options.strict && options.transform?.length) {
       native.symbols.csv_parser_enable_transformed_quoted_spans(parser.#requireHandle());
-    }
-    parser.#validator = validator;
-    if (validator !== undefined && (options.skipRows ?? 0) > 0) {
-      parser.#captureSkippedHeader = true;
-      setRowSelection(parser.#requireHandle(), options, true);
     }
     return parser;
   }
@@ -316,34 +312,33 @@ export class NativeCsvParser {
    * Creates an open parser.
    *
    * @param options Parser settings, output columns and predicates. The delimiter defaults
-   * to comma. Strict mode requires unfiltered, unprojected input. File and buffer
-   * APIs handle schema metadata such as `expectedHeaders`.
+   * to comma. Strict validation checks the physical records before projection and filtering.
    * @throws {Error} If the delimiter is not one character or native parser
    * creation fails.
    * @throws {RangeError} If selected or fixed column settings are out of range.
    */
   constructor(options: NativeCsvParserOptions = {}) {
     rejectSelectedColumns(options);
-    this.#strict = options.strict === true;
+    const strict = options.strict === true;
+    this.#validator = strictSchemaValidator(options);
     this.#fixedColumns = normalizeFixedColumnsCount(options.fixedColumns, 'fixed column count');
     const { columns, filterProgram } = options;
     if (filterProgram !== undefined && (options.equalsFilter !== undefined || options.filters !== undefined)) {
       throw new Error('filterProgram cannot be combined with equalsFilter or filters');
     }
     const program = filterProgram === undefined ? projectionFilterProgram(options) : filterProgram;
-    if (this.#strict && (columns !== undefined || program !== undefined)) {
-      throw new Error('strict CSV validation is not supported for projected batches or filters');
-    }
     const transforms = snapshotTransforms(options.transform);
     const customDialect = options.quote === false || options.recordDelimiter !== undefined;
-    if (customDialect && this.#strict) {
+    if (customDialect && strict) {
       throw new Error('strict CSV validation requires the default quote and record delimiter settings');
     }
-    const prepared = customDialect || columns !== undefined || program !== undefined || (!this.#strict && Boolean(transforms?.length));
+    const prepared = strict || options.maxRecordBytes !== undefined || customDialect || columns !== undefined || program !== undefined
+      || Boolean(transforms?.length);
     const handle = createNativeCsvParser(options, prepared);
     try {
-      const active = transforms?.length ? prepareTransforms(handle, transforms, columns) : false;
-      this.#transformStrictBatch = this.#strict && active;
+      if (transforms?.length) {
+        prepareTransforms(handle, transforms, columns);
+      }
       this.#writer = prepared ? prepareNativeParser(handle, columns, program) : undefined;
     } catch (error) {
       destroyNativeCsvParser(handle);
@@ -397,31 +392,20 @@ export class NativeCsvParser {
     const input = normalizeChunk(chunk);
     const batch = this.#writer !== undefined
       ? this.#writer.writeBatch(input, final)
-      : this.#strict && this.#fixedColumns !== undefined
-      ? native.symbols.csv_parser_write_strict_fixed_batch(
-        handle,
-        input,
-        input,
-        final,
-        this.#fixedColumns,
-      )
-      : this.#strict
-      ? native.symbols.csv_parser_write_strict_batch(handle, input, input, final)
       : this.#fixedColumns !== undefined
       ? native.symbols.csv_parser_write_fixed_batch(handle, input, input, final, this.#fixedColumns)
       : native.symbols.csv_parser_write_batch(handle, input, input, final);
     if (batch === null) {
       throw new Error(`native CSV parser failed: ${this.#lastError()}`);
     }
-    if (this.#transformStrictBatch) {
-      using _original = this.#validatedBatch(batch, final);
-      const result = native.symbols.csv_parser_transform_validated_batch(handle, batch);
-      if (!result) {
-        throw new Error(`native CSV parser failed: ${this.#lastError()}`);
-      }
-      return new NativeCsvBatch(result);
+    const result = new NativeCsvBatch(batch);
+    try {
+      this.#validateSchema(final);
+      return result;
+    } catch (error) {
+      result.close();
+      throw error;
     }
-    return this.#validatedBatch(batch, final);
   }
 
   /**
@@ -461,13 +445,9 @@ export class NativeCsvParser {
    * @param chunk Input bytes.
    * @param final Whether this is the final input chunk.
    * @returns The number of rows emitted by this call.
-   * @throws {Error} In strict mode, because count mode has no strict validator,
-   * or if the parser is closed/native parsing fails.
+   * @throws {Error} If the parser is closed or a consumed record fails validation.
    */
   writeCount(chunk: NodeJS.TypedArray | DataView, final = false): number {
-    if (this.#strict) {
-      throw new Error('strict CSV validation is not supported for count');
-    }
     if (this.#writer === undefined && this.#fixedColumns !== undefined) {
       using batch = this.writeBatch(chunk, final);
       return batch.rowCount;
@@ -475,20 +455,21 @@ export class NativeCsvParser {
 
     const handle = this.#requireHandle();
     const input = normalizeChunk(chunk);
-    return u64ToSafeNumber(
+    const count = u64ToSafeNumber(
       this.#writer === undefined
         ? native.symbols.csv_parser_write_count(handle, input, input, final)
         : this.#writer.writeCount(input, final),
       'CSV parsed row count',
     );
+    this.#validateSchema(final);
+    return count;
   }
 
   /**
    * Flushes buffered state and returns the number of matching final records.
    *
    * @returns The number of rows emitted while finishing the stream.
-   * @throws {Error} If strict mode is enabled, the parser is closed, or native
-   * parsing fails.
+   * @throws {Error} If the parser is closed or the final record fails validation.
    */
   endCount(): number {
     return this.writeCount(EMPTY_BUFFER, true);
@@ -539,31 +520,18 @@ export class NativeCsvParser {
     return native.symbols.csv_parser_last_error(this.#requireHandle()) ?? 'native parser error unavailable';
   }
 
-  #validatedBatch(pointer: NativePointer, final: boolean): NativeCsvBatch {
-    const batch = new NativeCsvBatch(pointer);
-    if (this.#validator === undefined) {
-      return batch;
+  #validateSchema(final: boolean): void {
+    if (!this.#validator) {
+      return;
     }
-    try {
-      const handle = this.#requireHandle();
-      if (this.#captureSkippedHeader) {
-        const header = native.symbols.csv_parser_take_skipped_header(handle);
-        if (header !== null) {
-          using first = new NativeCsvBatch(header);
-          this.#validator.validateBatch(first);
-        }
-      }
-      this.#validator.validateBatch(batch);
-      if (final) {
-        const skipped = this.#captureSkippedHeader
-          ? u64ToSafeNumber(native.symbols.csv_parser_skipped_rows(handle), 'CSV skipped row count')
-          : 0;
-        this.#validator.finish(Math.max(0, skipped - 1));
-      }
-      return batch;
-    } catch (error) {
-      batch.close();
-      throw error;
+    const handle = this.#requireHandle();
+    const header = native.symbols.csv_parser_take_skipped_header(handle);
+    if (header !== null) {
+      using first = new NativeCsvBatch(header);
+      this.#validator.validateHeader(first);
+    }
+    if (final) {
+      this.#validator.finish(u64ToSafeNumber(native.symbols.csv_parser_physical_rows(handle), 'CSV physical row count'));
     }
   }
 }

@@ -5,11 +5,7 @@ import {
 } from 'bun:test';
 import {
   csv,
-  type CsvApiFileOptions,
-  type CsvBatchesOptions,
-  type CsvCountOptions,
   type CsvFilter,
-  type CsvRowsOptions,
   type NativeCsvBatch,
   type NativeCsvRowView,
   parseCsvFileProjected,
@@ -287,12 +283,14 @@ describe('csv high-level API', () => {
     expect(rows).toEqual([[], [], []]);
   });
 
-  test('rejects strict native batch projection, including an empty selection', async () => {
+  test('supports strict native projection, including an empty selection', async () => {
     const path = csvFixturePath('api/strict-selected-columns.csv');
     for (const columns of [[0], []]) {
-      const options = { columns, strict: true } as unknown as CsvBatchesOptions;
-      const error = await rejectedError(csv.batches(path, options).next());
-      expect(error.message).toContain('use csv.rows() for strict projection');
+      const rows: string[][] = [];
+      for await (using batch of csv.batches(path, { columns, strict: true })) {
+        rows.push(...batch.rows());
+      }
+      expect(rows).toEqual(columns.length ? [['id'], ['1'], ['2']] : [[], [], []]);
     }
   });
 
@@ -569,30 +567,11 @@ describe('csv high-level API', () => {
     ]);
   });
 
-  test('keeps strict unsupported filtered paths explicit', async () => {
+  test('counts and projects matching rows in strict mode', async () => {
     const path = csvFixturePath('api/comma-name.csv');
-
-    let countError: unknown;
-    try {
-      const invalidOptions = { strict: true, where: csv.column(1).equals('Ada') } as CsvApiFileOptions;
-      await csv.count(path, invalidOptions as unknown as CsvCountOptions);
-    } catch (caught) {
-      countError = caught;
-    }
-    expect(countError).toBeInstanceOf(Error);
-    expect((countError as Error).message).toContain('strict CSV validation is not supported for count filters');
-
-    let projectedError: unknown;
-    try {
-      const invalidOptions = { strict: true, columns: [0], where: csv.column(1).equals('Ada') } as CsvApiFileOptions;
-      for await (const _rows of csv.rows(path, invalidOptions as CsvRowsOptions<number[]>)) {
-        throw new Error('unreachable');
-      }
-    } catch (caught) {
-      projectedError = caught;
-    }
-    expect(projectedError).toBeInstanceOf(Error);
-    expect((projectedError as Error).message).toContain('strict CSV validation is not supported for projected batches');
+    const where = csv.column(1).equals('Ada');
+    expect(await csv.count(path, { strict: true, where })).toBe(1);
+    expect((await Array.fromAsync(csv.rows(path, { columns: [0], strict: true, where }))).flat()).toEqual([['1']]);
   });
 });
 

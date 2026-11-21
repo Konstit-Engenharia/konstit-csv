@@ -19,9 +19,10 @@ test.each(cases)('option hover documentation with $declaration options and stric
     methods.map((method) => {
       const options = `{
       chunkSize: 1024,
+      maxRecordBytes: 8192,
       delimiter: ';',
       encoding: 'latin1',
-      columns: ${method === 'batches' && strict === 'true' ? 'undefined' : '[2, 0, 2] as const'},
+      columns: [2, 0, 1] as const,
       fixedColumns: 3,
       skipRows: 1,
       limit: 2,
@@ -29,12 +30,12 @@ test.each(cases)('option hover documentation with $declaration options and stric
       requireHeader: true,
       minDataRows: 1,
       ${strict === 'omitted' ? '' : `strict: ${strict},`}
-      where: ${strict === 'true' ? 'undefined' : 'csv.column(0).equals(\'a\')'},
+      where: csv.column(0).equals('a'),
       ${method === 'parse' ? '' : 'compression: { format: \'zip\', entry: \'data.csv\' },'}
       ${method === 'rows' ? 'reuseArrays: true,' : ''}
     }`;
       const typeName = `Csv${method.charAt(0).toUpperCase()}${method.slice(1)}Options`;
-      const type = method === 'rows' || method === 'parse' ? `${typeName}<readonly [2, 0, 2]>` : typeName;
+      const type = method === 'rows' || method === 'parse' ? `${typeName}<readonly [2, 0, 1]>` : typeName;
       const argument = declaration === 'satisfies' ? `${options} satisfies ${type}` : options;
       return `void csv.${method}(${method === 'parse' ? 'new Uint8Array()' : '\'data.csv\''}, ${argument});`;
     }).join('\n')
@@ -75,9 +76,10 @@ test.each(cases)('option hover documentation with $declaration options and stric
       if (ts.isPropertyAssignment(node)) {
         const info = service.getQuickInfoAtPosition(fileName, node.name.getStart(sourceFile));
         const documentation = ts.displayPartsToString(info?.documentation);
-        expect(documentation, `JSDoc for ${node.name.getText(sourceFile)}`).not.toBe('');
+        expect(documentation, `JSDoc for ${node.name.getText(sourceFile)} in ${node.parent.parent.getText(sourceFile).slice(0, 40)}`).not
+          .toBe('');
         if (node.name.getText(sourceFile) === 'where') {
-          expect(documentation).toContain(strict === 'true' ? 'Filtering is unavailable' : 'Filter records');
+          expect(documentation).toContain('Filter records');
         }
         checkedProperties += 1;
       }
@@ -85,7 +87,7 @@ test.each(cases)('option hover documentation with $declaration options and stric
     }
 
     checkHover(sourceFile);
-    expect(checkedProperties).toBe(strict === 'omitted' ? 54 : 58);
+    expect(checkedProperties).toBe(strict === 'omitted' ? 58 : 62);
   } finally {
     service.dispose();
   }

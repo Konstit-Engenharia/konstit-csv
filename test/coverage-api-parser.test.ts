@@ -82,9 +82,10 @@ describe('API and native coverage contracts', () => {
     expect(parser.endCount()).toBe(0);
   });
 
-  test('rejects native count writes in strict mode', () => {
+  test('strict count carries width across native writes', () => {
     using parser = new NativeCsvParser({ strict: true });
-    expect(() => parser.writeCount(Buffer.from('id,name\n'))).toThrow('strict CSV validation is not supported for count');
+    expect(parser.writeCount(Buffer.from('id,name\n'))).toBe(1);
+    expect(() => parser.writeCount(Buffer.from('1\n'))).toThrow('record 2, field 1');
   });
 
   test('runs membership and prefix count filters after reset', () => {

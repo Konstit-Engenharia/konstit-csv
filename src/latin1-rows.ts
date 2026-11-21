@@ -13,7 +13,10 @@ import {
   toArrayBuffer,
   u64ToSafeNumber,
 } from './native.js';
-import { normalizeChunk } from './normalize.js';
+import {
+  delimiterByte,
+  normalizeChunk,
+} from './normalize.js';
 import {
   nativeCsvParserFinalizer,
   prepareNativeParser,
@@ -71,10 +74,7 @@ export async function* latin1Rows(
   if (delimiter === 'auto') {
     throw new Error('automatic delimiter detection is only supported by file APIs');
   }
-  if (delimiter.length !== 1) {
-    throw new Error('delimiter must be one character');
-  }
-  const parser = createParser(delimiter.charCodeAt(0));
+  const parser = createParser(delimiterByte(delimiter, 'latin1'));
   if (parser === null) {
     throw new Error('failed to create native CSV parser');
   }

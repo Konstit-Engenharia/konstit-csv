@@ -10,7 +10,10 @@ import {
   scanDelimiterCounts,
   selectDelimiter,
 } from './file-stream.js';
-import { resolveInputEncoding } from './normalize.js';
+import {
+  delimiterByte,
+  resolveInputEncoding,
+} from './normalize.js';
 import { NativeZipReader } from './zip-reader.js';
 
 interface InspectionOptions {
@@ -111,6 +114,9 @@ function inspectFormat(path: string, prefix: Uint8Array, eof: boolean, encoding:
       bytes = new TextEncoder().encode(decoder.decode(prefix, { stream: !eof }));
       encoding = decoder.encoding;
     }
+  }
+  if (delimiter !== 'auto') {
+    delimiterByte(delimiter, encoding === 'latin1' ? 'latin1' : 'utf8');
   }
   const choice = delimiter === 'auto'
     ? inspectDelimiter(path, bytes, eof, counts, prefix.length)

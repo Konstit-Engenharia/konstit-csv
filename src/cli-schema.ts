@@ -116,6 +116,7 @@ const fileArgs = [
     describe: 'Maximum ZIP expansion ratio, an integer from 1 through 4294967295',
   }),
   option('max-decompressed-bytes', positiveByteSize, { describe: 'Maximum decompressed ZIP size (default: 64GiB)' }),
+  option('max-record-bytes', positiveByteSize, { describe: 'Maximum logical record size, excluding its terminator' }),
   flag('strict', { describe: 'Enable strict RFC 4180 validation' }),
   option('fixed-columns', positiveUint32, { valueName: 'COUNT', describe: 'Require this positive field count in strict mode' }),
   option('columns', columns, {
@@ -160,19 +161,13 @@ const fileRelations = {
       multiple: true,
       requires: ['strict'],
     },
-    {
-      name: 'filters',
-      members: ['where', 'where-eq', 'where-neq', 'where-in', 'where-noin', 'where-prefix', 'where-regex'],
-      multiple: true,
-      conflicts: ['strict'],
-    },
   ],
 } as const;
 
 const fileHelp = `ZIP input automatically selects the only data file, ignoring OS metadata.
 Explicit ZIP options require --compression zip and --zip-entry.
 Filters use original input column indexes. Friendly filter clauses use AND.
-Strict mode cannot use filter options.
+Strict mode validates consumed records, including those rejected by filters.
 
 Encodings: ${encodings.choices?.map(({ value, aliases }) => aliases ? `${value} (${aliases.join(', ')})` : value).join(', ')}
 Other Bun TextDecoder labels are also accepted.`;

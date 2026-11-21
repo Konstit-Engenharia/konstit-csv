@@ -69,7 +69,7 @@ export type CsvCompression = Bun.CompressionFormat | 'auto' | 'none' | CsvZipCom
  *
  * Omit the option to use comma. `'auto'` is supported by file parsing
  * operations and probes the input for a stable common delimiter. Other strings
- * are accepted by TypeScript, but runtime parsing requires one character.
+ * are accepted by TypeScript. Runtime parsing requires a single byte in the parser encoding.
  */
 export type CsvDelimiter =
   | 'auto'
@@ -289,6 +289,8 @@ interface CsvDialectOptions {
  * parsing accept the full {@link CsvEncoding} set.
  */
 export interface CsvParserOptions<TEncoding extends CsvFileEncoding = CsvNativeEncoding> extends CsvRowSelectionOptions, CsvDialectOptions {
+  /** Maximum parser-input bytes per record, including quotes and field separators and excluding the record terminator. */
+  readonly maxRecordBytes?: number;
   /** Input field encoding used when decoding bytes into JavaScript strings. Defaults to `'utf8'`. */
   readonly encoding?: TEncoding;
   /** Field separator. Defaults to comma. File parsing also accepts `'auto'`. */
@@ -306,6 +308,9 @@ export interface CsvParserOptions<TEncoding extends CsvFileEncoding = CsvNativeE
   /** Minimum number of data rows after the header, checked in strict mode. */
   readonly minDataRows?: number;
 }
+
+/** A filesystem path or a single-pass source of CSV bytes, including a Web ReadableStream. */
+export type CsvInput = string | AsyncIterable<Uint8Array>;
 
 /**
  * File input options, including parser settings and stream controls.
@@ -329,7 +334,7 @@ export interface CsvFileOptions extends CsvParserOptions<CsvFileEncoding> {
  * independently readable file ranges.
  */
 export type CsvShardingOptions =
-  & Omit<CsvFileOptions, 'compression' | 'encoding' | keyof CsvRowSelectionOptions | keyof CsvDialectOptions>
+  & Omit<CsvFileOptions, 'compression' | 'encoding' | 'maxRecordBytes' | keyof CsvRowSelectionOptions | keyof CsvDialectOptions>
   & {
     /** Compression is unsupported for byte-offset sharding. */
     readonly compression?: never;
@@ -459,6 +464,10 @@ export interface CsvColumnSelection<TColumns extends CsvColumns | undefined> {
 /** Shared operation properties have declarations that editors can use for hover documentation. */
 interface CsvOperationOptions<TColumns extends CsvColumns | undefined>
   extends CsvColumnSelection<TColumns>, CsvRowSelectionOptions, CsvDialectOptions {
+  /** Filter records using predicates on the physical input columns. */
+  readonly where?: CsvFilter | undefined;
+  /** Maximum bytes in a logical record after transcoding, excluding its record terminator. */
+  readonly maxRecordBytes?: number;
   /** Field separator. Defaults to comma. File parsing also accepts `'auto'`. */
   readonly delimiter?: CsvDelimiter;
   /** Require exactly this many fields per row; malformed rows fail instead of being padded or truncated. */
@@ -481,32 +490,25 @@ interface CsvFileOperationOptions<TColumns extends CsvColumns | undefined> exten
   readonly compression?: CsvCompression;
 }
 
-/** Non-strict operations can filter input records. */
-interface CsvFilteredOperationOptions {
-  /** Enable RFC-style quote and schema validation. Defaults to `false`. Requires unfiltered input. */
+interface CsvNonStrictOperationOptions {
+  /** Enable strict quote and width validation. Defaults to false. */
   readonly strict?: false | undefined;
-  /** Filter records with `csv.column()`, `csv.all()`, `csv.any()`, or `csv.not()`. Requires `strict` to be false or omitted. */
-  readonly where?: CsvFilter | undefined;
 }
 
-/** Strict validation requires unfiltered input. */
 interface CsvStrictOperationOptions {
-  /** Enable RFC-style quote and schema validation. Requires unfiltered input. */
+  /** Validate physical records before filtering or projection. */
   readonly strict: true;
   readonly quote?: true;
   readonly recordDelimiter?: undefined;
-  /** Filtering is unavailable with strict validation, which checks every input record. */
-  readonly where?: undefined;
 }
 
-/** Each branch keeps its documented properties and enforces the strict/filter constraint. */
-type CsvValidationOptions = CsvFilteredOperationOptions | CsvStrictOperationOptions;
+/** Mapping the shared properties once gives both validation modes the same documented editor symbols. */
+type CsvValidationOptions<TOptions> = Readonly<TOptions> & (CsvNonStrictOperationOptions | CsvStrictOperationOptions);
 
 /** Options for parsing an in-memory buffer into materialized rows. */
 export type CsvParseOptions<TColumns extends CsvColumns | undefined = undefined> =
-  & CsvOperationOptions<TColumns>
+  & CsvValidationOptions<CsvOperationOptions<TColumns>>
   & CsvTransformOptions
-  & CsvValidationOptions
   & {
     /** Input field encoding used when decoding bytes into JavaScript strings. Defaults to `'utf8'`. */
     readonly encoding?: CsvEncoding;
@@ -514,27 +516,23 @@ export type CsvParseOptions<TColumns extends CsvColumns | undefined = undefined>
 
 /** Options for streaming materialized rows in file order. */
 export type CsvRowsOptions<TColumns extends CsvColumns | undefined = undefined> =
-  & CsvFileOperationOptions<TColumns>
+  & CsvValidationOptions<CsvFileOperationOptions<TColumns>>
   & CsvTransformOptions
-  & CsvValidationOptions
   & {
     /** Refill the batch and its row arrays across iterations. Copy any row you want to keep. Defaults to false. */
     readonly reuseArrays?: boolean;
   };
 
-/** Batches of parsed fields. Strict validation requires unfiltered, unprojected input. */
+/** Batches of parsed fields, optionally projected after validation of the source row. */
 export type CsvBatchesOptions =
   & CsvTransformOptions
   & { readonly output?: 'fields'; }
-  & (
-    | (CsvFileOperationOptions<CsvColumns | undefined> & CsvFilteredOperationOptions)
-    | (CsvFileOperationOptions<undefined> & CsvStrictOperationOptions)
-  );
+  & CsvValidationOptions<CsvFileOperationOptions<CsvColumns | undefined>>;
 
 /** Batches of original decompressed records using the literal LF dialect. */
 export type CsvRawRecordBatchesOptions =
   & Omit<CsvFileOperationOptions<undefined>, 'encoding'>
-  & CsvFilteredOperationOptions
+  & CsvNonStrictOperationOptions
   & {
     readonly output: 'raw-records';
     readonly quote: false;
@@ -545,7 +543,7 @@ export type CsvRawRecordBatchesOptions =
   };
 
 /** Options accepted by `csv.count()`. */
-export type CsvCountOptions = CsvFileOperationOptions<CsvColumns | undefined> & CsvValidationOptions;
+export type CsvCountOptions = CsvValidationOptions<CsvFileOperationOptions<CsvColumns | undefined>>;
 
 /**
  * Materialized row type inferred from a literal projection tuple.

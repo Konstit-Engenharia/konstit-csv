@@ -48,7 +48,7 @@ test('a rejected header closes its native batch, including an unterminated final
   for (const header of ['x,y\n', 'x,y']) {
     await Bun.write(path, header);
     const iterator = csv.batches(path, { strict: true, expectedHeaders: ['a', 'b'] });
-    using validate = spyOn(CsvStrictSchemaValidator.prototype, 'validateBatch');
+    using validate = spyOn(CsvStrictSchemaValidator.prototype, 'validateHeader');
     await assert.rejects(iterator.next(), /header mismatch at column 0/);
     expect(validate.mock.calls[0]?.[0].closed).toBe(true);
   }

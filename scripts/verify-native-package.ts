@@ -57,6 +57,8 @@ const requiredNativeSymbols = [
   'csv_parser_reset_stream',
   'csv_parser_write_prepared_batch',
   'csv_parser_write_prepared_count',
+  'csv_parser_set_validation',
+  'csv_parser_physical_rows',
   'csv_parser_create_latin1_rows',
   'csv_parser_create_latin1_rows_with_quoted_spans',
   'csv_parser_create_latin1_quoted_rows',

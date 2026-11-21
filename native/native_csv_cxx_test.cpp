@@ -676,7 +676,7 @@ TEST_CASE("native C ABI Latin-1 strict batch kernel rejects malformed quotes") {
       csv_parser_write_strict_batch(parser, reinterpret_cast<const uint8_t*>(unescaped.data()), unescaped.size(), true);
   REQUIRE(invalid == nullptr);
   REQUIRE(std::string(csv_parser_last_error(parser)) ==
-          "strict CSV quote syntax error: unescaped quote in unquoted field");
+          "strict CSV quote syntax error: unescaped quote in unquoted field at record 1, field 1");
   csv_parser_destroy(parser);
 
   parser = csv_parser_create(1, ',');
@@ -684,7 +684,8 @@ TEST_CASE("native C ABI Latin-1 strict batch kernel rejects malformed quotes") {
   invalid = csv_parser_write_strict_batch(parser, reinterpret_cast<const uint8_t*>(unterminated.data()),
                                           unterminated.size(), true);
   REQUIRE(invalid == nullptr);
-  REQUIRE(std::string(csv_parser_last_error(parser)) == "strict CSV quote syntax error: unterminated quoted field");
+  REQUIRE(std::string(csv_parser_last_error(parser)) ==
+          "strict CSV quote syntax error: unterminated quoted field at record 1, field 2");
   csv_parser_destroy(parser);
 
   parser = csv_parser_create(1, ',');
@@ -710,7 +711,7 @@ TEST_CASE("native C ABI Latin-1 strict batch kernel preserves column validation 
   void* mismatch = csv_parser_write_strict_batch(parser, reinterpret_cast<const uint8_t*>(mismatched_row.data()),
                                                  mismatched_row.size(), true);
   REQUIRE(mismatch == nullptr);
-  REQUIRE(std::string(csv_parser_last_error(parser)) == "strict CSV row column count mismatch");
+  REQUIRE(std::string(csv_parser_last_error(parser)) == "strict CSV row column count mismatch at record 2, field 1");
   csv_parser_destroy(parser);
 }
 
@@ -1359,7 +1360,9 @@ TEST_CASE("fixed Latin-1 rows reject bad physical widths after early filter reje
     csv_batch_destroy(partial);
     REQUIRE(csv_parser_write_prepared_batch(parser, reinterpret_cast<const uint8_t*>(tail.data()), tail.size(), true) ==
             nullptr);
-    REQUIRE(std::string_view(csv_parser_last_error(parser)) == "fixed row column count mismatch");
+    REQUIRE(std::string_view(csv_parser_last_error(parser)) ==
+            (tail == "field\"" ? "fixed row column count mismatch at record 1, field 2"
+                               : "fixed row column count mismatch at record 1, field 4"));
     csv_parser_destroy(parser);
   }
 }

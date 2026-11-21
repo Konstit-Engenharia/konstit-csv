@@ -8,6 +8,7 @@ import {
   toArrayBuffer,
 } from './native.js';
 import {
+  delimiterByte,
   normalizeChunk,
   prepareCsvBufferInput,
   rejectSelectedColumns,
@@ -19,7 +20,6 @@ import {
   NativeCsvParser,
   parseFileChunks,
 } from './parser.js';
-import { rejectStrictSchemaUnsupported } from './strict-schema.js';
 import type {
   CsvEncoding,
   CsvFileOptions,
@@ -113,14 +113,11 @@ export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimi
   if (!Number.isInteger(shardCount) || shardCount <= 0) {
     throw new RangeError(`invalid shard count: ${shardCount}`);
   }
-  if (delimiter.length !== 1) {
-    throw new Error('delimiter must be one character');
-  }
 
   const batch = native.symbols.csv_parser_find_split_offsets(
     Buffer.from(`${path}\0`),
     BigInt(shardCount),
-    delimiter.charCodeAt(0),
+    delimiterByte(delimiter, 'latin1'),
   );
   if (batch === null) {
     throw new Error(`native CSV split offset scan failed: ${path}`);
@@ -215,14 +212,12 @@ async function* iterateCsvFile(path: string, options: CsvFileOptions): AsyncGene
  * physical columns before materialization. Options are snapshotted at call
  * time, including nested filter values.
  *
- * Strict mode is not supported for projected batches, including strict CSV
- * quote parsing and strict schema metadata. Use `parseCsvFile` when strict
- * validation is required.
+ * Strict validation uses the physical fields before projection or filtering.
  *
  * @param path Path to the CSV file (or compressed/ZIP input selected by `options.compression`).
  * @param options Native projection/filter and file parser options.
  * @returns An async generator of non-empty projected row batches.
- * @throws When strict mode is enabled, or when I/O, decompression, filter, or parsing errors occur during iteration.
+ * @throws When I/O, decompression, validation, or parsing fails during iteration.
  *
  * @example
  * ```ts
@@ -254,6 +249,7 @@ export function parseCsvFileProjected(
       equalsFilter: options.equalsFilter,
       filters: options.filters,
       fixedColumns: options.fixedColumns,
+      maxRecordBytes: options.maxRecordBytes,
       skipRows: options.skipRows,
       limit: options.limit,
       strict: options.strict,
@@ -268,11 +264,7 @@ async function* iterateCsvFileProjected(
   path: string,
   options: CsvFileOptions & CsvNativeProjectionOptions,
 ): AsyncGenerator<CsvRow[], void> {
-  rejectStrictSchemaUnsupported(options, 'projected file parsing');
   await using input = await prepareCsvFileInput(path, options);
-  if (options.strict === true) {
-    throw new Error('strict CSV validation is not supported for projected batches');
-  }
   using parser = new NativeCsvParser({ ...options, encoding: input.parserEncoding, delimiter: input.delimiter });
   for await (using batch of parseFileChunks(input, parser, options.limit)) {
     yield batch.rows();
@@ -284,14 +276,12 @@ async function* iterateCsvFileProjected(
  *
  * The parser honors quoted newlines and supports the same compression and
  * delimiter options as file parsing. With `strict: true`, quote syntax
- * is validated while counting. Strict schema metadata is intentionally not
- * supported by this counting path; use row parsing when headers or minimum
- * data-row constraints must be checked.
+ * and physical widths are validated while counting. Schema options apply to the consumed records.
  *
  * @param path Path to the CSV file (or compressed/ZIP input selected by `suppliedOptions.compression`).
  * @param suppliedOptions File and parser options.
  * @returns A promise for the logical CSV record count.
- * @throws When strict schema metadata is requested, the file cannot be read or decompressed, parsing fails, or the count exceeds safe integer range.
+ * @throws When reading, decompression, parsing, or validation fails, or the count exceeds the safe integer range.
  *
  * @example
  * ```ts
@@ -302,7 +292,6 @@ async function* iterateCsvFileProjected(
  */
 export async function countCsvFile(path: string, suppliedOptions: CsvFileOptions = {}): Promise<number> {
   const options = snapshotCsvOptions(suppliedOptions);
-  rejectStrictSchemaUnsupported(options, 'count');
   await using input = await prepareCsvFileInput(path, options, 'count');
   return await countFileChunks(input, { ...options, encoding: input.parserEncoding, delimiter: input.delimiter });
 }

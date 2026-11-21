@@ -9,6 +9,11 @@ import { extname } from 'node:path';
 import { ReadableStream as WebReadableStream } from 'node:stream/web';
 import {
   constants,
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  createInflateRaw,
+  createZstdDecompress,
   inflateSync,
 } from 'node:zlib';
 import { readGzipFileChunks } from './gzip-reader.js';
@@ -18,6 +23,7 @@ import {
   native,
 } from './native.js';
 import {
+  delimiterByte,
   resolveInputEncoding,
   validateCsvDialect,
 } from './normalize.js';
@@ -26,6 +32,7 @@ import type {
   CsvCompression,
   CsvDelimiter,
   CsvFileOptions,
+  CsvInput,
   CsvZipCompression,
 } from './types.js';
 import { readZipEntryChunks } from './zip-reader.js';
@@ -84,7 +91,7 @@ export type CsvFileProbe = (path: string, prefix: Uint8Array, sourceEnded: boole
 type FileReadMode = 'stream' | 'parse' | 'read-ahead' | 'count';
 
 export async function prepareCsvFileInput(
-  path: string,
+  path: CsvInput,
   suppliedOptions: Pick<CsvFileOptions, 'chunkSize' | 'compression' | 'delimiter' | 'encoding'> & ProbeDialect,
   readMode: FileReadMode = 'parse',
   probeFormat: CsvFileProbe = probeCsvFileFormat,
@@ -96,11 +103,12 @@ export async function prepareCsvFileInput(
   const inputEncoding = autoEncoding ? 'utf8' : resolveInputEncoding(options.encoding, options.delimiter);
   const parserEncoding = typeof inputEncoding === 'string' ? inputEncoding : 'utf8';
   const source = (): AsyncIterable<Uint8Array> => {
-    const chunks = readCsvFileChunks(path, options, readMode);
+    const chunks = typeof path === 'string' ? readCsvFileChunks(path, options, readMode) : readCsvByteStream(path, options);
     return typeof inputEncoding === 'string' ? chunks : transcodeCsvChunks(chunks, inputEncoding);
   };
   const configuredDelimiter = options.delimiter ?? ',';
   if (!autoEncoding && configuredDelimiter !== 'auto') {
+    delimiterByte(configuredDelimiter, parserEncoding);
     let opened = false;
     return {
       delimiter: configuredDelimiter,
@@ -121,7 +129,7 @@ export async function prepareCsvFileInput(
   const iterator = source()[Symbol.asyncIterator]();
   const compression = options.compression ?? 'auto';
   const reusesReadBuffer = typeof inputEncoding === 'string' && (
-    (readMode !== 'stream' && (compression === 'auto' || compression === 'gzip'))
+    typeof path !== 'string' || (readMode !== 'stream' && (compression === 'auto' || compression === 'gzip'))
     || (readMode === 'read-ahead' && compression === 'none')
     || (isZipCompression(compression) && useZipReadAhead(readMode, options.chunkSize ?? DEFAULT_CHUNK_SIZE))
   );
@@ -155,10 +163,11 @@ export async function prepareCsvFileInput(
     }
 
     const probe = copyProbePrefix(bufferedChunks, bufferedByteLength);
-    const hint = delimiterHintPath(path, options.compression);
+    const hint = typeof path === 'string' ? delimiterHintPath(path, options.compression) : '';
     const format = autoEncoding ? probeFormat(hint, probe, sourceEnded, configuredDelimiter, options) : undefined;
     const delimiter = format?.delimiter ?? detectDelimiter(hint, probe, sourceEnded, options);
     const replayEncoding = format === undefined ? parserEncoding : resolveInputEncoding(format.encoding, delimiter);
+    delimiterByte(delimiter, typeof replayEncoding === 'string' ? replayEncoding : 'utf8');
     // A signature can span multiple reads, including one-byte input chunks.
     let skip = format?.skipBytes ?? 0;
     if (skip > 0) {
@@ -264,6 +273,143 @@ export function readCsvFileChunks(
 
 function isZipCompression(compression: CsvCompression): compression is CsvZipCompression {
   return typeof compression === 'object' && compression.format === 'zip';
+}
+
+async function* readCsvByteStream(
+  input: AsyncIterable<Uint8Array>,
+  options: Pick<CsvFileOptions, 'chunkSize' | 'compression'>,
+): AsyncGenerator<Uint8Array, void> {
+  const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  validateReadAheadChunkSize(chunkSize);
+  const compression = options.compression ?? 'auto';
+  if (isZipCompression(compression)) {
+    throw new Error('ZIP input requires a regular file');
+  }
+  async function* bytes() {
+    const iterator = input[Symbol.asyncIterator]();
+    try {
+      while (true) {
+        const next = await iterator.next();
+        if (next.done) {
+          return;
+        }
+        if (!(next.value instanceof Uint8Array)) {
+          throw new TypeError('CSV stream chunks must be Uint8Array values');
+        }
+        yield next.value;
+      }
+    } finally {
+      await closeCsvFileIterator(iterator);
+    }
+  }
+  if (compression !== 'auto') {
+    yield* compression === 'none' ? bytes() : decompressByteStream(bytes(), compression, chunkSize);
+    return;
+  }
+  const iterator = bytes();
+  try {
+    const buffered: Uint8Array[] = [];
+    const prefix = await peekStreamSignature(iterator, buffered, true);
+    if (isZipSignature(prefix)) {
+      throw new Error('ZIP input requires a regular file');
+    }
+    const format = compressionFromPrefix('', prefix);
+    const replay = replayCsvFileChunks(buffered, iterator);
+    yield* format === undefined ? replay : decompressByteStream(replay, format, chunkSize);
+  } finally {
+    await closeCsvFileIterator(iterator);
+  }
+}
+
+// Drain each compressed chunk before pulling another. An open-ended producer can
+// wait indefinitely for its next chunk, even when a complete CSV row is ready.
+async function* decompressByteStream(
+  input: AsyncIterable<Uint8Array>,
+  format: Bun.CompressionFormat,
+  chunkSize: number,
+): AsyncGenerator<Uint8Array, void> {
+  const factories = {
+    'gzip': createGunzip,
+    'deflate': createInflate,
+    'deflate-raw': createInflateRaw,
+    'brotli': createBrotliDecompress,
+    'zstd': createZstdDecompress,
+  };
+  const decoder = factories[format]({ chunkSize: Math.max(64, Math.min(chunkSize, DEFAULT_CHUNK_SIZE)) });
+  const iterator = input[Symbol.asyncIterator]();
+  let wake: (() => void) | undefined;
+  let failure: Error | undefined;
+  decoder.on('readable', () => wake?.());
+  decoder.on('error', (error: Error) => {
+    failure = error;
+    wake?.();
+  });
+  try {
+    while (true) {
+      const next = await iterator.next();
+      let done = false;
+      const complete = (error?: Error | null) => {
+        failure ??= error ?? undefined;
+        done = true;
+        wake?.();
+      };
+      if (next.done) {
+        decoder.end(complete);
+      } else {
+        decoder.write(next.value, complete);
+      }
+      while (true) {
+        if (failure) {
+          throw failure;
+        }
+        const output: Buffer | null = decoder.read();
+        if (output !== null) {
+          yield output;
+        } else if (done) {
+          break;
+        } else {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wake = undefined;
+        }
+      }
+      if (next.done) {
+        return;
+      }
+    }
+  } finally {
+    decoder.destroy();
+    await closeCsvFileIterator(iterator);
+  }
+}
+
+async function peekStreamSignature<T extends ArrayBufferLike>(
+  iterator: AsyncIterator<Uint8Array<T>>,
+  buffered: Uint8Array<T | ArrayBuffer>[],
+  reusesBuffer: boolean,
+): Promise<Uint8Array> {
+  const prefix = new Uint8Array(64);
+  let length = 0;
+  let needed = 4;
+  while (length < needed) {
+    const next = await iterator.next();
+    if (next.done === true) {
+      break;
+    }
+    const chunk = next.value;
+    if (chunk.length === 0) {
+      continue;
+    }
+    const take = Math.min(prefix.length - length, chunk.length);
+    prefix.set(chunk.subarray(0, take), length);
+    length += take;
+    if (length >= 4 && isZlibHeader(prefix) && isPrintableZlibHeader(prefix)) {
+      needed = prefix.length;
+    }
+    buffered.push(reusesBuffer && length < needed ? new Uint8Array(chunk) : chunk);
+  }
+  return prefix.subarray(0, length);
 }
 
 function useZipReadAhead(mode: FileReadMode, chunkSize: number): boolean {
@@ -612,11 +758,12 @@ async function* readAutoDetectedCsvFileChunks(
       : file.createReadStream({ highWaterMark: chunkSize, autoClose: false });
   const iterator = regularFile ? undefined : raw()[Symbol.asyncIterator]();
   const buffered: Uint8Array<ArrayBuffer>[] = [];
-  const prefix = new Uint8Array(64);
-  let length = 0;
   try {
+    let sample: Uint8Array;
     if (iterator === undefined) {
       // Peek without advancing the descriptor used to read a regular file.
+      const prefix = new Uint8Array(64);
+      let length = 0;
       while (length < prefix.length) {
         const { bytesRead } = await file.read(prefix, length, prefix.length - length, length);
         if (bytesRead === 0) {
@@ -624,25 +771,10 @@ async function* readAutoDetectedCsvFileChunks(
         }
         length += bytesRead;
       }
+      sample = prefix.subarray(0, length);
     } else {
-      // A pipe cannot seek back to its signature, so replay the original chunks.
-      let needed = 4;
-      while (length < needed) {
-        const next = await iterator.next();
-        if (next.done === true) {
-          break;
-        }
-        const chunk = next.value;
-        const take = Math.min(prefix.length - length, chunk.length);
-        prefix.set(chunk.subarray(0, take), length);
-        length += take;
-        if (length >= 4 && isZlibHeader(prefix) && isPrintableZlibHeader(prefix)) {
-          needed = prefix.length;
-        }
-        buffered.push(reusesBuffer && length < needed ? new Uint8Array(chunk) : chunk);
-      }
+      sample = await peekStreamSignature(iterator, buffered, reusesBuffer);
     }
-    const sample = prefix.subarray(0, length);
     if (isZipSignature(sample)) {
       if (!regularFile || !(await stat(path)).isFile()) {
         throw new Error('ZIP input requires a regular file; save the archive before reading it');

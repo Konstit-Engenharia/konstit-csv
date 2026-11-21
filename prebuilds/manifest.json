@@ -1,7 +1,6 @@
 {
   "schemaVersion": 1,
   "source": {
-    "commit": "77d007c27f2cbf0e57486b72a1568e62d8515241",
     "files": [
       ".github/workflows/update-prebuilds.yml",
       "CMakeLists.txt",
@@ -10,6 +9,7 @@
       "native/chunk_read_ahead.hpp",
       "native/csv_parser.cpp",
       "native/diacritic_ranges.inc",
+      "native/field_copy.hpp",
       "native/field_transforms.cpp",
       "native/field_transforms.hpp",
       "native/file_probe.cpp",
@@ -30,29 +30,26 @@
       "toolchains/darwin-x64-clang.cmake",
       "toolchains/linux-x64-clang.cmake"
     ],
-    "sha256": "46fc1639084e8413d7fdb67c0ed76dee12e0e931a50663a062ef10d05be832bc"
+    "sha256": "fc905867003babda91be21f1422e36eb0dcab5454dd866dcb16bc584f552b827"
   },
   "targets": [
     {
       "file": "darwin-arm64/libcsv_native.dylib",
-      "sha256": "afe5ee4967caf0ed9bd2b64febd9eb2f2e540346b84f048d4d497ef51bf80801",
-      "size": 948352,
-      "target": "darwin-arm64",
-      "attestation": "provenance/darwin-arm64.json"
+      "sha256": "cd677e0500d1de002e5a6888e12162acef5d2806708918d590faee9df6147422",
+      "size": 986992,
+      "target": "darwin-arm64"
     },
     {
       "file": "darwin-x64/libcsv_native.dylib",
-      "sha256": "4304179dc1d6d769ac12cd4174c9e50d463c415930659a46b59a57ca6b3aecb4",
-      "size": 1006480,
-      "target": "darwin-x64",
-      "attestation": "provenance/darwin-x64.json"
+      "sha256": "a013694cb9b3e749922b288cf1e31361062fe366d3a7355f9010e390d6ea9750",
+      "size": 1040288,
+      "target": "darwin-x64"
     },
     {
       "file": "linux-x64/libcsv_native.so",
-      "sha256": "939921b3c8b6cd8dee6e634376a84cab7692839410bc9adc61c36127aec97bb6",
-      "size": 1609872,
-      "target": "linux-x64",
-      "attestation": "provenance/linux-x64.json"
+      "sha256": "9b3e223aebd1cdbc7259d8b5f770367ecf37b707af96fe156695df947b95698f",
+      "size": 1612848,
+      "target": "linux-x64"
     }
   ]
 }

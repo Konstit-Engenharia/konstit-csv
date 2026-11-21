@@ -193,23 +193,6 @@ export function hasOnlyCleanupTransforms(tokens: readonly CsvTransform[]): boole
   });
 }
 
-/** Strict row projection happens after full-width validation and transformation. */
-export function selectTransforms(tokens: readonly CsvTransform[], columns: CsvColumns): readonly CsvTransform[] {
-  const selected = new Set(columns);
-  const result: CsvTransform[] = [];
-  for (const token of tokens) {
-    const binding = bindings.get(token);
-    if (!binding) {
-      throw new TypeError('expected a bound transform chain');
-    }
-    const targets = binding.columns.filter((column) => selected.has(column));
-    if (targets.length) {
-      result.push(targets.length === binding.columns.length ? token : createChain(binding.chain, targets));
-    }
-  }
-  return result;
-}
-
 /** Copy each selected chain into its parser. Native writes never reference caller-owned data. */
 export function prepareTransforms(handle: NativePointer, tokens: readonly CsvTransform[], selected: CsvColumns | undefined): boolean {
   const columns = selected === undefined ? undefined : new Set(selected);

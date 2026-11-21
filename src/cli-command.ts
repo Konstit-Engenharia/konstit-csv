@@ -142,7 +142,8 @@ async function runLines(args: LinesArguments, output: CliOutput): Promise<number
 type MutableCliOptions<TOptions> = { -readonly [Key in keyof TOptions]: TOptions[Key]; };
 
 function parseCommonOptions(values: CountArguments): CsvCountOptions {
-  const options: MutableCliOptions<CsvCountOptions> = values.strict ? { strict: true } : { where: parseWhereOptions(values) };
+  const options: MutableCliOptions<CsvCountOptions> = { strict: values.strict, where: parseWhereOptions(values) };
+  options.maxRecordBytes = values['max-record-bytes'];
   options.delimiter = values.delimiter ?? 'auto';
   options.encoding = values.encoding ?? 'auto';
   options.skipRows = values['skip-rows'];

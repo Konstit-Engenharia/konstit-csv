@@ -315,10 +315,25 @@ console.log(shards);
 These helpers scan source-file bytes and require uncompressed UTF-8 or Latin-1 input with a fixed one-character
 delimiter. A small file can produce fewer non-empty shards than requested.
 
+## Stream input and record sizes
+
+Pass a file path, a Web `ReadableStream<Uint8Array>`, or an `AsyncIterable<Uint8Array>` to `csv.rows()`, `csv.batches()`, or `csv.count()`. Each operation consumes the stream once. Ending iteration early closes its iterator. Stream input supports compression signature detection and explicit streaming compression formats. ZIP reads require a seekable file path.
+
+```ts
+const input = new Blob(['id,name\n1,Ada\n']).stream();
+const matches = await csv.count(input, {
+  strict: true,
+  where: csv.column(1).equals('Ada'),
+});
+```
+
+`maxRecordBytes` accepts a positive safe integer. It counts parser-input bytes after decompression and any transcoding, including field separators, quotes, escaped quotes, and embedded newlines. It excludes the terminating LF, CR, or CRLF according to the selected dialect. The limit applies to skipped and rejected records across chunk boundaries. The default is unlimited. `chunkSize` controls file reads independently.
+
+An explicit delimiter must fit in one parser byte. UTF-8 and transcoded input accept ASCII delimiters. Native Latin-1 also accepts single-byte values through U+00FF.
+
 ## Strict validation
 
-Set `strict: true` to validate RFC-style quote syntax. This applies to `csv.parse()`, `csv.rows()`, batches, and
-unfiltered counts:
+Set `strict: true` to validate quote syntax and physical row widths in `csv.parse()`, `csv.rows()`, `csv.batches()`, or `csv.count()`.
 
 ```ts
 await csv.parse(
@@ -356,8 +371,7 @@ const checked = await csv.parse(source, {
 `expectedHeaders` compares the first row exactly. `requireHeader` rejects empty input when a header row is required.
 `minDataRows` counts records after the first row. By default the header is included in returned rows and in `csv.count()`.
 
-Strict validation cannot be combined with `where`. Use `csv.rows()` for strict parsing with column selection.
-Native batches support strict validation only when `columns` is omitted.
+Filters, projections, and transforms operate on records that pass strict validation. Schema checks use the original header and every physical record consumed up to the output limit. Syntax and width errors report one-based logical record and field positions, including for records with embedded newlines.
 
 ## Typed options and configuration snapshots
 
@@ -386,7 +400,7 @@ for await (const batch of csv.rows('data.csv', rowOptions)) {
 console.log(await csv.count('data.csv', countOptions));
 ```
 
-The public option types reject strict filters and strict projected batches. Projection and filter indexes are integers from `0` through `2024`; a
+Projection and filter indexes are integers from `0` through `2024`. A
 projection may contain at most 2024 unique columns. A filter program may contain at most 2024 predicates and 4096 total
 predicates and Boolean operators. Invalid values fail before parsing starts.
 
@@ -536,7 +550,4 @@ final flag to writes. The parser owns its configuration across writes, flushes, 
 
 `NativeCsvParser` accepts native UTF-8 and Latin-1 labels. It captures `encoding`, `delimiter`, `strict`,
 `fixedColumns`, `skipRows`, and `limit` at construction. The skip and limit apply across writes and restart on `reset()`.
-Strict mode requires unfiltered, unprojected input.
-It does not support
-`delimiter: 'auto'` or schema metadata options. Dispose the parser with `close()` or `using`; its
-`closed` property reports whether the native handle has been released.
+`writeCount()` validates and counts records directly. Schema options use the physical header and row count across writes. `maxRecordBytes` applies across writes and resets with the stream. Use a fixed delimiter and dispose the parser with `close()` or `using`. Its `closed` property reports whether the native handle has been released.

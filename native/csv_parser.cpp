@@ -635,7 +635,13 @@ public:
 
   bool limit_reached() const { return rows_left_ == 0; }
 
-  csv_batch* take_skipped_header() { return skipped_header_.release(); }
+  csv_batch* take_skipped_header() { return capturing_header() ? nullptr : skipped_header_.release(); }
+  uint64_t physical_rows() const { return physical_rows_; }
+  void set_validation(bool strict, bool capture_header, uint64_t max_record_bytes) {
+    strict_quote_syntax_ = strict;
+    capture_physical_header_ = capture_header;
+    max_record_bytes_ = max_record_bytes;
+  }
   uint64_t skipped_rows() const { return initial_skip_ - rows_to_skip_; }
 
   bool add_transform(uint32_t column, uint32_t kind, std::optional<std::string_view> default_value = std::nullopt) {
@@ -716,7 +722,7 @@ public:
     prepared_configuration_ = true;
     prepared_direct_projection_ = direct_projection_;
     prepared_quoted_records_ = supports_quoted_records();
-    if (encoding_ == csv_encoding::latin1)
+    if (encoding_ == csv_encoding::latin1 && !strict_quote_syntax_)
       transforms_.prepare_latin1_cleanup();
     prepare_raw_pair_filter();
     if (prepared_quoted_records_ && layout_ == batch_layout::latin1_cleanup) {
@@ -726,16 +732,19 @@ public:
   }
 
   csv_batch* write_prepared_batch(const uint8_t* data, size_t len, bool final) {
+    if (parse_failed_)
+      return nullptr;
     if (!prepared_configuration_) {
       set_error("parser has no prepared configuration");
       return nullptr;
     }
     auto batch = std::make_unique<csv_batch>();
     select_input(data, len, false);
+    const size_t reserve_len = max_record_bytes_ == 0 ? len : std::min<uint64_t>(len, max_record_bytes_);
     if (filters_.empty()) {
-      batch->reserve(len, encoding_);
+      batch->reserve(reserve_len, encoding_);
     } else {
-      reserve_filtered_batch(*batch, len);
+      reserve_filtered_batch(*batch, reserve_len);
     }
     mode_ = output_mode::batch;
     batch_ = batch.get();
@@ -755,6 +764,8 @@ public:
   }
 
   uint64_t write_prepared_count(const uint8_t* data, size_t len, bool final) {
+    if (parse_failed_)
+      return prepared_count_error;
     if (!prepared_configuration_) {
       set_error("parser has no prepared configuration");
       return prepared_count_error;
@@ -771,6 +782,8 @@ public:
   }
 
   csv_batch* write_raw_records(const uint8_t* data, size_t len, bool final) {
+    if (parse_failed_)
+      return nullptr;
     if (!prepared_configuration_ || quotes_ || !lf_only_ || projection_enabled_ || transform_matched_rows_) {
       set_error("raw records require a prepared literal LF dialect without projection or transforms");
       return nullptr;
@@ -929,6 +942,8 @@ public:
 
   void reset_stream() {
     skipped_header_.reset();
+    physical_rows_ = 0;
+    record_bytes_ = 0;
     rows_to_skip_ = initial_skip_;
     rows_left_ = initial_limit_;
     skip_state_ = {};
@@ -987,6 +1002,7 @@ public:
   void set_error(const char* value) { error_ = value; }
 
 private:
+  bool capturing_header() const { return capture_physical_header_ && physical_rows_ == 0; }
   static constexpr size_t max_raw_pair_values = 8;
 
   template <bool pair_filter> csv_batch* write_raw_batch(const uint8_t* data, size_t len, bool final) {
@@ -995,6 +1011,15 @@ private:
     const auto* start = reinterpret_cast<const char*>(data);
     while (len != 0 && !limit_reached()) {
       const auto* lf = static_cast<const char*>(std::memchr(start, '\n', len));
+      const size_t payload = lf == nullptr ? len : static_cast<size_t>(lf - start);
+      if (max_record_bytes_ != 0 && payload > max_record_bytes_ - raw_record_carry_.size()) {
+        const size_t available = max_record_bytes_ - raw_record_carry_.size();
+        const size_t column =
+            std::count(raw_record_carry_.begin(), raw_record_carry_.end(), static_cast<char>(delimiter_)) +
+            std::count(start, start + available, static_cast<char>(delimiter_));
+        fail_parse("maxRecordBytes exceeded", column + 1);
+        return nullptr;
+      }
       if (lf == nullptr) {
         raw_record_carry_.append(start, len);
         break;
@@ -1114,6 +1139,7 @@ private:
     const bool skipping = rows_to_skip_ != 0;
     if (skipping && (pair_filter || fixed_columns_ == 0)) {
       --rows_to_skip_;
+      ++physical_rows_;
       return true;
     }
 
@@ -1124,6 +1150,7 @@ private:
       if (field_count != 0) {
         emit_raw_record(output, record, field_count);
       }
+      ++physical_rows_;
       return true;
     }
 
@@ -1141,7 +1168,7 @@ private:
     }
 
     if (fixed_columns_ != 0 && current_column_ != fixed_columns_) {
-      fail_parse("fixed row column count mismatch");
+      fail_parse("fixed row column count mismatch", current_column_);
       return false;
     }
     if (skipping) {
@@ -1150,6 +1177,7 @@ private:
       emit_raw_record(output, record, current_column_);
     }
     reset_row_state();
+    ++physical_rows_;
     return true;
   }
 
@@ -1194,12 +1222,13 @@ private:
       len = 0;
       return;
     }
-    if (rows_to_skip_ == 0 || validate_rows || fixed_columns_ != 0 || data == nullptr || len == 0 || !quotes_ ||
-        lf_only_) {
+    if (rows_to_skip_ == 0 || validate_rows || strict_quote_syntax_ || max_record_bytes_ != 0 || fixed_columns_ != 0 ||
+        data == nullptr || len == 0 || !quotes_ || lf_only_) {
       return;
     }
     size_t consumed = len;
     scan_csv_row_ends<false>(data, len, delimiter_, 0, skip_state_, [&](uint64_t end) {
+      ++physical_rows_;
       if (--rows_to_skip_ != 0) {
         return true;
       }
@@ -1269,9 +1298,9 @@ private:
     parse_failed_ = false;
     emitted_rows_ = 0;
     parse_latin1_batch(data, len, strict);
-    if (final && !limit_reached()) {
+    if (!parse_failed_ && final && !limit_reached()) {
       finish_latin1_batch_stream(strict);
-    } else {
+    } else if (!parse_failed_) {
       spill_unfinished_batch_row();
     }
     strict_quote_syntax_ = false;
@@ -1294,9 +1323,9 @@ private:
     parse_failed_ = false;
     emitted_rows_ = 0;
     parse<true>(data, len);
-    if (final && !limit_reached()) {
+    if (!parse_failed_ && final && !limit_reached()) {
       finish_stream();
-    } else {
+    } else if (!parse_failed_) {
       spill_unfinished_batch_row();
     }
     strict_quote_syntax_ = false;
@@ -1634,6 +1663,8 @@ private:
   // Return bytes consumed for a complete LF-terminated record of simple quoted fields.
   // Zero leaves all parser and batch state at the record start for the general parser.
   HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
+    if (capturing_header())
+      return 0;
     const size_t len = std::min<size_t>(available, std::numeric_limits<uint16_t>::max());
     quoted_field_ends ends;
 #if defined(__aarch64__)
@@ -1706,12 +1737,16 @@ private:
     if (fixed_columns_ != 0 && field_count != fixed_columns_) {
       return 0;
     }
+    if (strict_quote_syntax_ && !valid_strict_width(field_count)) {
+      return cursor;
+    }
     if (rows_to_skip_ != 0) {
       // Strict reads validate skipped widths and may capture the original header.
       if (strict_quote_syntax_) {
         return 0;
       }
       --rows_to_skip_;
+      ++physical_rows_;
       return cursor;
     }
 
@@ -1726,10 +1761,12 @@ private:
       }
       // A missing physical column fails every leaf predicate, including inequality.
       if (filter.column >= field_count) {
+        ++physical_rows_;
         return cursor;
       }
       const bool equal = field_equals_filter(field_at(filter.column), filter.value, filter.value_len);
       if (equal != (filter.kind == row_filter_kind::equals)) {
+        ++physical_rows_;
         return cursor;
       }
     }
@@ -1767,6 +1804,7 @@ private:
     finish_batch_row();
     if (!parse_failed_) {
       record_emitted_row();
+      ++physical_rows_;
     }
     return cursor;
   }
@@ -1900,6 +1938,10 @@ private:
   }
 
   template <bool try_quoted_records = false> void parse(const uint8_t* data, size_t len) {
+    if (max_record_bytes_ != 0) {
+      parse_bounded(data, len);
+      return;
+    }
     // Choose once per input span so unfiltered fields skip the borrowing checks.
     const bool borrow = !filters_.empty() && encoding_ == csv_encoding::utf8;
     if (!quotes_ || lf_only_) {
@@ -1915,32 +1957,58 @@ private:
     }
   }
 
-  template <bool borrow> void parse_dialect_fields(const uint8_t* data, size_t len) {
+  template <bool borrow> void parse_dialect_fields(const uint8_t* data, size_t len, size_t* last_row_end = nullptr) {
     if (quotes_) {
-      parse_fields<false, borrow, true>(data, len);
+      if (lf_only_) {
+        parse_fields<false, borrow, true>(data, len, last_row_end);
+      } else {
+        parse_fields<false, borrow>(data, len, last_row_end);
+      }
     } else if (lf_only_) {
-      parse_fields<false, borrow, true, false>(data, len);
+      parse_fields<false, borrow, true, false>(data, len, last_row_end);
     } else {
-      parse_fields<false, borrow, false, false>(data, len);
+      parse_fields<false, borrow, false, false>(data, len, last_row_end);
+    }
+  }
+
+  // Feed at most the remaining record budget to the normal dialect parser. Its actual
+  // row boundaries account for escapes, embedded newlines and split CRLF terminators.
+  void parse_bounded(const uint8_t* data, size_t len) {
+    while (len != 0 && !parse_failed_ && !limit_reached()) {
+      size_t span = std::min<uint64_t>(len, max_record_bytes_ - record_bytes_);
+      if (span == 0) {
+        const bool record_end = *data == '\n' || (!lf_only_ && *data == '\r');
+        if (!record_end || *data == delimiter_ || (in_quotes_ && !pending_quote_)) {
+          fail_parse("maxRecordBytes exceeded");
+          return;
+        }
+        span = 1;
+      }
+      size_t last_row_end = 0;
+      parse_dialect_fields<false>(data, span, &last_row_end);
+      record_bytes_ = last_row_end == 0 ? record_bytes_ + span : span - last_row_end;
+      data += span;
+      len -= span;
     }
   }
 
   template <bool try_quoted_records, bool can_borrow_fields, bool lf_only = false, bool quotes = true>
-  void parse_fields(const uint8_t* data, size_t len) {
+  void parse_fields(const uint8_t* data, size_t len, size_t* last_row_end = nullptr) {
     if (data == nullptr || len == 0) {
       return;
     }
 
     // A fixed-width count with an empty projection carries only the physical column across writes.
-    if (quotes && !lf_only && mode_ == output_mode::count && filters_.empty() &&
-        (fixed_columns_ == 0 || (projection_enabled_ && selected_columns_len_ == 0))) {
+    if (!strict_quote_syntax_ && last_row_end == nullptr && quotes && !lf_only && mode_ == output_mode::count &&
+        filters_.empty() && (fixed_columns_ == 0 || (projection_enabled_ && selected_columns_len_ == 0))) {
       parse_count_only(data, len);
       return;
     }
 
     size_t i = 0;
     // Skipping a rejected tail ignores delimiters, which fixed-width validation needs to count.
-    const bool can_skip_rejected_tail = quotes && !lf_only && !strict_quote_syntax_ && fixed_columns_ == 0;
+    const bool can_skip_rejected_tail =
+        last_row_end == nullptr && quotes && !lf_only && !strict_quote_syntax_ && fixed_columns_ == 0;
     unsigned misses_left = quoted_record_miss_limit;
     const auto finish_borrowed_field = [this, data, len](std::string_view field, size_t terminator_index,
                                                          bool can_skip_tail) -> size_t {
@@ -2002,6 +2070,8 @@ private:
       if (!lf_only && previous_was_cr_ && byte == '\n') {
         previous_was_cr_ = false;
         ++i;
+        if (last_row_end != nullptr)
+          *last_row_end = i;
         continue;
       }
       previous_was_cr_ = false;
@@ -2017,6 +2087,8 @@ private:
       }
 
       if (byte == '\n' || (!lf_only && byte == '\r')) {
+        if (last_row_end != nullptr)
+          *last_row_end = i + 1;
         finish_row(field_);
         if (parse_failed_ || limit_reached()) {
           return;
@@ -2069,6 +2141,8 @@ private:
             continue;
           }
           if (terminator == '\n' || (!lf_only && terminator == '\r')) {
+            if (last_row_end != nullptr)
+              *last_row_end = terminator_index + 1;
             finish_row(field_);
             if (parse_failed_ || limit_reached()) {
               return;
@@ -2135,6 +2209,7 @@ private:
   }
 
   void parse_count_only(const uint8_t* data, size_t len) {
+    const uint64_t before = emitted_rows_;
     csv_structural_state state{
         .in_quotes = in_quotes_,
         .pending_quote = pending_quote_,
@@ -2151,6 +2226,7 @@ private:
               return false;
             }
             current_column_ = 0;
+            ++physical_rows_;
             if (rows_to_skip_ != 0) {
               --rows_to_skip_;
             } else {
@@ -2169,6 +2245,8 @@ private:
         return !limit_reached();
       });
     }
+    if (fixed_columns_ == 0)
+      physical_rows_ += emitted_rows_ - before;
     in_quotes_ = state.in_quotes;
     pending_quote_ = state.pending_quote;
     at_field_start_ = state.at_field_start;
@@ -2324,7 +2402,7 @@ private:
   }
 
   bool can_append_complete_plain_field_to_arena(size_t len, size_t remaining) const {
-    return mode_ == output_mode::batch && encoding_ == csv_encoding::utf8 && batch_ != nullptr &&
+    return !capturing_header() && mode_ == output_mode::batch && encoding_ == csv_encoding::utf8 && batch_ != nullptr &&
            (!use_deferred_rows() || can_append_direct_projection_to_arena()) && at_field_start_ && field_.empty() &&
            !field_in_arena_ && len < remaining;
   }
@@ -2351,7 +2429,7 @@ private:
       return;
     }
 
-    if (encoding_ == csv_encoding::utf8 && mode_ == output_mode::batch && batch_ != nullptr &&
+    if (!capturing_header() && encoding_ == csv_encoding::utf8 && mode_ == output_mode::batch && batch_ != nullptr &&
         (!use_deferred_rows() || can_append_direct_projection_to_arena()) && field_.empty() && !field_in_arena_) {
       append_quoted_field_to_arena(data, close_quote);
       return;
@@ -2411,19 +2489,8 @@ private:
   }
 
   void finish_latin1_batch_offsets(bool strict) {
-    if (strict) {
-      const uint64_t row_start = batch_->row_offsets.back();
-      const size_t row_end = batch_->field_offsets.size() - 1;
-      const uint32_t field_count = checked_u32(row_end - row_start);
-      if (!strict_expected_columns_seen_) {
-        strict_expected_columns_ = field_count;
-        strict_expected_columns_seen_ = true;
-      } else if (field_count != strict_expected_columns_) {
-        set_error("strict CSV row column count mismatch");
-        parse_failed_ = true;
-        return;
-      }
-    }
+    if (strict && !valid_strict_width(current_column_))
+      return;
 
     batch_->row_offsets.push_back(batch_->field_offsets.size() - 1);
   }
@@ -2450,6 +2517,7 @@ private:
     } else {
       record_emitted_row();
     }
+    ++physical_rows_;
     reset_row_state();
     saw_row_data_ = false;
     at_field_start_ = true;
@@ -2476,6 +2544,12 @@ private:
   }
 
   template <typename Field> void finish_field(const Field& field) {
+    if (capturing_header()) {
+      if (!skipped_header_)
+        skipped_header_ = std::make_unique<csv_batch>();
+      skipped_header_->data.append(field);
+      skipped_header_->field_offsets.push_back(skipped_header_->data.size());
+    }
     if (use_deferred_rows()) {
       finish_deferred_field(field);
     } else if (mode_ == output_mode::batch && batch_ != nullptr) {
@@ -2498,9 +2572,12 @@ private:
     finish_field(field);
     // Count every physical field before deciding whether to emit the row.
     if (fixed_columns_ != 0 && current_column_ != fixed_columns_) {
-      fail_parse("fixed row column count mismatch");
-    } else {
+      fail_parse("fixed row column count mismatch", current_column_);
+    } else if (!strict_quote_syntax_ || valid_strict_width(current_column_)) {
+      if (capturing_header())
+        skipped_header_->row_offsets.push_back(current_column_);
       emit_matching_row();
+      ++physical_rows_;
     }
     reset_row_state();
     saw_row_data_ = false;
@@ -2512,8 +2589,7 @@ private:
     if (skipping) {
       --rows_to_skip_;
     }
-    // Strict width validation inspects the completed batch row, including a skipped header.
-    const bool emit_row = (!skipping || strict_quote_syntax_) && row_matches_filters();
+    const bool emit_row = (!skipping || (capture_header_ && skipped_rows() == 1)) && row_matches_filters();
     if (mode_ == output_mode::batch && emit_row) {
       if (direct_projection_) {
         finish_direct_projection_row();
@@ -2554,6 +2630,8 @@ private:
   bool use_deferred_rows() const { return projection_enabled_ || !filters_.empty() || deferred_batch_row_; }
 
   bool should_capture_current_field() const {
+    if (capturing_header())
+      return true;
     if (row_filter_rejected()) {
       return false;
     }
@@ -2983,21 +3061,18 @@ private:
       return;
     }
 
-    if (strict_quote_syntax_ && fixed_columns_ == 0) {
-      const uint64_t row_start = batch_->row_offsets.back();
-      const size_t row_end = batch_->field_offsets.size() - 1;
-      const uint32_t field_count = checked_u32(row_end - row_start);
-      if (!strict_expected_columns_seen_) {
-        strict_expected_columns_ = field_count;
-        strict_expected_columns_seen_ = true;
-      } else if (field_count != strict_expected_columns_) {
-        set_error("strict CSV row column count mismatch");
-        parse_failed_ = true;
-        return;
-      }
-    }
-
     batch_->row_offsets.push_back(batch_->field_offsets.size() - 1);
+  }
+
+  bool valid_strict_width(size_t field_count) {
+    if (!strict_expected_columns_seen_) {
+      strict_expected_columns_ = field_count;
+      strict_expected_columns_seen_ = true;
+    } else if (field_count != strict_expected_columns_) {
+      fail_parse("strict CSV row column count mismatch", field_count);
+      return false;
+    }
+    return true;
   }
 
   void finish_stream() {
@@ -3020,8 +3095,11 @@ private:
     }
   }
 
-  void fail_parse(const char* message) {
-    set_error(message);
+  void fail_parse(const char* message) { fail_parse(message, current_column_ + 1); }
+
+  void fail_parse(const char* message, size_t field) {
+    error_ =
+        std::string(message) + " at record " + std::to_string(physical_rows_ + 1) + ", field " + std::to_string(field);
     parse_failed_ = true;
   }
 
@@ -3060,8 +3138,12 @@ private:
   bool projection_enabled_ = false;
   bool direct_projection_ = false;
   bool strict_quote_syntax_ = false;
+  bool capture_physical_header_ = false;
+  uint64_t physical_rows_ = 0;
+  uint64_t max_record_bytes_ = 0;
+  uint64_t record_bytes_ = 0;
   uint32_t fixed_columns_ = 0;
-  uint32_t strict_expected_columns_ = 0;
+  size_t strict_expected_columns_ = 0;
   bool strict_expected_columns_seen_ = false;
   bool parse_failed_ = false;
   std::string direct_projection_carry_data_;
@@ -3428,6 +3510,15 @@ CSV_EXPORT void csv_parser_set_row_selection(void* parser, uint64_t skip, uint64
 
 CSV_EXPORT void* csv_parser_take_skipped_header(void* parser) {
   return parser == nullptr ? nullptr : csv_native::checked_parser(parser)->take_skipped_header();
+}
+
+CSV_EXPORT void csv_parser_set_validation(void* parser, bool strict, bool capture_header, uint64_t max_record_bytes) {
+  if (parser != nullptr)
+    csv_native::checked_parser(parser)->set_validation(strict, capture_header, max_record_bytes);
+}
+
+CSV_EXPORT uint64_t csv_parser_physical_rows(void* parser) {
+  return parser == nullptr ? 0 : csv_native::checked_parser(parser)->physical_rows();
 }
 
 CSV_EXPORT uint64_t csv_parser_skipped_rows(void* parser) {

@@ -433,8 +433,7 @@ strict mode:
 The CLI requires `--strict` for `--fixed-columns`, even though that option
 checks row field counts rather than header metadata. The header and data-row
 checks (`--expected-header`, `--require-header`, and `--min-data-rows`) are
-strict schema metadata and also require `--strict`. Strict mode cannot be
-combined with filter options. `count --strict` likewise cannot use filters.
+strict schema metadata and also require `--strict`. Filters can be combined with strict validation for both `lines` and `count`. Skipped and rejected records participate in validation. Use `--max-record-bytes SIZE` to cap a logical record, including embedded newlines and excluding its terminator.
 
 `count` and `lines` apply `--skip-rows N` before filtering. A quoted field containing
 embedded newlines belongs to one input record. `lines --limit N` emits at most N matching
