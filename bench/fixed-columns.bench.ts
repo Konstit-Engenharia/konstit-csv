@@ -5,8 +5,12 @@ import {
 import assert from 'node:assert/strict';
 import {
   createReadStream,
+  mkdtempSync,
+  rmSync,
   statSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { prepareCsvFileInput } from '../src/file-stream.ts';
 import {
   csv,
@@ -101,7 +105,9 @@ async function inferFixedColumns(path: string, delimiter: string): Promise<numbe
 }
 
 async function generateFixture(rows: number): Promise<string> {
-  const path = `/tmp/csv-fixed-columns-${rows}.csv`;
+  const directory = mkdtempSync(join(tmpdir(), 'csv-fixed-columns-'));
+  process.once('exit', () => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'input.csv');
   const writer = Bun.file(path).writer();
   for (let row = 0; row < rows; ++row) {
     void writer.write(`${row};Ana${row % 10};SP\n`);

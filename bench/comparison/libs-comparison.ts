@@ -54,7 +54,11 @@ interface Fixture {
 }
 
 export async function* comparisonFixtures(): AsyncGenerator<Fixture> {
-  for (const rows of [1_000, 10_000, 100_000]) {
+  const smallName = 'benchmark-1k.csv';
+  const smallPath = join(import.meta.dir, '../../corpus/bench', smallName);
+  yield { name: smallName, path: smallPath, rows: 1_000, bytes: Bun.file(smallPath).size, idColumn: 'id', hasQuotes: false };
+
+  for (const rows of [10_000, 100_000]) {
     const name = `benchmark-${rows / 1_000}k.csv`;
     const path = join(corpus, name);
     const file = Bun.file(path);

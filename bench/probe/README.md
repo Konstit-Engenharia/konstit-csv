@@ -8,7 +8,7 @@ See the [API guide](../../docs/api.md) for encoding selection and sample limits.
 
 ## Reproduce
 
-From the repository root, build the parser and run the checks and benchmarks. The probe uses the Highway headers from that target's native build. The large Latin-1 case runs when `corpus/large/example.csv` is available. The benchmark generates the remaining files.
+From the repository root, build the parser and run the checks and benchmarks. The probe uses the Highway headers from that target's native build. The tiny ASCII case reads `corpus/bench/probe/tiny-ascii.txt`. The large Latin-1 case runs when `corpus/large/example.csv` is available. The benchmark generates the other inputs.
 
 ```sh
 bun run build:native

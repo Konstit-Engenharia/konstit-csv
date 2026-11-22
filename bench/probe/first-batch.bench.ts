@@ -18,7 +18,12 @@ import { referenceProbe } from './probes.ts';
 // probe. Both iterators open the file, probe, replay and materialize normally.
 const directory = mkdtempSync(join(tmpdir(), 'csv-probe-'));
 process.once('exit', () => rmSync(directory, { recursive: true, force: true }));
-const inputs: { name: string; path: string; encoding: ReturnType<CsvFileProbe>['encoding']; delimiter: string; }[] = [];
+const inputs: { name: string; path: string; encoding: ReturnType<CsvFileProbe>['encoding']; delimiter: string; }[] = [{
+  name: 'tiny ASCII',
+  path: join(import.meta.dir, '../../corpus/bench/probe/tiny-ascii.txt'),
+  encoding: 'utf8',
+  delimiter: ',',
+}];
 
 async function fixture(
   name: string,
@@ -34,7 +39,6 @@ async function fixture(
   inputs.push({ name, path, encoding, delimiter });
 }
 
-await fixture('tiny ASCII', Buffer.from('1,Ada,Brazil\n'), 'utf8', ',', 8);
 await fixture('short ASCII rows', Buffer.from('123,Lisbon,Portugal\n'), 'utf8', ',', 120_000);
 await fixture('wide quoted UTF-8', Buffer.from(`1;"${'São,東京 ""city""\n'.repeat(45)}";BR\r\n`), 'utf8', ';', 2300);
 await fixture('Windows-1252', Buffer.from('1;\x93caf\xe9\x94;\x80\n', 'latin1'), 'windows-1252', ';', 200_000);

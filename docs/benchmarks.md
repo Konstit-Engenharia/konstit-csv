@@ -147,7 +147,8 @@ bun run bench:libs-comparison
 ```
 
 This ports [TurboCSV's file benchmark](https://github.com/bytebrujo/bun-csv/blob/d1217818230788a8a4f48ebc023a71cd1a57feb4/test/benchmark-comparison.ts).
-It generates and reuses the 1k, 10k, and 100k row UTF-8 fixtures in `corpus/turbocsv/`. The runner also picks up
+It reads the 1k row UTF-8 fixture from `corpus/bench/benchmark-1k.csv` and generates and reuses the 10k and 100k row
+fixtures in `corpus/turbocsv/`. The runner also picks up
 [`customers-100.csv`](https://github.com/bytebrujo/bun-csv/blob/d1217818230788a8a4f48ebc023a71cd1a57feb4/samples/customers-100.csv)
 and [Datablist's `customers-100000.csv`](https://www.datablist.com/learn/csv/download-sample-csv-files#customers-dataset)
 if placed there. TurboCSV fast mode runs only on unquoted inputs.
