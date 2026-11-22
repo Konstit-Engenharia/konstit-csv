@@ -1,0 +1,2 @@
+# Record terminators and trailing tab delimiters are fixture data.
+*.csv -text whitespace=-blank-at-eol
