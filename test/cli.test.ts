@@ -461,6 +461,9 @@ describe('csv CLI', () => {
       expect(report).not.toHaveProperty('zipEntries');
       expect(report).not.toHaveProperty('zipArchives');
     }
+    const count = await runCli('count', path, '--compression', 'zip', '--zip-entry', deepEntry);
+    expect(count.exitCode).toBe(0);
+    expect(count.stdout.toString()).toBe('2\n');
     const container = await runCli('probe', path, '--zip-entry', 'uploads/first.ZIP');
     expectCommandError(container, 'Selected entry is a nested ZIP archive', 'ZIP archive entries:');
     for (const entry of ['uploads/first.ZIP/missing.csv', 'missing.zip/rows.csv']) {
@@ -530,6 +533,9 @@ describe('csv CLI', () => {
       const result = await runCli('probe', path, '--zip-entry', entry, '--json');
       expect(result.exitCode).toBe(0);
       expect(JSON.parse(result.stdout.toString())).toMatchObject({ zipEntry: selected, firstRecordColumns: columns });
+      const lines = await runCli('lines', path, '--compression', 'zip', '--zip-entry', entry, '--json', '--limit', '1');
+      expect(lines.exitCode).toBe(0);
+      expect(JSON.parse(lines.stdout.toString())).toEqual(['a', 'b', 'c'].slice(0, columns));
     }
   });
 
@@ -587,6 +593,12 @@ describe('csv CLI', () => {
     expectCommandError(ambiguous, 'ZIP entry glob matches 2 files');
     expect(ambiguous.stderr.toString()).toContain(`Matching ZIP entries:\n  ${candidates.join('\n  ')}\n`);
     expect(ambiguous.stderr.toString()).not.toContain('ZIP archive entries:');
+    for (const command of ['count', 'lines']) {
+      const result = await runCli(command, path, '--compression', 'zip', '--zip-entry', 'imports.zip!/**/*.TXT');
+      expectCommandError(result, 'ZIP entry glob matches 2 files');
+      expect(result.stderr.toString()).toContain(`Matching ZIP entries:\n  ${candidates.join('\n  ')}\n`);
+      expect(result.stdout.toString()).toBe('');
+    }
     const json = await runCli('probe', path, '--zip-entry', 'imports.zip/**/*.TXT', '--json');
     expect(json.exitCode).toBe(1);
     expect(JSON.parse(json.stdout.toString())).toEqual({
@@ -1408,6 +1420,26 @@ describe('csv CLI', () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('id,name,total\n7,Ada,12\n');
     expect(result.stderr.toString()).toBe('');
+  });
+
+  test('round-trips quoted empty records and a leading U+FEFF field in CSV output', async () => {
+    const input = join(temporaryDirectory, 'round-trip-input.csv');
+    const output = join(temporaryDirectory, 'round-trip-output.csv');
+    const options = ['--delimiter', ',', '--skip-empty-lines'];
+    const cases = [
+      ['\n""\nhello\n', '""\nhello\n', '[""]\n["hello"]\n'],
+      ['"\uFEFFlabel",value\n', '"\uFEFFlabel",value\n', '["\uFEFFlabel","value"]\n'],
+    ] as const;
+    for (const [source, expectedCsv, expectedJson,] of cases) {
+      await Bun.write(input, source);
+      const normalized = await runCli('lines', input, ...options);
+      expect(normalized.exitCode).toBe(0);
+      expect(normalized.stdout.toString()).toBe(expectedCsv);
+      await Bun.write(output, normalized.stdout);
+      const roundTrip = await runCli('lines', output, ...options, '--json');
+      expect(roundTrip.exitCode).toBe(0);
+      expect(roundTrip.stdout.toString()).toBe(expectedJson);
+    }
   });
 
   test('streams records as NDJSON string arrays', async () => {

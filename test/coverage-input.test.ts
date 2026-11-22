@@ -46,7 +46,7 @@ import {
 } from '../src/normalize.ts';
 import { requireBunRuntime } from '../src/runtime.ts';
 import type { CsvNativeFilterProgramEntry } from '../src/types.ts';
-import { readZipEntryChunks } from '../src/zip-reader.ts';
+import { readZipEntryChunks } from '../src/zip-entry.ts';
 import { createZip } from './zip-fixture.ts';
 
 async function consume(chunks: AsyncIterable<unknown>): Promise<void> {

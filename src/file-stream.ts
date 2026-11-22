@@ -32,7 +32,7 @@ import type {
   CsvInput,
   CsvZipCompression,
 } from './types.js';
-import { readZipEntryChunks } from './zip-reader.js';
+import { readZipEntryChunks } from './zip-entry.js';
 
 export const FILE_PROBE_SIZE = 64 * 1024;
 const PROBED_BYTE_ENCODINGS = ['utf8', 'latin1', 'windows-1252'] as const;
@@ -111,8 +111,16 @@ export async function prepareCsvFileInput(
   // The encoding probe needs the original bytes after decompression.
   const inputEncoding = autoEncoding ? 'utf8' : resolveInputEncoding(options.encoding, options.delimiter);
   const parserEncoding = typeof inputEncoding === 'string' ? inputEncoding : 'utf8';
+  let hint = typeof path === 'string' ? path : '';
+  const onZipEntryName = options.delimiter === 'auto' && isZipCompression(options.compression ?? 'auto')
+    ? (entry: string): void => {
+      hint = entry;
+    }
+    : undefined;
   const source = (): AsyncIterable<Uint8Array> => {
-    const chunks = typeof path === 'string' ? readCsvFileChunks(path, options, readMode) : readCsvByteStream(path, options);
+    const chunks = typeof path === 'string'
+      ? readCsvFileChunks(path, options, readMode, onZipEntryName)
+      : readCsvByteStream(path, options);
     if (!autoEncoding && inputEncoding === 'utf8' && readMode !== 'raw-records') {
       return stripUtf8StreamBom(chunks);
     }
@@ -175,7 +183,6 @@ export async function prepareCsvFileInput(
     }
 
     const probe = copyProbePrefix(bufferedChunks, bufferedByteLength);
-    const hint = typeof path === 'string' ? delimiterHintPath(path, options.compression) : '';
     const format = autoEncoding ? probeFormat(hint, probe, sourceEnded, configuredDelimiter, options) : undefined;
     const delimiter = format?.delimiter ?? detectDelimiter(hint, probe, sourceEnded, options);
     const replayEncoding = format === undefined ? parserEncoding : resolveInputEncoding(format.encoding, delimiter);
@@ -261,13 +268,14 @@ export function readCsvFileChunks(
   path: string,
   suppliedOptions: Pick<CsvFileOptions, 'chunkSize' | 'compression'>,
   readMode: FileReadMode = 'stream',
+  onZipEntryName?: (name: string) => void,
 ): AsyncIterable<Uint8Array> {
   const options = snapshotCsvOptions(suppliedOptions);
   const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
   const compression = options.compression ?? 'auto';
   const zipReadAhead = useZipReadAhead(readMode, chunkSize);
   if (isZipCompression(compression)) {
-    return readZipEntryChunks(path, compression, chunkSize, zipReadAhead);
+    return readZipEntryChunks(path, compression, chunkSize, zipReadAhead, onZipEntryName);
   }
   if (compression === 'auto') {
     return readAutoDetectedCsvFileChunks(path, chunkSize, readMode, zipReadAhead);
@@ -377,10 +385,6 @@ function useZipReadAhead(mode: FileReadMode, chunkSize: number): boolean {
   // The native producer reads at least 64 KiB. A row iterator with smaller chunks
   // can stop before a corrupt suffix and must observe errors at its requested boundary.
   return mode === 'count' || (mode !== 'stream' && chunkSize >= 64 * 1024);
-}
-
-function delimiterHintPath(path: string, compression: CsvCompression | undefined): string {
-  return compression !== undefined && isZipCompression(compression) ? compression.entry : path;
 }
 
 export function rejectCompressedSharding(

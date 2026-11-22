@@ -27,8 +27,8 @@ export type CsvNativeEncoding =
 /**
  * Selects one CSV entry from a ZIP archive.
  *
- * ZIP input is available to file parsing operations. The `entry` name must
- * match the archive member exactly. `'*'` selects the only file after ignoring
+ * Select an exact member path first, or use a glob that matches one file.
+ * Use `/` or `!/` to reach a member in a nested ZIP. `'*'` selects the only file after ignoring
  * directories and OS metadata. This includes files in `__MACOSX/` or
  * `.AppleDouble/` directories, `._*` files, and the case-insensitive filenames
  * `.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `ehthumbs_vista.db`, and `desktop.ini`.
@@ -36,17 +36,17 @@ export type CsvNativeEncoding =
 export interface CsvZipCompression {
   /** ZIP is the selected container format. */
   readonly format: 'zip';
-  /** Exact archive member name, or `'*'` for the only file after ignoring directories and OS metadata. */
+  /** Exact path, nested path, unique glob, or `'*'` for automatic single-file selection. */
   readonly entry: string;
   /**
-   * Maximum allowed decompressed-to-compressed byte ratio for the selected entry.
+   * Maximum allowed decompressed-to-compressed byte ratio for each entry opened.
    *
    * Must be a positive integer no greater than `4_294_967_295`. The default is
    * `1000`; lower values tighten protection against highly compressed entries.
    */
   readonly maxCompressionRatio?: number;
   /**
-   * Maximum decompressed bytes accepted from the entry.
+   * Maximum decompressed bytes accepted from each entry opened.
    *
    * Must be a positive safe integer. The default is 64 GiB.
    */

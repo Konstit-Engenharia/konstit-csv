@@ -90,7 +90,7 @@ const columns = parsers.custom('INDEXES', (value) => {
 const path = positional('path', parsers.string, { required: true, valueHint: 'file', describe: 'Input file path' });
 const zipEntry = option('zip-entry', parsers.refine(parsers.string, (value) => value.length > 0, 'expected a non-empty ZIP entry name'), {
   valueName: 'PATH',
-  describe: 'Select an entry inside a ZIP archive',
+  describe: 'Select a ZIP entry by exact path or glob, using !/ for nested archives',
 });
 
 const formatArgs = [
@@ -171,6 +171,7 @@ const fileRelations = {
 
 const fileHelp = `ZIP input automatically selects the only data file, ignoring OS metadata.
 Explicit ZIP options require --compression zip and --zip-entry.
+Use / or !/ to reach a nested entry, or a quoted glob to select a unique match.
 Filters use original input column indexes. Friendly filter clauses use AND.
 Strict mode validates consumed records, including those rejected by filters.
 

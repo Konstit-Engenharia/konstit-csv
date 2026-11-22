@@ -15,10 +15,7 @@ import {
   inspectCsvFile,
   ZipProbeError,
 } from './inspect-file.js';
-import {
-  AmbiguousZipGlobError,
-  type ZipTree,
-} from './inspect-zip.js';
+import type { ZipTree } from './inspect-zip.js';
 import {
   normalizeFilterColumn,
   validateRegex,
@@ -34,6 +31,7 @@ import type {
   CsvTransformChain,
   CsvTransformMethods,
 } from './types.js';
+import { AmbiguousZipGlobError } from './zip-entry.js';
 
 const MAX_FILTER_NESTING = 128;
 const OUTPUT_BUFFER_SIZE = 64 * 1024;
@@ -123,15 +121,9 @@ async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number
     output.log(lines.join('\n'));
     return 0;
   } catch (error) {
-    output.error(`csv: ${error instanceof Error ? error.message : String(error)}`);
-    if (error instanceof AmbiguousZipGlobError) {
-      if (args.json) {
-        output.log(JSON.stringify({ compression: 'zip', error: error.message, candidates: error.candidates }));
-      } else {
-        const candidates = error.candidates.map((entry) => `  ${formatZipLabel(entry)}`);
-        output.error(['Matching ZIP entries:', ...candidates].join('\n'));
-      }
-      return 1;
+    reportReadError(error, output, args.json);
+    if (error instanceof AmbiguousZipGlobError && args.json) {
+      output.log(JSON.stringify({ compression: 'zip', error: error.message, candidates: error.candidates }));
     }
     if (error instanceof ZipProbeError) {
       if (args.json) {
@@ -216,6 +208,14 @@ function formatZipLabel(name: string): string {
     : name;
 }
 
+function reportReadError(error: unknown, output: CliOutput, zipCandidatesAsJson = false): void {
+  output.error(`csv: ${error instanceof Error ? error.message : String(error)}`);
+  if (error instanceof AmbiguousZipGlobError && !zipCandidatesAsJson) {
+    const candidates = error.candidates.map((entry) => `  ${formatZipLabel(entry)}`);
+    output.error(['Matching ZIP entries:', ...candidates].join('\n'));
+  }
+}
+
 async function runCount(args: CountArguments, output: CliOutput): Promise<number> {
   let options: CsvCountOptions;
   try {
@@ -228,8 +228,7 @@ async function runCount(args: CountArguments, output: CliOutput): Promise<number
     output.log(await csv.count(args.path, options));
     return 0;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    output.error(`csv: ${message}`);
+    reportReadError(error, output);
     return 1;
   }
 }
@@ -249,8 +248,7 @@ async function runLines(args: LinesArguments, output: CliOutput): Promise<number
     if (isBrokenPipe(error)) {
       return 0;
     }
-    const message = error instanceof Error ? error.message : String(error);
-    output.error(`csv: ${message}`);
+    reportReadError(error, output);
     return 1;
   }
 }
@@ -329,11 +327,18 @@ async function streamLines(args: LinesArguments, options: CsvRowsOptions<CsvColu
 }
 
 function serializeCsvRecord(row: readonly string[], delimiter: string): string {
-  return `${row.map((field) => serializeCsvField(field, delimiter)).join(delimiter)}\n`;
+  if (row.length === 1 && row[0] === '') {
+    return '""\n';
+  }
+  return `${row.map((field, index) => serializeCsvField(field, delimiter, index === 0)).join(delimiter)}\n`;
 }
 
-function serializeCsvField(field: string, delimiter: string): string {
-  if (!field.includes(delimiter) && !field.includes('"') && !field.includes('\r') && !field.includes('\n')) {
+function serializeCsvField(field: string, delimiter: string, first: boolean): string {
+  // Quoting protects a leading U+FEFF from being read as a file signature.
+  if (
+    (!first || !field.startsWith('\uFEFF')) && !field.includes(delimiter) && !field.includes('"') && !field.includes('\r')
+    && !field.includes('\n')
+  ) {
     return field;
   }
   return `"${field.replaceAll('"', '""')}"`;

@@ -269,12 +269,17 @@ for await (
 }
 ```
 
-ZIP entry names must match exactly. `entry: '*'` selects the only file after ignoring directories and OS metadata.
+An exact ZIP entry path takes precedence over a nested path or glob. Use `/` or `!/` to cross into a nested ZIP,
+for example `entry: 'imports.zip!/data/export.csv'`. A glob such as `entry: 'imports-*.zip!/**/export.csv'` must match
+one file. Use `!/` to mark an archive boundary explicitly. An explicit ZIP selector uses the resolved member's filename for delimiter
+detection. `entry: '*'` selects the only file after ignoring directories and OS metadata.
 Ignored metadata includes files inside `__MACOSX/` or `.AppleDouble/` directories at any depth, filenames starting
 with `._`, and `.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `ehthumbs_vista.db`, and `desktop.ini` (case-insensitive).
 Explicit entry names can select these files. Automatic selection fails when zero or multiple data files remain.
-ZIP input requires a regular file because the native reader seeks through the archive's central directory.
-Encrypted entries and methods other than stored and DEFLATE are rejected. ZIP output is limited
+ZIP input requires a regular file because the native reader seeks through the archive's central directory. Nested ZIPs
+can be opened up to 32 levels deep. The reader checks a stored inner archive's CRC and opens it directly from its byte
+range in the outer file. Deflated inner archives use temporary files. The selected CSV member is streamed.
+Encrypted entries and methods other than stored and DEFLATE are rejected. Output from each opened entry, including a nested archive, is limited
 by default to 64 GiB and a declared compression ratio of 1000; use `maxDecompressedBytes` and `maxCompressionRatio`
 to apply stricter limits or to permit a larger trusted entry.
 

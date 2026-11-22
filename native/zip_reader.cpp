@@ -3,15 +3,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <memory>
 #include <new>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <unistd.h>
 #include <vector>
 
 #if defined(_WIN32)
@@ -111,21 +114,24 @@ struct zip_directory_entry {
 
 } // namespace
 
+class zip_reader;
+
+struct zip_source {
+  const char* path = nullptr;
+  const zip_reader* parent = nullptr;
+};
+
 class zip_reader {
 public:
-  explicit zip_reader(const char* path) {
-    if (open_file(path)) {
+  explicit zip_reader(zip_source source) {
+    if (open_source(source)) {
       locate_central_directory(directory_);
     }
   }
 
-  zip_reader(const char* path, const uint8_t* entry_name, size_t entry_name_len, uint64_t maximum_output_size,
+  zip_reader(zip_source source, const uint8_t* entry_name, size_t entry_name_len, uint64_t maximum_output_size,
              uint32_t maximum_compression_ratio)
       : maximum_output_size_(maximum_output_size), maximum_compression_ratio_(maximum_compression_ratio) {
-    if (path == nullptr) {
-      fail("ZIP path is null");
-      return;
-    }
     if (entry_name == nullptr || entry_name_len == 0) {
       fail("ZIP entry name must not be empty");
       return;
@@ -145,7 +151,7 @@ public:
       return;
     }
 
-    if (open_file(path) && locate_entry()) {
+    if (open_source(source) && locate_entry()) {
       open_entry();
     }
   }
@@ -155,6 +161,9 @@ public:
     close_inflate();
     if (file_ != nullptr) {
       std::fclose(file_);
+    }
+    if (nested_fd_ != -1) {
+      ::close(nested_fd_);
     }
   }
 
@@ -194,6 +203,17 @@ public:
 
   std::string_view entry_name() const { return entry_name_; }
 
+  bool verify_stored_archive() {
+    if (entry_.method != stored_method || entry_name_.empty() || ahead_) {
+      return false;
+    }
+    // Check the enclosing member's CRC before any inner bytes can be returned to the caller.
+    while (status_ == chunk_status::reading) {
+      read_stored(input_buffer_.data(), static_cast<uint32_t>(input_buffer_.size()));
+    }
+    return status_ == chunk_status::done;
+  }
+
   std::string_view next_directory_name() {
     if (status_ != chunk_status::reading) {
       return {};
@@ -216,6 +236,26 @@ public:
 private:
   uint64_t read_entry(uint8_t* output, uint32_t capacity) {
     return entry_.method == stored_method ? read_stored(output, capacity) : read_deflated(output, capacity);
+  }
+
+  bool open_source(zip_source source) {
+    if (source.parent == nullptr) {
+      return open_file(source.path);
+    }
+    const zip_reader& parent = *source.parent;
+    if (parent.ahead_ || parent.status_ != chunk_status::done || parent.entry_.method != stored_method ||
+        parent.entry_name_.empty()) {
+      return fail("nested ZIP requires a verified stored entry");
+    }
+    const int parent_fd = parent.file_ == nullptr ? parent.nested_fd_ : ::fileno(parent.file_);
+    nested_fd_ = ::fcntl(parent_fd, F_DUPFD_CLOEXEC, 0);
+    if (nested_fd_ == -1) {
+      return fail("failed to open nested ZIP file range");
+    }
+    // open_entry bounds the stored member's payload within the parent's range.
+    file_start_ = parent.file_start_ + parent.data_offset_;
+    file_size_ = parent.entry_.uncompressed_size;
+    return true;
   }
 
   bool open_file(const char* path) {
@@ -256,11 +296,32 @@ private:
     if (!add_within(offset, length, file_size_, end)) {
       return fail("ZIP structure points outside the file");
     }
+    if (nested_fd_ != -1) {
+      return read_nested_at(offset, output, length) || fail("failed to read ZIP structure");
+    }
     if (!seek(offset)) {
       return false;
     }
     if (length != 0 && std::fread(output, 1, length, file_) != length) {
       return fail("failed to read ZIP structure");
+    }
+    return true;
+  }
+
+  bool read_nested_at(uint64_t offset, uint8_t* output, size_t length) const {
+    // Positional reads leave the shared descriptor offset and the parent's stdio buffer alone.
+    while (length != 0) {
+      const ssize_t received = ::pread(nested_fd_, output, length, static_cast<off_t>(file_start_ + offset));
+      if (received < 0 && errno == EINTR) {
+        continue;
+      }
+      if (received <= 0) {
+        return false;
+      }
+      const auto consumed = static_cast<size_t>(received);
+      offset += consumed;
+      output += consumed;
+      length -= consumed;
     }
     return true;
   }
@@ -571,10 +632,11 @@ private:
     if (!add_within(data_offset, entry_.compressed_size, central_directory_offset_, data_end)) {
       return fail("ZIP entry data is outside the archive data region");
     }
-    if (!seek(data_offset)) {
+    if (nested_fd_ == -1 && !seek(data_offset)) {
       return false;
     }
 
+    data_offset_ = data_offset;
     compressed_remaining_ = entry_.compressed_size;
     crc32_ = 0;
     if (entry_.method == deflate_method) {
@@ -589,11 +651,9 @@ private:
 
   uint64_t read_stored(uint8_t* output, uint32_t output_capacity) {
     const auto requested = static_cast<uint32_t>(std::min<uint64_t>(output_capacity, compressed_remaining_));
-    if (requested != 0 && std::fread(output, 1, requested, file_) != requested) {
-      fail("ZIP entry data is truncated");
+    if (!read_payload(output, requested)) {
       return 0;
     }
-    compressed_remaining_ -= requested;
     if (!account_output(output, requested)) {
       return 0;
     }
@@ -644,13 +704,26 @@ private:
   }
 
   bool fill_inflate_input() {
-    const size_t requested = static_cast<size_t>(std::min<uint64_t>(inflate_input_.size(), compressed_remaining_));
-    if (std::fread(inflate_input_.data(), 1, requested, file_) != requested) {
-      return fail("ZIP entry data is truncated");
+    const size_t requested = static_cast<size_t>(std::min<uint64_t>(input_buffer_.size(), compressed_remaining_));
+    if (!read_payload(input_buffer_.data(), requested)) {
+      return false;
+    }
+    inflate_stream_.next_in = input_buffer_.data();
+    inflate_stream_.avail_in = static_cast<uint32_t>(requested);
+    return true;
+  }
+
+  bool read_payload(uint8_t* output, size_t requested) {
+    if (requested != 0) {
+      const bool complete =
+          nested_fd_ == -1
+              ? std::fread(output, 1, requested, file_) == requested
+              : read_nested_at(data_offset_ + (entry_.compressed_size - compressed_remaining_), output, requested);
+      if (!complete) {
+        return fail("ZIP entry data is truncated");
+      }
     }
     compressed_remaining_ -= requested;
-    inflate_stream_.next_in = inflate_input_.data();
-    inflate_stream_.avail_in = static_cast<uint32_t>(requested);
     return true;
   }
 
@@ -693,14 +766,17 @@ private:
 
   std::unique_ptr<chunk_read_ahead> ahead_;
   std::FILE* file_ = nullptr;
+  int nested_fd_ = -1;
   std::string entry_name_;
   std::string error_;
   zip_entry_metadata entry_;
   zip_directory directory_;
   zip_directory_entry directory_entry_;
   chunk_status status_ = chunk_status::reading;
+  uint64_t file_start_ = 0;
   uint64_t file_size_ = 0;
   uint64_t central_directory_offset_ = 0;
+  uint64_t data_offset_ = 0;
   uint64_t compressed_remaining_ = 0;
   uint64_t output_size_ = 0;
   uint64_t maximum_output_size_ = 0;
@@ -708,7 +784,7 @@ private:
   uint32_t crc32_ = 0;
   csv_zlib_stream inflate_stream_{};
   bool inflate_initialized_ = false;
-  std::array<uint8_t, inflate_input_size> inflate_input_{};
+  std::array<uint8_t, inflate_input_size> input_buffer_{};
 };
 
 } // namespace csv_native
@@ -718,13 +794,36 @@ CSV_EXPORT void* csv_zip_reader_create(const char* path, const uint8_t* entry_na
   if (entry_name_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
     return nullptr;
   }
-  return new (std::nothrow) csv_native::zip_reader(path, entry_name, static_cast<size_t>(entry_name_len),
+  return new (std::nothrow) csv_native::zip_reader({.path = path}, entry_name, static_cast<size_t>(entry_name_len),
                                                    maximum_output_size, maximum_compression_ratio);
 }
 
 CSV_EXPORT void csv_zip_reader_destroy(void* reader) { delete static_cast<csv_native::zip_reader*>(reader); }
 
-CSV_EXPORT void* csv_zip_directory_open(const char* path) { return new (std::nothrow) csv_native::zip_reader(path); }
+CSV_EXPORT void* csv_zip_directory_open(const char* path) {
+  return new (std::nothrow) csv_native::zip_reader({.path = path});
+}
+
+CSV_EXPORT bool csv_zip_reader_verify_stored_archive(void* reader) {
+  return reader != nullptr && static_cast<csv_native::zip_reader*>(reader)->verify_stored_archive();
+}
+
+CSV_EXPORT void* csv_zip_reader_create_nested(void* parent, const uint8_t* entry_name, uint64_t entry_name_len,
+                                              uint64_t maximum_output_size, uint32_t maximum_compression_ratio) {
+  if (parent == nullptr || entry_name_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    return nullptr;
+  }
+  return new (std::nothrow)
+      csv_native::zip_reader({.parent = static_cast<csv_native::zip_reader*>(parent)}, entry_name,
+                             static_cast<size_t>(entry_name_len), maximum_output_size, maximum_compression_ratio);
+}
+
+CSV_EXPORT void* csv_zip_directory_open_nested(void* parent) {
+  if (parent == nullptr) {
+    return nullptr;
+  }
+  return new (std::nothrow) csv_native::zip_reader({.parent = static_cast<csv_native::zip_reader*>(parent)});
+}
 
 CSV_EXPORT const char* csv_zip_directory_next(void* reader, uint32_t* length) {
   if (reader == nullptr || length == nullptr) {

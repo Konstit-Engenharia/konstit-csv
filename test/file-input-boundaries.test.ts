@@ -27,10 +27,10 @@ import {
 import { inspectCsvFile } from '../src/inspect-file.ts';
 import { native } from '../src/native.ts';
 import { CsvStrictSchemaValidator } from '../src/strict-schema.ts';
+import { readZipEntryChunks } from '../src/zip-entry.ts';
 import {
   NativeZipReader,
   readZipDirectory,
-  readZipEntryChunks,
 } from '../src/zip-reader.ts';
 import { createZip } from './zip-fixture.ts';
 

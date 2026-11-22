@@ -8,6 +8,7 @@ import {
 import type { CsvZipCompression } from './types.js';
 
 type ZipReaderPointer = Pointer | bigint;
+export type ZipSource = string | NativeZipReader;
 
 const DEFAULT_MAXIMUM_DECOMPRESSED_BYTES = 64 * 1024 * 1024 * 1024;
 const DEFAULT_MAXIMUM_COMPRESSION_RATIO = 1_000;
@@ -23,8 +24,7 @@ function destroyNativeZipReader(handle: ZipReaderPointer): void {
 export class NativeZipReader {
   #handle: ZipReaderPointer | null;
 
-  constructor(path: string, options: CsvZipCompression) {
-    const pathBytes = zipPathBytes(path);
+  constructor(source: ZipSource, options: CsvZipCompression) {
     if (options.entry.length === 0) {
       throw new Error('ZIP entry name must not be empty');
     }
@@ -38,13 +38,15 @@ export class NativeZipReader {
       options.maxCompressionRatio ?? DEFAULT_MAXIMUM_COMPRESSION_RATIO,
       'ZIP maximum compression ratio',
     );
-    const handle = native.symbols.csv_zip_reader_create(
-      pathBytes,
-      entry,
-      entry,
-      BigInt(maximumOutputSize),
-      maximumCompressionRatio,
-    );
+    const handle = typeof source === 'string'
+      ? native.symbols.csv_zip_reader_create(zipPathBytes(source), entry, entry, BigInt(maximumOutputSize), maximumCompressionRatio)
+      : native.symbols.csv_zip_reader_create_nested(
+        source.#requireHandle(),
+        entry,
+        entry,
+        BigInt(maximumOutputSize),
+        maximumCompressionRatio,
+      );
     if (handle === null) {
       throw new Error('failed to create native ZIP reader');
     }
@@ -66,6 +68,19 @@ export class NativeZipReader {
     const length = new Uint32Array(1);
     const name = native.symbols.csv_zip_reader_entry_name(this.#requireHandle(), length);
     return Buffer.from(toArrayBuffer(requirePtr(name), 0, length[0])).toString('utf8');
+  }
+
+  /** Return false for a deflated entry and throw if a stored entry fails validation. */
+  verifyStoredArchive(): boolean {
+    const verified = native.symbols.csv_zip_reader_verify_stored_archive(this.#requireHandle());
+    if (this.status === ZIP_READER_ERROR) {
+      throw new Error(`native ZIP reader failed: ${this.lastError()}`);
+    }
+    return verified;
+  }
+
+  openNestedDirectory(): ZipReaderPointer | null {
+    return native.symbols.csv_zip_directory_open_nested(this.#requireHandle());
   }
 
   enableReadAhead(chunkSize: number): void {
@@ -137,8 +152,8 @@ export class NativeZipReader {
 }
 
 /** Read the names recorded in the central directory without opening an entry. */
-export function readZipDirectory(path: string): string[] {
-  const handle = native.symbols.csv_zip_directory_open(zipPathBytes(path));
+export function readZipDirectory(source: ZipSource): string[] {
+  const handle = typeof source === 'string' ? native.symbols.csv_zip_directory_open(zipPathBytes(source)) : source.openNestedDirectory();
   if (handle === null) {
     throw new Error('failed to open native ZIP directory');
   }
@@ -163,15 +178,8 @@ export function readZipDirectory(path: string): string[] {
   }
 }
 
-export async function* readZipEntryChunks(
-  path: string,
-  options: CsvZipCompression,
-  chunkSize: number,
-  readAhead = false,
-): AsyncGenerator<Uint8Array, void> {
-  const outputSize = positiveUint32(chunkSize, 'ZIP output chunk size');
-  using reader = new NativeZipReader(path, options);
-  yield* reader.chunks(outputSize, readAhead);
+export function validateZipChunkSize(chunkSize: number): number {
+  return positiveUint32(chunkSize, 'ZIP output chunk size');
 }
 
 function positiveSafeInteger(value: number, label: string): number {

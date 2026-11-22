@@ -105,7 +105,8 @@ With `--json`, archive listings include `zipEntries`, an array of member paths i
 decoded as UTF-8. Directory paths end in `/`. Selection errors also include an `error` field.
 
 The tree expands nested `.zip` files under their member names, up to 32 levels inside the outer archive.
-The probe reads them one at a time through temporary storage and reports any unreadable nested archive
+The probe verifies stored inner archives and opens them directly from the containing file. It uses temporary storage for
+deflated inner archives and reports any unreadable nested archive
 under its name. JSON reports add `zipArchives` with each nested archive's `path`, `zipEntries`, and any
 further `zipArchives`. An unreadable member or one beyond the nesting limit has an `error` field.
 Use `/` in `--zip-entry` to cross into a nested ZIP and `!/` to mark a boundary explicitly.
@@ -236,7 +237,8 @@ bunx @konstit/csv lines data.csv
 ```
 
 The output uses comma delimiters, LF record endings, and standard quote
-escaping. It is a new serialization of the parsed records, so it can differ
+escaping. A record containing one empty field is quoted to preserve it when read with `--skip-empty-lines`.
+The output is a new serialization of the parsed records, so it can differ
 from the source delimiter, quoting, and line endings. Diagnostics are written
 to stderr.
 
@@ -321,17 +323,17 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 
 `count` and `lines` accept these file options:
 
-| Option                             | Behavior                                                                                                                    |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `--delimiter <value>`              | One safe ASCII character, or `auto` (the default) to infer the input delimiter.                                             |
-| `--encoding <value>`               | A `Bun.Encoding` label, or `auto` (the default) to infer the input encoding.                                                |
-| `--chunk-size <bytes>`             | Input chunk size from 1 through 67,108,864 bytes. Defaults to 1 MiB.                                                        |
-| `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.                                      |
-| `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.                                   |
-| `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.                                     |
-| `--zip-entry <path>`               | ZIP entry to read; required with `--compression zip`. `*` selects the only file after ignoring directories and OS metadata. |
-| `--max-compression-ratio <ratio>`  | Maximum ZIP expansion ratio, from 1 through 4,294,967,295. Defaults to 1,000.                                               |
-| `--max-decompressed-bytes <bytes>` | Maximum decompressed ZIP output size as a positive safe integer. Defaults to 64 GiB.                                        |
+| Option                             | Behavior                                                                                                        |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `--delimiter <value>`              | One safe ASCII character, or `auto` (the default) to infer the input delimiter.                                 |
+| `--encoding <value>`               | A `Bun.Encoding` label, or `auto` (the default) to infer the input encoding.                                    |
+| `--chunk-size <bytes>`             | Input chunk size from 1 through 67,108,864 bytes. Defaults to 1 MiB.                                            |
+| `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.                          |
+| `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.                       |
+| `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.                         |
+| `--zip-entry <path>`               | Exact path, nested path, or unique glob. Required with `--compression zip`. `*` selects the only eligible file. |
+| `--max-compression-ratio <ratio>`  | Maximum ZIP expansion ratio, from 1 through 4,294,967,295. Defaults to 1,000.                                   |
+| `--max-decompressed-bytes <bytes>` | Maximum decompressed ZIP output size as a positive safe integer. Defaults to 64 GiB.                            |
 
 `--skip-rows`, `--fixed-columns`, `--min-data-rows`, `--limit`, and `--max-compression-ratio` take base-10 integers.
 For example, write `--limit 100` for one hundred records and `--min-data-rows 0` for a zero minimum.
@@ -361,6 +363,11 @@ in the TypeScript API require uncompressed input. ZIP input
 supports stored and DEFLATE entries; encrypted entries and other compression
 methods fail. ZIP options must be used together with `--compression zip` and a
 non-empty `--zip-entry`.
+
+`count` and `lines` accept the same [nested ZIP selectors and globs as `probe`](#inspect-a-file).
+For example, count the member reported as `imports.zip!/data/export.csv` with
+`csv count tables.zip --compression zip --zip-entry 'imports.zip!/data/export.csv'`.
+The decompression limits apply to each opened ZIP entry, including the nested archives.
 
 Automatic ZIP selection skips files inside `__MACOSX/` or `.AppleDouble/` directories at any depth,
 filenames starting with `._`, and `.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `ehthumbs_vista.db`, and

@@ -267,6 +267,16 @@ const CSV_SYMBOLS = {
     returns: 'ptr',
   },
   // C signature:
+  // bool csv_zip_reader_verify_stored_archive(void* reader);
+  csv_zip_reader_verify_stored_archive: { args: ['ptr'], returns: 'bool' },
+  // C signature:
+  // void* csv_zip_reader_create_nested(void* parent, const uint8_t* entry_name, uint64_t entry_name_len,
+  //                                    uint64_t maximum_output_size, uint32_t maximum_compression_ratio);
+  csv_zip_reader_create_nested: {
+    args: ['ptr', 'buffer', 'buffer_length', 'u64', 'u32'],
+    returns: 'ptr',
+  },
+  // C signature:
   // void csv_zip_reader_destroy(void* reader);
   csv_zip_reader_destroy: {
     args: ['ptr'],
@@ -281,6 +291,9 @@ const CSV_SYMBOLS = {
   // C signature:
   // void* csv_zip_directory_open(const char* path);
   csv_zip_directory_open: { args: ['cstring'], returns: 'ptr' },
+  // C signature:
+  // void* csv_zip_directory_open_nested(void* parent);
+  csv_zip_directory_open_nested: { args: ['ptr'], returns: 'ptr' },
   // C signature:
   // const char* csv_zip_directory_next(void* reader, uint32_t* length);
   csv_zip_directory_next: { args: ['ptr', 'buffer'], returns: 'ptr' },

@@ -378,6 +378,107 @@ describe('compressed CSV file streams', () => {
     ).toBe(4);
   });
 
+  test('reads nested ZIP selectors using the resolved member name for delimiter detection', async () => {
+    const path = join(temporaryDirectory, 'nested-selectors.zip');
+    const data = Buffer.from('id,name\tstate\n1,Ada\tSP\n');
+    const expected = [['id,name', 'state'], ['1,Ada', 'SP']];
+    const inner = createZip([{ name: 'tables/data.tsv', data, method: 8 }]);
+    const other = createZip([{ name: 'unrelated.csv', data, method: 0 }]);
+    await Bun.write(
+      path,
+      createZip([
+        { name: 'batch-1.zip', data: inner, method: 8 },
+        { name: 'batch-2.zip', data: other, method: 0 },
+      ]),
+    );
+
+    for (const entry of ['batch-1.zip!/tables/data.tsv', 'batch-1.zip/tables/data.tsv', 'batch-*.zip!/**/data.*', 'batch-1.zip!/*']) {
+      const options = { compression: { format: 'zip', entry }, delimiter: 'auto', chunkSize: 2 } as const;
+      expect((await Array.fromAsync(csv.rows(path, options))).flat()).toEqual(expected);
+      expect(await csv.count(path, { ...options, where: csv.column(0).equals('1,Ada') })).toBe(1);
+      const batches: string[][] = [];
+      for await (using batch of csv.batches(path, options)) {
+        batches.push(...batch.rows());
+      }
+      expect(batches).toEqual(expected);
+    }
+
+    const error = await rejectedError(csv.count(path, {
+      compression: { format: 'zip', entry: 'batch-1.zip!/tables/data.tsv', maxDecompressedBytes: inner.byteLength - 1 },
+    }));
+    expect(error.message).toMatch(/Cannot open nested ZIP "batch-1\.zip".*maximum decompressed byte count/);
+  });
+
+  test('reads stored ZIPs at multiple levels using the outer file descriptor', async () => {
+    const path = join(temporaryDirectory, 'stored-nested-ranges.zip');
+    const inner = createZip([
+      { name: 'stored.csv', data: source, method: 0 },
+      { name: 'deflated.csv', data: source, method: 8 },
+    ]);
+    const middle = createZip([{ name: 'inner.zip', data: inner, method: 0, dataDescriptor: true }]);
+    await Bun.write(
+      path,
+      createZip([
+        { name: 'before.csv', data: source, method: 0 },
+        { name: 'middle.zip', data: middle, method: 0 },
+        { name: 'after.csv', data: source, method: 0 },
+      ]),
+    );
+
+    using create = spyOn(native.symbols, 'csv_zip_reader_create');
+    using createNested = spyOn(native.symbols, 'csv_zip_reader_create_nested');
+    using openNestedDirectory = spyOn(native.symbols, 'csv_zip_directory_open_nested');
+    const read = (entry: string) =>
+      Array.fromAsync(csv.rows(path, {
+        chunkSize: 1,
+        compression: { format: 'zip', entry: `middle.zip!/inner.zip!/${entry}` },
+        delimiter: ';',
+        encoding: 'utf8',
+      }));
+    const [stored, deflated,] = await Promise.all([read('stored.*'), read('deflated.*')]);
+    expect(stored.flat()).toEqual(expectedRows);
+    expect(deflated.flat()).toEqual(expectedRows);
+    expect(create.mock.calls.map(([archive,]) => archive)).toEqual([Buffer.from(`${path}\0`), Buffer.from(`${path}\0`)]);
+    expect(createNested).toHaveBeenCalledTimes(4);
+    expect(openNestedDirectory).toHaveBeenCalledTimes(4);
+  });
+
+  test('requires a valid CRC and complete contents before opening a stored inner ZIP', async () => {
+    const path = join(temporaryDirectory, 'invalid-stored-inner.zip');
+    const inner = createZip([{ name: 'rows.csv', data: source, method: 0 }]);
+    const options = { compression: { format: 'zip', entry: 'inner.zip!/rows.csv' }, delimiter: ';', limit: 1 } as const;
+    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 0, crc32: (Bun.hash.crc32(inner) ^ 1) >>> 0 }]));
+    expect((await rejectedError(csv.count(path, options))).message).toContain(
+      'Cannot open nested ZIP "inner.zip": native ZIP reader failed: ZIP entry CRC32 check failed',
+    );
+
+    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner.subarray(0, -1), method: 0 }]));
+    expect((await rejectedError(csv.count(path, options))).message).toContain('ZIP end-of-central-directory record was not found');
+  });
+
+  test('removes staged archives when a deflated nested ZIP stream ends early', async () => {
+    const path = join(temporaryDirectory, 'nested-early-exit.zip');
+    const inner = createZip([{ name: 'rows.csv', data: source, method: 8 }]);
+    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 8 }]));
+
+    using create = spyOn(native.symbols, 'csv_zip_reader_create');
+    const options = { compression: { format: 'zip', entry: 'inner.zip!/rows.csv' }, chunkSize: 1 } as const;
+    const chunks = readCsvFileChunks(path, options)[Symbol.asyncIterator]();
+    let staged: string;
+    try {
+      expect((await chunks.next()).value).toEqual(new Uint8Array(source.subarray(0, 1)));
+      const candidate = create.mock.calls.at(-1)?.[0];
+      if (!Buffer.isBuffer(candidate)) {
+        throw new Error('Expected the nested ZIP reader to open a staged file');
+      }
+      staged = candidate.toString('utf8', 0, candidate.length - 1);
+      expect(await Bun.file(staged).exists()).toBe(true);
+    } finally {
+      await chunks.return?.();
+    }
+    expect(await Bun.file(staged).exists()).toBe(false);
+  });
+
   test('ZIP counts replay the format probe and keep quoted records intact across buffers', async () => {
     const prefix = 'id;value\r\n0;first\r\n1;"';
     // Split the escaped quote between two 64 KiB reads.
