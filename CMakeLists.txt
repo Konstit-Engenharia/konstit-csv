@@ -108,11 +108,31 @@ fetchcontent_declare(
   GIT_SHALLOW FALSE
   EXCLUDE_FROM_ALL
   SYSTEM)
+
+# Highway 1.4.0 uses CMP0111 OLD for a GoogleTest workaround. This build
+# disables Highway's tests, so its imported targets can use CMP0111 NEW.
+file(
+  CONFIGURE
+  OUTPUT patch-highway-cmp0111.cmake
+  CONTENT
+    [=[
+file(READ "${highway_cmake_lists}" contents)
+string(REPLACE "cmake_policy(SET CMP0111 OLD)" "cmake_policy(SET CMP0111 NEW)"
+       patched_contents "${contents}")
+if(NOT patched_contents STREQUAL contents)
+  file(WRITE "${highway_cmake_lists}" "${patched_contents}")
+endif()
+]=]
+  @ONLY)
+
 fetchcontent_declare(
   highway
   GIT_REPOSITORY https://github.com/google/highway.git
   GIT_TAG 2607d3b5b0113992fe84d3848859eae13b3b52c1 # 1.4.0
   GIT_SHALLOW FALSE
+  PATCH_COMMAND
+    "${CMAKE_COMMAND}" "-Dhighway_cmake_lists=<SOURCE_DIR>/CMakeLists.txt" -P
+    "${CMAKE_CURRENT_BINARY_DIR}/patch-highway-cmp0111.cmake"
   EXCLUDE_FROM_ALL
   SYSTEM)
 fetchcontent_declare(
