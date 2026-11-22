@@ -69,6 +69,36 @@ test.each(['utf8', 'latin1'] as const)('post-filter chains agree across all read
   expect(parser.write(input, true)).toEqual(expected);
 });
 
+test('deferred rows keep their own width across writes, rejected rows and stream resets', () => {
+  using parser = new NativeCsvParser({
+    transform: [csv.column(0).trim()],
+    equalsFilter: { column: 1, value: 'yes' },
+  });
+  const large = 'x'.repeat(300_000);
+  using first = parser.writeBatch(Buffer.from(' first ,yes,a,b\nignored,no,unused\n next ,'));
+  expect(parser.write(Buffer.from(`yes\n big ,yes,${large},`))).toEqual([['next', 'yes']]);
+  expect(parser.write(Buffer.from('tail\n ,yes,\npartial,yes,old,'))).toEqual([
+    ['big', 'yes', large, 'tail'],
+    ['', 'yes', ''],
+  ]);
+  parser.reset();
+  expect(parser.write(Buffer.from(' last ,yes'), true)).toEqual([['last', 'yes']]);
+  expect(first.rows()).toEqual([['first', 'yes', 'a', 'b']]);
+});
+
+test('quoted Latin-1 cleanup keeps packed offsets for empty ASCII fields', () => {
+  using parser = new NativeCsvParser({
+    delimiter: ';',
+    encoding: 'latin1',
+    fixedColumns: 4,
+    transform: [csv.transform().trim().upper().unaccent().on(0, 1, 2, 3)],
+  });
+  using batch = parser.writeBatch(Buffer.from('"";" abc ";"";" "\n"";"";"";""\n"x";"";" y ";"z"\n'), true);
+  expect(batch.rows()).toEqual([['', 'ABC', '', ''], ['', '', '', ''], ['X', '', 'Y', 'Z']]);
+  expect([...batch.rowOffsets()]).toEqual([0n, 4n, 8n, 12n]);
+  expect([...batch.fieldOffsets()]).toEqual([0n, 0n, 3n, 3n, 3n, 3n, 3n, 3n, 3n, 4n, 4n, 5n, 6n]);
+});
+
 test.each(['utf8', 'latin1'] as const)('complete quoted records and split records emit the same transformed bytes (%s)', (encoding) => {
   const clean = csv.transform().trim().upper().unaccent();
   const options = {

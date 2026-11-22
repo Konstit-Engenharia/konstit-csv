@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -136,6 +137,54 @@ struct raw_record_output {
 
 struct csv_split_offsets_batch {
   std::vector<uint64_t> offsets;
+};
+
+class deferred_row_fields {
+public:
+  void append(std::string& value) {
+    // The scanner clears its field after storing it and can use the slot's buffer for the next field.
+    note_capacity(value.capacity());
+    next_slot().swap(value);
+  }
+
+  void append(std::string_view value) {
+    auto& slot = next_slot();
+    slot.assign(value);
+    note_capacity(slot.capacity());
+  }
+
+  std::span<const std::string> active() const { return std::span(slots_).first(used_); }
+
+  void reset(size_t reserve_fields = 0) {
+    if (slots_.capacity() > retained_slots_) {
+      std::vector<std::string>().swap(slots_);
+      largest_capacity_ = 0;
+      retained_slots_ = retention_budget / sizeof(std::string);
+    }
+    used_ = 0;
+    slots_.reserve(reserve_fields);
+  }
+
+private:
+  std::string& next_slot() {
+    if (used_ == slots_.size())
+      slots_.emplace_back();
+    return slots_[used_++];
+  }
+
+  void note_capacity(size_t capacity) {
+    if (capacity > largest_capacity_) {
+      largest_capacity_ = capacity;
+      // Charge every slot at the largest buffer size. Only a new high triggers this calculation.
+      retained_slots_ = retention_budget / (sizeof(std::string) + capacity + 1);
+    }
+  }
+
+  static constexpr size_t retention_budget = 256 * 1024;
+  std::vector<std::string> slots_;
+  size_t used_ = 0;
+  size_t largest_capacity_ = 0;
+  size_t retained_slots_ = retention_budget / sizeof(std::string);
 };
 
 constexpr size_t npos = std::numeric_limits<size_t>::max();
@@ -1897,9 +1946,14 @@ private:
       batch_->data.resize(output + (len - 3 * field_count));
       const size_t first = batch_->field_offsets.size();
       batch_->field_offsets.resize(first + field_count);
+      char* const data_out = batch_->data.data();
+      uint64_t* const offsets = batch_->field_offsets.data() + first;
       for (size_t column = 0; column < field_count; ++column) {
-        output += transforms_.write_ascii(batch_->data.data() + output, column, field_at(column));
-        batch_->field_offsets[first + column] = output;
+        const auto field = field_at(column);
+        if (!field.empty()) {
+          output += transforms_.write_ascii(data_out + output, column, field);
+        }
+        offsets[column] = output;
       }
       batch_->data.resize(output);
       return true;
@@ -2510,7 +2564,7 @@ private:
 
   void finish_latin1_batch_field() {
     if (deferred_batch_row_) {
-      row_fields_.push_back(field_);
+      row_fields_.append(field_);
     } else {
       batch_->data.append(field_);
       batch_->field_offsets.push_back(batch_->data.size());
@@ -2539,7 +2593,7 @@ private:
 
     finish_latin1_batch_field();
     if (deferred_batch_row_) {
-      for (const auto& field : row_fields_) {
+      for (const auto& field : row_fields_.active()) {
         batch_->data.append(field);
         batch_->field_offsets.push_back(batch_->data.size());
       }
@@ -2580,7 +2634,7 @@ private:
     }
   }
 
-  template <typename Field> void finish_field(const Field& field) {
+  template <typename Field> void finish_field(Field& field) {
     if (capturing_header()) {
       if (!skipped_header_)
         skipped_header_ = std::make_unique<csv_batch>();
@@ -2601,7 +2655,7 @@ private:
     ++current_column_;
   }
 
-  template <typename Field> void finish_row(const Field& field) {
+  template <typename Field> void finish_row(Field& field) {
     if (!saw_row_data_) {
       if (skip_empty_lines_) {
         skip_empty_record();
@@ -2731,7 +2785,7 @@ private:
     return column < selected_output_by_column_.size() ? selected_output_by_column_[column] : no_selected_output;
   }
 
-  template <typename Field> void finish_deferred_field(const Field& field) {
+  template <typename Field> void finish_deferred_field(Field& field) {
     if (direct_projection_) {
       finish_direct_projection_field(field);
       return;
@@ -2748,7 +2802,7 @@ private:
     }
 
     if (!projection_enabled_) {
-      row_fields_.emplace_back(field);
+      row_fields_.append(field);
       return;
     }
 
@@ -2809,7 +2863,7 @@ private:
           projected_fields_[index].assign(direct_projection_carry_data_.data() + start, end - start);
         }
       } else {
-        row_fields_.emplace_back(direct_projection_carry_data_.data() + start, end - start);
+        row_fields_.append(std::string_view(direct_projection_carry_data_.data() + start, end - start));
       }
       start = end;
     }
@@ -2993,8 +3047,8 @@ private:
       return;
     }
 
+    const auto fields = projection_enabled_ ? std::span<const std::string>(projected_fields_) : row_fields_.active();
     if (transform_matched_rows_) {
-      const auto& fields = projection_enabled_ ? projected_fields_ : row_fields_;
       const size_t row_start = batch_->data.size();
       for (size_t i = 0; i < fields.size(); ++i) {
         const size_t column = projection_enabled_ ? selected_columns_[i] : i;
@@ -3011,22 +3065,11 @@ private:
       if (layout_ == batch_layout::latin1_cleanup) {
         mark_utf8_output(row_start);
       }
-      finish_batch_row();
-    } else if (projection_enabled_) {
-      commit_fields(projected_fields_);
     } else {
-      commit_fields(row_fields_);
-    }
-  }
-
-  void commit_fields(const std::vector<std::string>& fields) {
-    if (batch_ == nullptr) {
-      return;
-    }
-
-    for (const auto& field : fields) {
-      batch_->data.append(field);
-      batch_->field_offsets.push_back(batch_->data.size());
+      for (const auto& field : fields) {
+        batch_->data.append(field);
+        batch_->field_offsets.push_back(batch_->data.size());
+      }
     }
     finish_batch_row();
   }
@@ -3035,7 +3078,7 @@ private:
     current_column_ = 0;
     std::fill(row_filter_seen_.begin(), row_filter_seen_.end(), false);
     std::fill(row_filter_matched_.begin(), row_filter_matched_.end(), false);
-    row_fields_.clear();
+    row_fields_.reset();
     for (auto& field : projected_fields_) {
       field.clear();
     }
@@ -3079,12 +3122,11 @@ private:
 
     const size_t row_data_start = batch_->field_offsets[row_start];
     const size_t completed_field_count = batch_->field_offsets.size() - 1;
-    row_fields_.clear();
-    row_fields_.reserve(completed_field_count - row_start);
+    row_fields_.reset(completed_field_count - row_start);
     for (size_t field_index = row_start; field_index < completed_field_count; ++field_index) {
       const size_t start = batch_->field_offsets[field_index];
       const size_t end = batch_->field_offsets[field_index + 1];
-      row_fields_.emplace_back(batch_->data.data() + start, end - start);
+      row_fields_.append(std::string_view(batch_->data.data() + start, end - start));
     }
 
     if (field_in_arena_) {
@@ -3200,7 +3242,7 @@ private:
   std::string field_;
   std::string raw_record_carry_;
   std::optional<std::array<uint16_t, max_raw_pair_values>> raw_pair_values_;
-  std::vector<std::string> row_fields_;
+  deferred_row_fields row_fields_;
   std::vector<std::string> projected_fields_;
   std::vector<in_filter_cache> in_filter_caches_;
   std::vector<regex_filter_cache> regex_filter_caches_;
