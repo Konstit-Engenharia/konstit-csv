@@ -90,13 +90,17 @@ The `csv` namespace provides these helpers:
 ### Named columns and object rows
 
 Supply `headers` in physical input order to use names in `columns` and in filter and transform builders.
-Use `skipRows: 1` when the first input record contains headers. The supplied names are independent of strict header
-validation through `expectedHeaders`.
+For files with a header, pass the same names to `expectedHeaders` in strict mode to verify the input order, and use
+`skipRows: 1` to omit the header from the result. For headerless input, supply `headers` alone to assign column names.
 
 ```ts
+const headers = ['id', 'name', 'state'] as const;
+
 for await (
   const batch of csv.rows('data.csv', {
-    headers: ['id', 'name', 'state'],
+    headers,
+    strict: true,
+    expectedHeaders: headers,
     skipRows: 1,
     columns: ['name', 'id'],
     where: (column) => column('state').equals('SP'),
@@ -289,8 +293,10 @@ Each candidate uses its own field boundaries to identify quoted fields. Among ca
 the probe prefers those that recognize more correctly quoted fields. The at sign is a fallback when other candidates have
 equal quoting evidence. File extensions such as `.csv`, `.tsv`, `.tab`, and `.psv` can resolve a choice among candidates with equal quoting evidence,
 including before a compression suffix such as `.gz`. A stable filename hint that conflicts with stronger quoting evidence is ambiguous.
-Empty, single-column, inconsistent, and ambiguous probes fail;
-specify a delimiter explicitly in those cases. Omitted `delimiter` remains comma. In-memory parsing and the byte-boundary
+An empty payload or a complete payload with no separators uses comma. If the sample ends before the payload does, a
+separator-free sample requires an explicit delimiter. A single colon, caret, tilde, or at sign per record requires
+stronger quoting evidence for that separator. Specify a delimiter explicitly when the result is inconclusive.
+Omitted `delimiter` remains comma. In-memory parsing and the byte-boundary
 helpers use a fixed one-character delimiter, defaulting to comma.
 
 File readers default to `encoding: 'auto'`, which uses up to the first 64 KiB of decompressed input. It works with the default comma, an explicit delimiter

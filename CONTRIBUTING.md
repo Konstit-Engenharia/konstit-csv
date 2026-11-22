@@ -27,7 +27,11 @@ Fetched sources are reused from `.cache/fetchcontent/`.
 
 ```sh
 bun install
+bun run csv --help
+bun run examples/api-rows-transforms.ts
 ```
+
+These commands use the CLI in your checkout and the included [sample orders](examples/orders.csv).
 
 Most examples use `corpus/large/example.csv` by default. Follow the corpus setup
 instructions in [`docs/benchmarks.md`](docs/benchmarks.md) before running an
@@ -46,8 +50,6 @@ bun run example:api:typed-options
 bun run example:api:strict-options
 bun run example:api:shards
 ```
-
-Run `bun run examples/api-rows-transforms.ts` to try streaming field transforms with the included [sample orders](examples/orders.csv).
 
 ### Example environment variables
 

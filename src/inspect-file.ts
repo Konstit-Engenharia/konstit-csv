@@ -278,6 +278,9 @@ function inspectDelimiter(
       }
       reason = `Ambiguous between ${choice.candidates.map((c) => JSON.stringify(c)).join(' and ')}`;
       break;
+    case 'weak-separator':
+      reason = `Could not confirm ${JSON.stringify(choice.candidate)} from one separator per record without stronger quoting evidence`;
+      break;
   }
   return { delimiter: null, delimiterSource: null, delimiterReason: reason, detail: reason } as const;
 }

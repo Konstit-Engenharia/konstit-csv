@@ -43,7 +43,6 @@ beforeAll(async () => {
     Bun.write(join(temporaryDirectory, 'input.tsv.gz'), Bun.gzipSync(tabSource)),
     Bun.write(join(temporaryDirectory, 'tie.csv'), 'left,right;value\n1,2;3\n'),
     Bun.write(join(temporaryDirectory, 'tie.txt'), 'left,right;value\n1,2;3\n'),
-    Bun.write(join(temporaryDirectory, 'single-column.txt'), 'alpha\nbeta\n'),
     Bun.write(
       join(temporaryDirectory, 'large.tsv'),
       `id\tvalue\n${Array.from({ length: 10_000 }, (_, index) => `${String(index)}\tvalue-${String(index)}\n`).join('')}`,
@@ -187,14 +186,28 @@ describe('automatic delimiter detection', () => {
     expect((await Array.fromAsync(csv.rows(path, { delimiter: ':' }))).flat()).toEqual([['a', 'x,b\ny', 'z,c']]);
   });
 
-  test('rejects ambiguous, empty, and single-column probes', async () => {
+  test('rejects ambiguous probes', async () => {
     expect((await rejectedError(csv.count(join(temporaryDirectory, 'tie.txt'), { delimiter: 'auto' }))).message)
       .toContain('delimiter auto-detection is ambiguous');
-    expect(
-      (await rejectedError(csv.count(join(temporaryDirectory, 'single-column.txt'), { delimiter: 'auto' }))).message,
-    ).toContain('no supported delimiter has a stable positive count');
-    expect((await rejectedError(csv.count(csvFixturePath('empty.csv'), { delimiter: 'auto' }))).message)
-      .toContain('contains no complete non-empty row');
+  });
+
+  test('uses comma for empty and separator-free payloads covered by the sample', async () => {
+    const path = join(temporaryDirectory, 'single-column.txt');
+    await Bun.write(path, 'alpha\n"beta, gamma"\n"delta\nepsilon"');
+    for (const encoding of ['auto', 'utf8'] as const) {
+      expect(await csv.count(csvFixturePath('empty.csv'), { delimiter: 'auto', encoding })).toBe(0);
+      expect((await Array.fromAsync(csv.rows(path, { delimiter: 'auto', encoding }))).flat()).toEqual([
+        ['alpha'],
+        ['beta, gamma'],
+        ['delta\nepsilon'],
+      ]);
+    }
+  });
+
+  test('does not fall back to comma when delimiter evidence follows the ranking limit', async () => {
+    const path = join(temporaryDirectory, 'late-separator.txt');
+    await Bun.write(path, `${'one\n'.repeat(128)}left;right\n`);
+    expect((await rejectedError(csv.count(path, { delimiter: 'auto' }))).message).toContain('specify delimiter explicitly');
   });
 
   test('rejects automatic detection for in-memory and byte-offset APIs', async () => {

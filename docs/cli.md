@@ -4,7 +4,8 @@
 
 The `@konstit/csv` package includes a `csv` command for inspecting files,
 counting records, and streaming filtered records. The examples use `bunx @konstit/csv`,
-so they run without a global installation.
+so they run without a global installation. From a repository checkout, use `bun run csv`
+in place of `bunx @konstit/csv` to run the local CLI.
 
 The examples in this guide use this small UTF-8 fixture. CSV columns are
 zero-based, so `id` is column `0`, `name` is column `1`, and `state` is column
@@ -38,8 +39,8 @@ bunx @konstit/csv help count
 | `probe <path>`       | Inspect the file format and first record width. Use `--json` for a machine-readable report. |
 | `completion <shell>` | Print a completion script for Bash, Zsh, Fish, or PowerShell.                               |
 
-`count`, `lines`, and `probe` each take one input path. Use `csv help <command>`
-or `csv <command> --help` for command options. Parsing stops when it reaches
+`count`, `lines`, and `probe` each take one input path. Pass `-` to `count` or `lines` to read stdin.
+Use `csv help <command>` or `csv <command> --help` for command options. Parsing stops when it reaches
 `-h` or `--help`, so `csv count --help --unknown` prints help and exits successfully.
 An unknown option before `--help` produces a usage error (exit code 2). The same applies to values
 checked during argument parsing. For example, `csv lines data.csv --limit=-1 --help` exits with code 2.
@@ -245,7 +246,19 @@ to stderr.
 Use `--output-delimiter` to choose another safe ASCII delimiter:
 
 ```sh
-bunx @konstit/csv lines data.csv --output-delimiter ';' > selected.csv
+bunx @konstit/csv lines data.csv --output-delimiter ';'
+```
+
+If `lines` fails after emitting records, stdout can contain a partial result, including with `--strict`.
+To replace a file only after the entire command succeeds, write to a temporary file in the same directory and then rename it.
+
+```sh
+(
+  tmp=$(mktemp ./selected.csv.XXXXXXXX) || exit
+  trap 'rm -f "$tmp"' EXIT
+  bunx @konstit/csv lines data.csv --strict --delimiter ',' --output-delimiter ';' > "$tmp" &&
+    mv "$tmp" ./selected.csv
+)
 ```
 
 `--output-delimiter auto` is not supported. Output formatting does not change
@@ -323,17 +336,17 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 
 `count` and `lines` accept these file options:
 
-| Option                             | Behavior                                                                                                        |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `--delimiter <value>`              | One safe ASCII character, or `auto` (the default) to infer the input delimiter.                                 |
-| `--encoding <value>`               | A `Bun.Encoding` label, `cp949`, or `auto` (the default) to infer the input encoding.                           |
-| `--chunk-size <bytes>`             | Input chunk size from 1 through 67,108,864 bytes. Defaults to 1 MiB.                                            |
-| `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.                          |
-| `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.                       |
-| `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.                         |
-| `--zip-entry <path>`               | Exact path, nested path, or unique glob. Required with `--compression zip`. `*` selects the only eligible file. |
-| `--max-compression-ratio <ratio>`  | Maximum ZIP expansion ratio, from 1 through 4,294,967,295. Defaults to 1,000.                                   |
-| `--max-decompressed-bytes <bytes>` | Maximum decompressed ZIP output size as a positive safe integer. Defaults to 64 GiB.                            |
+| Option                             | Behavior                                                                                        |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `--delimiter <value>`              | One safe ASCII character, or `auto` (the default) to infer the input delimiter.                 |
+| `--encoding <value>`               | A `Bun.Encoding` label, `cp949`, or `auto` (the default) to infer the input encoding.           |
+| `--chunk-size <bytes>`             | Input chunk size from 1 through 67,108,864 bytes. Defaults to 1 MiB.                            |
+| `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.          |
+| `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.       |
+| `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.         |
+| `--zip-entry <path>`               | Exact path, nested path, or unique glob. Implies ZIP input. `*` selects the only eligible file. |
+| `--max-compression-ratio <ratio>`  | Maximum ZIP expansion ratio, from 1 through 4,294,967,295. Defaults to 1,000.                   |
+| `--max-decompressed-bytes <bytes>` | Maximum decompressed ZIP output size as a positive safe integer. Defaults to 64 GiB.            |
 
 `--skip-rows`, `--fixed-columns`, `--min-data-rows`, `--limit`, and `--max-compression-ratio` take base-10 integers.
 For example, write `--limit 100` for one hundred records and `--min-data-rows 0` for a zero minimum.
@@ -346,34 +359,38 @@ The result must be a whole number of bytes within the option's range.
 `csv count --help` and `csv lines --help` list the encoding and compression choices.
 Encoding aliases accepted by Bun also work, including `utf-8`, `cp1252`, and `sjis`.
 
-`--delimiter auto` detects comma, tab, semicolon, pipe, colon, caret, or tilde
-from a bounded prefix while ignoring separators inside quoted fields. The at sign (`@`) is selected only when
-it has a stable positive count and none of those delimiters do. Pass a fixed
-delimiter for empty, single-column, ragged, or ambiguous input. To force the traditional
-comma and UTF-8 settings, use `--delimiter ',' --encoding utf8`.
+`--delimiter auto` considers comma, tab, semicolon, pipe, colon, caret, tilde, and the at sign (`@`)
+from a bounded prefix while ignoring separators inside quoted fields. An empty input or a complete payload with no separators
+uses comma. If the sample ends before the payload does, a separator-free sample requires an explicit delimiter.
+A single colon, caret, tilde, or at sign per record requires stronger quoting evidence for that separator.
+For example, pass `--delimiter ','` to read an email list as one column. Specify the delimiter when detection is inconclusive.
 
 With automatic compression, `csv count data.csv.gz` decompresses gzip, `csv count data.csv` reads plain text,
 and `csv count data.csv.zip` reads the archive's only data file after ignoring directories and OS metadata.
 Regular gzip files use native read-ahead with automatic detection or `--compression gzip`. Gzip from pipes and
 other non-regular inputs uses Bun's `DecompressionStream`.
 Plain CSV, TSV, and text MIME types are recognized, as are `.psv`, `.ssv`, and `.tab`. Use `--compression none`
-to read a known plain file with an unrecognized name, or to read plain input from `/dev/stdin`.
-The advanced byte-boundary helpers
-in the TypeScript API require uncompressed input. ZIP input
-supports stored and DEFLATE entries; encrypted entries and other compression
-methods fail. ZIP options must be used together with `--compression zip` and a
-non-empty `--zip-entry`.
+to read a known plain file with an unrecognized name. With `-`, automatic compression reads plain stdin or identifies compression by signature.
+
+```sh
+cat data.csv | bunx @konstit/csv count -
+gzip -c data.csv | bunx @konstit/csv lines - --json
+```
 
 `count` and `lines` accept the same [nested ZIP selectors and globs as `probe`](#inspect-a-file).
 For example, count the member reported as `imports.zip!/data/export.csv` with
-`csv count tables.zip --compression zip --zip-entry 'imports.zip!/data/export.csv'`.
-The decompression limits apply to each opened ZIP entry, including the nested archives.
+`csv count tables.zip --zip-entry 'imports.zip!/data/export.csv'`.
+If automatic selection fails, run `csv probe tables.zip` to list the entries. Use `--compression zip` to force ZIP input
+and select the only eligible member, or add `--zip-entry` to choose a particular member.
+The decompression limits require `--zip-entry` and apply to each opened entry, including nested archives.
 
 Automatic ZIP selection skips files inside `__MACOSX/` or `.AppleDouble/` directories at any depth,
 filenames starting with `._`, and `.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `ehthumbs_vista.db`, and
 `desktop.ini` (case-insensitive). Explicit entry names can select these files. Automatic selection requires
 exactly one data file after these exclusions.
 ZIP input requires a regular file because the native reader seeks through the archive's central directory.
+ZIP supports stored and DEFLATE entries. Encrypted entries and other compression methods fail.
+The advanced byte-boundary helpers in the TypeScript API require uncompressed input.
 
 For the repository's large Latin-1 corpus, follow the [dataset setup](./benchmarks.md#prepare-the-datasets),
 then pass both the delimiter and encoding explicitly:

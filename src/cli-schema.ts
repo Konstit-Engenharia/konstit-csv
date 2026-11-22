@@ -107,7 +107,7 @@ const compression = option('compression', parsers.enum(compressionFormats), {
 });
 
 const fileArgs = [
-  path,
+  positional('path', parsers.string, { required: true, valueHint: 'file', describe: 'Input file path, or - for stdin' }),
   ...formatArgs,
   compression,
   option('chunk-size', chunkSize, {
@@ -151,8 +151,6 @@ const fileArgs = [
 ] as const;
 
 const fileRelations = {
-  requires: [['zip-entry', 'compression']],
-  requiresIf: [['compression', 'zip', 'zip-entry']],
   groups: [
     {
       name: 'zip-limits',
@@ -170,7 +168,7 @@ const fileRelations = {
 } as const;
 
 const fileHelp = `ZIP input automatically selects the only data file, ignoring OS metadata.
-Explicit ZIP options require --compression zip and --zip-entry.
+Use --zip-entry to select a ZIP member. ZIP limits require --zip-entry.
 Use / or !/ to reach a nested entry, or a quoted glob to select a unique match.
 Filters use original input column indexes. Friendly filter clauses use AND.
 Strict mode validates consumed records, including those rejected by filters.
@@ -184,6 +182,7 @@ const count = command('count', {
   afterHelp: `${fileHelp}
 
 Examples:
+  cat data.csv | csv count -
   csv count data.csv --chunk-size 256KiB
   csv count data.csv --where-eq 2=SP
   csv count data.csv --where-regex '1=/^ana/i'`,
@@ -220,6 +219,7 @@ Strict validation includes skipped records and stops when the output limit is re
 Header and minimum data row checks apply to the consumed input prefix.
 
 Examples:
+  cat data.csv | csv lines - --json
   csv lines data.csv --json --skip-rows 1 --limit 10
   csv lines data.csv --columns 0,2 --where-eq 3=active
   csv lines data.csv --skip-rows 1 --transform '1,2=trim,upper'`,

@@ -93,13 +93,12 @@ describe('csv CLI', () => {
     expect(exitCode).toBe(0);
   });
 
-  test('rejects ZIP-only flags without ZIP compression and incomplete filter predicates', async () => {
+  test('rejects incompatible ZIP flags and incomplete filter predicates', async () => {
     for (
       const [args, message,] of [
         [['--max-compression-ratio', '3'], 'argument group \'zip-limits\' requires \'--zip-entry\''],
         [['--max-decompressed-bytes', '1KiB'], 'argument group \'zip-limits\' requires \'--zip-entry\''],
-        [['--zip-entry', 'rows.csv'], 'argument \'--zip-entry\' requires \'--compression\''],
-        [['--compression', 'gzip', '--zip-entry', 'rows.csv'], '--zip-entry requires --compression zip'],
+        [['--compression', 'gzip', '--zip-entry', 'rows.csv'], '--zip-entry requires --compression auto or zip'],
         [['--compression', 'zip', '--zip-entry='], 'invalid value \'\' for \'--zip-entry\': expected a non-empty ZIP entry name'],
         [['--where', '{"column":1,"regex":false}'], '--where.regex must contain source and optional flags strings'],
         [['--where', '{"column":1}'], '--where must contain equals, in, notEquals, notIn, startsWith, or regex'],
@@ -511,7 +510,7 @@ describe('csv CLI', () => {
       const result = await runCli('probe', path, '--zip-entry', entry, '--json');
       expect(result.exitCode).toBe(0);
       expect(JSON.parse(result.stdout.toString())).toMatchObject({ zipEntry: selected, firstRecordColumns: columns });
-      const lines = await runCli('lines', path, '--compression', 'zip', '--zip-entry', entry, '--json', '--limit', '1');
+      const lines = await runCli('lines', path, '--zip-entry', entry, '--json', '--limit', '1');
       expect(lines.exitCode).toBe(0);
       expect(JSON.parse(lines.stdout.toString())).toEqual(['a', 'b', 'c'].slice(0, columns));
     }
@@ -707,6 +706,22 @@ describe('csv CLI', () => {
         expect(result.stdout.toString()).toStartWith('File size: 64 KiB\n');
       }
     }
+  });
+
+  test('weak delimiter evidence in email lists requires an explicit delimiter', async () => {
+    const path = join(temporaryDirectory, 'emails.csv');
+    await Bun.write(path, 'ada@example.org\ngrace@example.org\n');
+    const report = await runCli('probe', path, '--json');
+    expect(report.exitCode).toBe(0);
+    expect(JSON.parse(report.stdout.toString())).toMatchObject({
+      delimiter: null,
+      delimiterReason: 'Could not confirm "@" from one separator per record without stronger quoting evidence',
+      firstRecordColumns: null,
+    });
+    expectCommandError(await runCli('lines', path, '--json'), 'could not confirm "@"; specify delimiter explicitly');
+    const rows = await runCli('lines', path, '--json', '--delimiter', ',');
+    expect(rows.exitCode).toBe(0);
+    expect(rows.stdout.toString()).toBe('["ada@example.org"]\n["grace@example.org"]\n');
   });
 
   test('probe applies each override independently and labels explicit choices', async () => {
@@ -928,6 +943,20 @@ describe('csv CLI', () => {
     expect(result.stdout.toString()).toBe('id,name\n1,Ada\n');
   });
 
+  test('count and lines read plain and compressed input from -', () => {
+    const plain = Buffer.from('id,name\n1,Ada\n');
+    for (const input of [plain, Bun.gzipSync(plain)]) {
+      const count = runCliFromPipe(input, 'count', '-');
+      expect(count.exitCode).toBe(0);
+      expect(count.stdout.toString()).toBe('2\n');
+      expect(count.stderr.toString()).toBe('');
+      const lines = runCliFromPipe(input, 'lines', '-', '--json');
+      expect(lines.exitCode).toBe(0);
+      expect(lines.stdout.toString()).toBe('["id","name"]\n["1","Ada"]\n');
+      expect(lines.stderr.toString()).toBe('');
+    }
+  });
+
   test('supports ZIP entry and safety options', async () => {
     const result = await runCli(
       'count',
@@ -965,6 +994,23 @@ describe('csv CLI', () => {
     expect(lines.exitCode).toBe(0);
     expect(lines.stdout.toString()).toBe('id,name\n1,Ada\n');
     expect(lines.stderr.toString()).toBe('');
+    const explicit = await runCli('count', path, '--compression', 'zip');
+    expect(explicit.exitCode).toBe(0);
+    expect(explicit.stdout.toString()).toBe('3\n');
+  });
+
+  test('count and lines suggest probe when automatic ZIP selection fails', async () => {
+    const path = join(temporaryDirectory, 'multiple-members.zip');
+    const data = Buffer.from('id,name\n1,Ada\n');
+    await Bun.write(path, createZip([{ name: 'a.csv', data, method: 0 }, { name: 'b.csv', data, method: 0 }]));
+    for (const command of ['count', 'lines']) {
+      const unspecified = await runCli(command, path);
+      expectCommandError(unspecified, 'requires exactly one file');
+      expect(unspecified.stderr.toString()).toContain('Run \'csv probe <path>\' to list ZIP entries');
+    }
+    const selected = await runCli('count', path, '--compression', 'auto', '--zip-entry', 'a.csv');
+    expect(selected.exitCode).toBe(0);
+    expect(selected.stdout.toString()).toBe('2\n');
   });
 
   test('limited ZIP lines can stop before a corrupt final chunk', async () => {
@@ -1653,14 +1699,26 @@ describe('csv CLI', () => {
     expect(result.stderr.toString()).toBe('');
   });
 
-  test('an empty file needs an explicit input delimiter and emits no bytes', async () => {
+  test('empty files count as zero and emit no bytes', async () => {
     const path = csvFixturePath('empty.csv');
-    expectCommandError(await runCli('lines', path), 'specify delimiter explicitly');
-    const result = await runCli('lines', path, '--delimiter', ',');
+    const count = await runCli('count', path);
+    expect(count.exitCode).toBe(0);
+    expect(count.stdout.toString()).toBe('0\n');
+    const result = await runCli('lines', path);
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('');
     expect(result.stderr.toString()).toBe('');
+  });
+
+  test('count reads a single-column projection produced by lines', async () => {
+    const path = join(temporaryDirectory, 'projected.csv');
+    const projected = await runCli('lines', equalsPath, '--columns', '0');
+    expect(projected.exitCode).toBe(0);
+    await Bun.write(path, projected.stdout);
+    const count = await runCli('count', path);
+    expect(count.exitCode).toBe(0);
+    expect(count.stdout.toString()).toBe('3\n');
   });
 
   test('stops after the requested 1-indexed output record', async () => {
@@ -1854,6 +1912,7 @@ describe('csv CLI', () => {
 
     expect(result.exitCode).toBe(0);
     expect(stdout).toContain('Usage: csv count [OPTIONS] <PATH>');
+    expect(stdout).toContain('cat data.csv | csv count -');
     expect(stdout).toContain('shift_jis (sjis)');
     expect(stdout).toContain('windows-1252 (cp1252)');
     expect(stdout).toContain('deflate-raw');
@@ -1942,6 +2001,7 @@ describe('csv CLI', () => {
       expect(stdout).toContain(option);
     }
     expect(stdout).toContain('Emit at most N matching records');
+    expect(stdout).toContain('cat data.csv | csv lines - --json');
     expect(stdout).toContain('Filters use original input column indexes.');
     expect(stdout).toContain('Strict validation includes skipped records');
     expect(stdout).not.toContain('--worker-count');
@@ -2086,11 +2146,6 @@ describe('csv CLI', () => {
       message:
         'invalid value \'unknown\' for \'--compression\': expected one of: auto, none, gzip, deflate, deflate-raw, brotli, zstd, zip',
       name: 'an unsupported compression format',
-    },
-    {
-      arguments: ['--compression', 'zip'],
-      message: 'argument \'--compression\' requires \'--zip-entry\' when its value is \'zip\'',
-      name: 'ZIP input without an entry',
     },
     {
       arguments: ['--compression', 'zip', '--zip-entry', 'data.csv', '--max-compression-ratio', '1.5'],
@@ -2290,10 +2345,10 @@ interface CliResult {
   stderr: Buffer;
 }
 
-function runCliFromPipe(stdin: Uint8Array, command: string): CliResult {
+function runCliFromPipe(stdin: Uint8Array, command: string, path = '/dev/stdin', ...options: string[]): CliResult {
   // Bun can back a byte-array stdin with a seekable file on Linux.
   return Bun.spawnSync({
-    cmd: ['sh', '-c', 'cat | "$@"', 'csv-input-pipe', process.execPath, cliPath, command, '/dev/stdin', '--chunk-size', '1'],
+    cmd: ['sh', '-c', 'cat | "$@"', 'csv-input-pipe', process.execPath, cliPath, command, path, '--chunk-size', '1', ...options],
     stdin,
     stdout: 'pipe',
     stderr: 'pipe',

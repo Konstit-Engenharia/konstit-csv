@@ -36,7 +36,7 @@ test('automatic encoding accepts the default or a fixed delimiter without scorin
   const options = { encoding: 'auto' } as const;
   expect((await Array.fromAsync(csv.rows(path, options))).flat()).toEqual([['café'], ['français']]);
   expect(await csv.count(path, options)).toBe(2);
-  await rejects(csv.count(path, { ...options, delimiter: 'auto' }), /stable positive count/);
+  expect(await csv.count(path, { ...options, delimiter: 'auto' })).toBe(2);
 
   const custom = join(directory, 'fixed.csv');
   await Bun.write(custom, Buffer.from('left@right\n1@\x93hi\x94', 'latin1'));

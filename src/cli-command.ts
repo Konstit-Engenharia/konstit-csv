@@ -26,6 +26,7 @@ import type {
   CsvCompression,
   CsvCountOptions,
   CsvFilter,
+  CsvInput,
   CsvRowsOptions,
   CsvTransform,
   CsvTransformChain,
@@ -216,6 +217,17 @@ function reportReadError(error: unknown, output: CliOutput, zipCandidatesAsJson 
   }
 }
 
+function reportProcessingError(error: unknown, output: CliOutput): void {
+  reportReadError(error, output);
+  if (error instanceof Error && error.message === 'native ZIP reader failed: ZIP entry \'*\' requires exactly one file in the archive') {
+    output.error('Run \'csv probe <path>\' to list ZIP entries, then choose one with --zip-entry.');
+  }
+}
+
+function cliInput(path: string): CsvInput {
+  return path === '-' ? Bun.stdin.stream() : path;
+}
+
 async function runCount(args: CountArguments, output: CliOutput): Promise<number> {
   let options: CsvCountOptions;
   try {
@@ -225,10 +237,10 @@ async function runCount(args: CountArguments, output: CliOutput): Promise<number
   }
 
   try {
-    output.log(await csv.count(args.path, options));
+    output.log(await csv.count(cliInput(args.path), options));
     return 0;
   } catch (error) {
-    reportReadError(error, output);
+    reportProcessingError(error, output);
     return 1;
   }
 }
@@ -248,7 +260,7 @@ async function runLines(args: LinesArguments, output: CliOutput): Promise<number
     if (isBrokenPipe(error)) {
       return 0;
     }
-    reportReadError(error, output);
+    reportProcessingError(error, output);
     return 1;
   }
 }
@@ -289,15 +301,14 @@ function parseCompression(values: CountArguments): CsvCompression | undefined {
   const zipEntry = values['zip-entry'];
   const maxCompressionRatio = values['max-compression-ratio'];
   const maxDecompressedBytes = values['max-decompressed-bytes'];
-  if (compression !== 'zip') {
-    if (zipEntry !== undefined) {
-      throw new Error('--zip-entry requires --compression zip');
-    }
+  if (zipEntry === undefined && compression !== 'zip') {
     return compression;
   }
+  if (compression !== undefined && compression !== 'auto' && compression !== 'zip') {
+    throw new Error('--zip-entry requires --compression auto or zip when a format is specified');
+  }
   return {
-    // The command schema requires --zip-entry when --compression is zip.
-    entry: zipEntry as string,
+    entry: zipEntry ?? '*',
     format: 'zip',
     ...(maxCompressionRatio === undefined ? {} : { maxCompressionRatio }),
     ...(maxDecompressedBytes === undefined ? {} : { maxDecompressedBytes }),
@@ -305,7 +316,7 @@ function parseCompression(values: CountArguments): CsvCompression | undefined {
 }
 
 async function streamLines(args: LinesArguments, options: CsvRowsOptions<CsvColumns | undefined>, output: CliOutput): Promise<void> {
-  for await (const rows of csv.rows(args.path, options)) {
+  for await (const rows of csv.rows(cliInput(args.path), options)) {
     let chunks: string[] = [];
     let chunksLength = 0;
     for (const row of rows) {
