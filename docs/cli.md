@@ -326,7 +326,7 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 | Option                             | Behavior                                                                                                        |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `--delimiter <value>`              | One safe ASCII character, or `auto` (the default) to infer the input delimiter.                                 |
-| `--encoding <value>`               | A `Bun.Encoding` label, or `auto` (the default) to infer the input encoding.                                    |
+| `--encoding <value>`               | A `Bun.Encoding` label, `cp949`, or `auto` (the default) to infer the input encoding.                           |
 | `--chunk-size <bytes>`             | Input chunk size from 1 through 67,108,864 bytes. Defaults to 1 MiB.                                            |
 | `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.                          |
 | `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.                       |
@@ -403,8 +403,10 @@ across input chunks, so a multibyte character split at a chunk boundary is decod
 bunx @konstit/csv lines windows-export.csv --encoding windows-1252
 bunx @konstit/csv lines excel-export.csv --encoding utf-16le
 bunx @konstit/csv lines japanese-export.csv --encoding shift_jis
+bunx @konstit/csv lines korean-export.csv --encoding cp949
 ```
 
+`cp949` is a case-insensitive alias for `windows-949`.
 `latin1`, `iso88591`, and `iso-8859-1` retain the parser's Latin-1 byte mapping. Use `windows-1252` when the source
 uses the Windows mapping for bytes such as `0x80`.
 

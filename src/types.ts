@@ -3,11 +3,11 @@ import type { NativeCsvRowView } from './batches.js';
 /**
  * Text encoding used when CSV fields are decoded into JavaScript strings.
  *
- * The values are labels accepted by Bun's `TextDecoder`. `utf8` is the
- * default. The `latin1`, `iso88591`, and `iso-8859-1` spellings retain the
- * parser's native Latin-1 byte mapping.
+ * Accepts Bun's `TextDecoder` labels and `cp949`, a case-insensitive alias for
+ * `windows-949`. The default is `utf8`. The `latin1`, `iso88591`, and `iso-8859-1`
+ * spellings retain the parser's native Latin-1 byte mapping.
  */
-export type CsvEncoding = Bun.Encoding;
+export type CsvEncoding = Bun.Encoding | `${'c' | 'C'}${'p' | 'P'}949`;
 
 /** File readers accept explicit encoding labels or infer an encoding from the decompressed prefix. */
 export type CsvFileEncoding = CsvEncoding | 'auto';

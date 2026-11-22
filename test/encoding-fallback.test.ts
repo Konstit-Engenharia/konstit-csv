@@ -38,6 +38,12 @@ const inputs = [
     bytes: Buffer.from('id;name\n1;\x82\xa0\n2;\x93\xfa\x96\x7b', 'latin1'),
     names: ['あ', '日本'],
   },
+  {
+    encoding: 'cp949',
+    // 0x81 0x41 uses the extended Korean code page.
+    bytes: Buffer.from('id;name\n1;\x81\x41\n2;\xb0\xa1', 'latin1'),
+    names: ['갂', '가'],
+  },
 ] as const;
 
 let directory: string;
@@ -82,6 +88,13 @@ for (const { encoding, bytes, names } of inputs) {
     expect(await collectRows(csv.rows(gzip, { ...options, compression: 'gzip' }))).toEqual(rows);
   });
 }
+
+test('CP949 alias accepts mixed-case labels', () => {
+  const bytes = Uint8Array.of(0x81, 0x41);
+  for (const encoding of ['CP949', 'Cp949', 'cP949'] as const) {
+    expect(parseCsvBuffer(bytes, { encoding })).toEqual([['갂']]);
+  }
+});
 
 test('flushes an incomplete UTF-16LE code unit at end of input', async () => {
   const bytes = Uint8Array.of(0x61, 0, 0x2c, 0, 0x62);

@@ -107,10 +107,12 @@ export function resolveInputEncoding(encoding: string = 'utf8', delimiter?: stri
   if (typeof encoding !== 'string') {
     throw new TypeError('encoding must be a string');
   }
+  const normalizedLabel = encoding.trim().toLowerCase();
+  const decoderLabel = normalizedLabel === 'cp949' ? 'windows-949' : encoding as Bun.Encoding;
   let decoder: TextDecoder;
   try {
     // The constructor validates labels supplied by JavaScript and CLI callers.
-    decoder = new TextDecoder(encoding as Bun.Encoding);
+    decoder = new TextDecoder(decoderLabel);
   } catch (cause) {
     if (cause instanceof RangeError) {
       throw new Error(`unsupported encoding: ${encoding}`, { cause });
@@ -120,7 +122,7 @@ export function resolveInputEncoding(encoding: string = 'utf8', delimiter?: stri
   if (decoder.encoding === 'utf-8') {
     return 'utf8';
   }
-  if (decoder.encoding === 'windows-1252' && LATIN1_ENCODINGS.has(encoding.trim().toLowerCase())) {
+  if (decoder.encoding === 'windows-1252' && LATIN1_ENCODINGS.has(normalizedLabel)) {
     return 'latin1';
   }
   if (delimiter !== undefined && delimiter.charCodeAt(0) > 0x7f) {

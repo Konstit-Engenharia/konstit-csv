@@ -23,8 +23,8 @@ id,name,state
 
 Rows are mutable arrays of decoded strings. The parser does not assign special meaning to a header row: parsing and
 counting include every physical record unless your application skips or filters one explicitly. The default delimiter is
-`,`. File readers default to `encoding: 'auto'`; buffers default to UTF-8. Parsing options accept any `Bun.Encoding` label supported by Bun's
-`TextDecoder`.
+`,`. File readers detect the encoding by default, and buffers default to UTF-8. Parsing options accept Bun's `TextDecoder`
+labels and `cp949`, a case-insensitive alias for `windows-949`.
 
 ## Start with an in-memory buffer
 
@@ -302,7 +302,7 @@ when using UTF-8, including when the encoding is explicit. Raw record batches pr
 Without a mark, a UTF-8-compatible sample (including ASCII) selects UTF-8. Otherwise, a byte in `0x80–0x9F`
 selects Windows-1252, and other legacy samples select Latin-1. BOM-less NUL bytes and UTF-32 signatures produce errors.
 Detection is a best guess for the entire file. For example, if the sample is all ASCII and later rows use Latin-1 accents,
-pass `encoding: 'latin1'` explicitly. Supply an explicit label for other encodings such as Shift_JIS.
+pass `encoding: 'latin1'` explicitly. Supply an explicit label for other encodings such as Shift_JIS or CP949.
 
 Compression detection checks the signature and the `.gz`, `.gzip`, `.zst`, `.zstd`, `.br`, `.zz`, `.zlib`, `.deflate`,
 and `.deflate-raw` suffixes. When neither identifies compression, the reader checks `Bun.file(path).type`.
