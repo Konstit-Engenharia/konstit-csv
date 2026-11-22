@@ -2,7 +2,10 @@ import {
   NativeCsvBatch,
   NativeCsvRawRecordBatch,
 } from './batches.js';
-import type { CsvFileInput } from './file-stream.js';
+import {
+  type CsvFileInput,
+  replayCsvFileChunks,
+} from './file-stream.js';
 import {
   EMPTY_BUFFER,
   native,
@@ -43,6 +46,75 @@ function destroyNativeCsvParser(handle: NativePointer): void {
 }
 
 export const nativeCsvParserFinalizer = new FinalizationRegistry<NativePointer>(destroyNativeCsvParser);
+
+/** Read the header with the same dialect and limits used for data records. */
+export async function readCsvHeader(
+  iterator: AsyncIterator<Uint8Array>,
+  options: CsvParserOptions,
+): Promise<{ readonly names: CsvRow; readonly record: number; readonly chunks: AsyncIterable<Uint8Array>; }> {
+  using parser = createPreparedParser({
+    ...options,
+    columns: undefined,
+    skipRows: undefined,
+    limit: 1,
+    minDataRows: undefined,
+  });
+  const pending: Uint8Array[] = [];
+  let blankRecords = 0;
+  let endsWithCr = false;
+  let names: CsvRow | undefined;
+
+  while (names === undefined) {
+    const next = await iterator.next();
+    if (next.done === true) {
+      [names,] = parser.end();
+      if (names === undefined) {
+        throw new Error('CSV input is missing a header record');
+      }
+      break;
+    }
+    const chunk = next.value;
+    if (chunk.length === 0) {
+      continue;
+    }
+    [names,] = parser.write(chunk);
+    if (names !== undefined) {
+      // The producer cannot reuse this chunk until the replay advances it.
+      pending.push(chunk);
+      break;
+    }
+    if (
+      pending.length === 0 && options.skipEmptyLines === true
+      && chunk.every((byte) => byte === 0x0a || (options.recordDelimiter === undefined && byte === 0x0d))
+    ) {
+      blankRecords = parser[physicalRows]();
+      endsWithCr = chunk.at(-1) === 0x0d;
+    } else {
+      pending.push(new Uint8Array(chunk));
+    }
+  }
+
+  function* prefix(): Generator<Uint8Array, void> {
+    // Only record positions matter for skipped blank records. Keep a trailing CR
+    // so the next chunk can complete a CRLF without adding a record.
+    let lines = blankRecords - Number(endsWithCr);
+    if (lines > 0) {
+      const buffer = new Uint8Array(Math.min(64 * 1024, lines)).fill(0x0a);
+      while (lines > 0) {
+        const length = Math.min(lines, buffer.length);
+        yield buffer.subarray(0, length);
+        lines -= length;
+      }
+    }
+    if (endsWithCr) {
+      yield Uint8Array.of(0x0d);
+    }
+    yield* pending;
+    pending.length = 0;
+  }
+
+  return { names, record: parser[physicalRows](), chunks: replayCsvFileChunks(prefix(), iterator) };
+}
 
 export async function* parseFileChunks<TBatch extends NativeCsvBatch | NativeCsvRawRecordBatch>(
   input: CsvFileInput,
@@ -288,6 +360,7 @@ function createNativeCsvParser(options: CsvParserOptions, prepared = false): Nat
 }
 
 const createSchemaParser = Symbol('createSchemaParser');
+const physicalRows = Symbol('physicalRows');
 
 /**
  * Incrementally parses caller-owned CSV chunks through the native parser.
@@ -543,6 +616,10 @@ export class NativeCsvParser {
       throw new Error('native CSV parser is closed');
     }
     return this.#handle;
+  }
+
+  [physicalRows](): number {
+    return u64ToSafeNumber(native.symbols.csv_parser_physical_rows(this.#requireHandle()), 'CSV physical record count');
   }
 
   #lastError(): string {

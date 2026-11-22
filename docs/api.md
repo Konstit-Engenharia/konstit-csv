@@ -21,8 +21,8 @@ id,name,state
 2,Grace,RJ
 ```
 
-Rows are mutable arrays of decoded strings. The parser does not assign special meaning to a header row: parsing and
-counting include every physical record unless your application skips or filters one explicitly. The default delimiter is
+Rows are mutable arrays of decoded strings by default. Parsing and counting include the header unless you consume it with
+`headers: true` on `csv.rows()` or `csv.count()`, or skip or filter it explicitly. The default delimiter is
 `,`. File readers detect the encoding by default, and buffers default to UTF-8. Parsing options accept Bun's `TextDecoder`
 labels and `cp949`, a case-insensitive alias for `windows-949`.
 
@@ -89,7 +89,37 @@ The `csv` namespace provides these helpers:
 
 ### Named columns and object rows
 
-Supply `headers` in physical input order to use names in `columns` and in filter and transform builders.
+Set `headers: true` to read the first logical record and use its names in `columns` and in filter and transform builders.
+The header is consumed from the same stream, including when the input is compressed or non-seekable.
+
+```ts
+for await (
+  const batch of csv.rows('data.csv', {
+    headers: true,
+    columns: ['name', 'id'],
+    where: (column) => column('state').equals('SP'),
+    transform: (column) => [column('name').trim()],
+    mapped: true,
+  })
+) {
+  for (const row of batch) {
+    console.log(row.name, row.id);
+  }
+}
+
+const matches = await csv.count('data.csv', {
+  headers: true,
+  where: (column) => column('state').equals('SP'),
+}); // 1
+```
+
+The header is excluded from emitted rows and counts. With `skipEmptyLines: true`, the first nonempty record provides the
+names. `skipRows` counts physical input records, including the header and preceding empty records. A zero output limit
+validates the header and leaves data records unparsed. An absent header, duplicate names, or a reference to
+a missing name fails before any data rows are emitted. A literal projection supplies the result's tuple positions or object
+keys even when the names come from the file.
+
+Pass a header array to assign names in physical input order. Both `csv.rows()` and `csv.count()` accept supplied names.
 For files with a header, pass the same names to `expectedHeaders` in strict mode to verify the input order, and use
 `skipRows: 1` to omit the header from the result. For headerless input, supply `headers` alone to assign column names.
 
@@ -114,17 +144,17 @@ for await (
 }
 ```
 
-The `where` and `transform` callbacks run once when `csv.rows()` is called. Their column builders address the original
-physical record. You can also pass a filter or transform chains that are already bound to physical indexes. Header names are
-case-sensitive, and duplicate names, duplicate selections, and unknown references fail before reading input.
+The `where` and `transform` callbacks run once, at invocation for supplied names or after the header is read with
+`headers: true`. Their column builders address the original physical record. You can also pass a filter or transform chains
+already bound to physical indexes. Header names are case-sensitive. Supplied name errors fail before reading input.
 
 Omit `mapped` or pass `mapped: false` to emit arrays in projection order. Without `columns`, array rows contain every
 physical field. Set `mapped: true` with `headers` to emit fresh objects. Their keys come from `columns`, or from all supplied
 headers when `columns` is omitted. Missing selected fields are empty strings. `reuseArrays: true` is available in array mode.
 
 Inline header lists give TypeScript autocomplete in `columns`, `where`, and `transform`. Use `as const` for a header list
-stored in a separate variable. A literal projection infers a tuple in array mode and specific object keys in mapped mode.
-Header lists loaded dynamically are validated at runtime.
+stored in a separate variable. Header lists loaded dynamically are validated at runtime. Without a literal projection,
+mapped rows based on a dynamic list expose optional string keys.
 
 ### Skip and limit records
 
@@ -147,8 +177,8 @@ These options apply to buffer parsing, file streams, native batches, counts, and
 Strict validation starts at the first input record, including skipped rows. The original header is checked
 against `expectedHeaders`, and skipped data rows contribute to `minDataRows`. Parsing stops when the output
 limit is reached, so schema requirements must be satisfied within the consumed prefix. The iterator validates
-that prefix before yielding the batch that reaches the limit. A zero limit
-validates an empty prefix. File format detection and decompression can read ahead.
+that prefix before yielding the batch that reaches the limit. At a zero limit, the prefix consists of the header with
+`headers: true` and is otherwise empty. File format detection and decompression can read ahead.
 
 ## Filters
 
@@ -436,7 +466,7 @@ Filters, projections, and transforms operate on records that pass strict validat
 
 ## Typed options and configuration snapshots
 
-The option factories preserve literal tuple inference for indexed row options and check count options:
+The option factories preserve literal inference for indexed and named row options and check indexed and named count options.
 
 ```ts
 import {
@@ -464,6 +494,8 @@ console.log(await csv.count('data.csv', countOptions));
 `csv.rows()` and `csv.parse()` infer a fixed-width tuple when the options guarantee a literal `columns` tuple.
 If `columns` is optional or can be `undefined`, each row is typed as `string[]`.
 Both option factories reject unknown option keys at type-checking time.
+For named options, pass `headers` to either helper. Use `CsvNamedRowsOptions<true>` or `CsvNamedCountOptions<true>` to
+annotate options that read a header from the input.
 
 Projection and filter indexes are integers from `0` through `2024`. A
 projection may contain at most 2024 unique columns. A filter program may contain at most 2024 predicates and 4096 total

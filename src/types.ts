@@ -551,26 +551,35 @@ export type CsvProjectedRowsOptions<TColumns extends CsvColumns> = CsvValidation
 /** Resolve a header name to a builder for filters and transforms on its physical column. */
 export type CsvHeaderColumn<TName extends string = string> = (name: TName) => CsvColumn;
 
-/** Stream rows with caller-supplied names for the physical input columns. */
+/** Read column names from the input header or supply names in physical input order. */
+export type CsvHeaderSource = true | readonly string[];
+
+export type CsvHeaderName<THeaders extends CsvHeaderSource> = THeaders extends readonly string[] ? THeaders[number] : string;
+
+interface CsvNamedFilterOptions<THeaders extends CsvHeaderSource> {
+  /** Read and consume the first record with `true`. An array assigns unique names in physical input order. */
+  readonly headers: THeaders;
+  /** A filter or a callback that builds a filter using input header names. */
+  readonly where?: CsvFilter | ((column: CsvHeaderColumn<NoInfer<CsvHeaderName<THeaders>>>) => CsvFilter) | undefined;
+}
+
+/** Stream rows with names from the file header or from the caller. */
 export type CsvNamedRowsOptions<
-  THeaders extends readonly string[] = readonly string[],
-  TColumns extends readonly NoInfer<THeaders[number]>[] | undefined = readonly NoInfer<THeaders[number]>[] | undefined,
+  THeaders extends CsvHeaderSource = readonly string[],
+  TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined = readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined,
   TMapped extends boolean | undefined = boolean | undefined,
 > = CsvValidationOptions<
   & Omit<CsvRowsBaseOptions, 'where' | 'transform' | 'reuseArrays'>
+  & CsvNamedFilterOptions<THeaders>
   & {
-    /** Unique names in physical input order. Use skipRows to skip an input header record. */
-    readonly headers: THeaders;
     /** Header names to emit, in projection order. */
     readonly columns?: TColumns;
     /** Emit fresh objects keyed by header name. Defaults to array rows. */
     readonly mapped?: TMapped;
-    /** A filter or a callback that builds a filter using input header names. */
-    readonly where?: CsvFilter | ((column: CsvHeaderColumn<NoInfer<THeaders[number]>>) => CsvFilter) | undefined;
     /** Transform chains or a callback that builds chains using input header names. */
     readonly transform?:
       | readonly CsvTransform[]
-      | ((column: CsvHeaderColumn<NoInfer<THeaders[number]>>) => readonly CsvTransform[])
+      | ((column: CsvHeaderColumn<NoInfer<CsvHeaderName<THeaders>>>) => readonly CsvTransform[])
       | undefined;
     /** Refill batches and rows in array mode. Copy rows that need to outlive the current batch. */
     readonly reuseArrays?: TMapped extends true ? false : boolean;
@@ -596,8 +605,15 @@ export type CsvRawRecordBatchesOptions =
     readonly transform?: undefined;
   };
 
-/** Options accepted by `csv.count()`. */
-export type CsvCountOptions = CsvValidationOptions<CsvFileOperationOptions<CsvColumns | undefined>>;
+/** Options for counting with zero-based column indexes. */
+export type CsvCountOptions = CsvValidationOptions<
+  CsvFileOperationOptions<CsvColumns | undefined> & { readonly headers?: undefined; }
+>;
+
+/** Count records using optional predicates addressed by header name. */
+export type CsvNamedCountOptions<THeaders extends CsvHeaderSource = CsvHeaderSource> = CsvValidationOptions<
+  Omit<CsvFileOperationOptions<CsvColumns | undefined>, 'where'> & CsvNamedFilterOptions<THeaders>
+>;
 
 /**
  * Materialized row type inferred from a literal projection tuple.
@@ -617,10 +633,11 @@ export type CsvMappedRow<TKeys extends readonly string[] = readonly string[]> = 
 
 /** A homogeneous batch of array or object rows with the requested projection. */
 export type CsvNamedRowsBatch<
-  THeaders extends readonly string[],
-  TColumns extends readonly NoInfer<THeaders[number]>[] | undefined,
+  THeaders extends CsvHeaderSource,
+  TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined,
   TMapped extends boolean | undefined,
-> = TMapped extends true ? CsvMappedRow<TColumns extends readonly string[] ? TColumns : THeaders>[]
+> = TMapped extends true
+  ? CsvMappedRow<TColumns extends readonly string[] ? TColumns : THeaders extends readonly string[] ? THeaders : readonly string[]>[]
   : CsvProjectedRow<TColumns>[];
 
 /**

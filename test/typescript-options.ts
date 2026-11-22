@@ -151,6 +151,46 @@ const optionalNamedTuple: AsyncGenerator<[string, string][], void> = csv.rows(pa
 });
 void optionalNamedTuple;
 
+const fileHeaderOptions = defineRowsOptions({
+  headers: true,
+  columns: ['email', 'name'],
+  mapped: true,
+  where: (column) => column('state').equals('SP'),
+  transform: (column) => [column('email').lower()],
+});
+const fileHeaderObjects: AsyncGenerator<{ email: string; name: string; }[], void> = csv.rows(path, fileHeaderOptions);
+const fileHeaderArrays: AsyncGenerator<[string, string][], void> = csv.rows(path, { headers: true, columns: ['email', 'name'] });
+const implicitHeaderObjects: AsyncGenerator<Partial<Record<string, string>>[], void> = csv.rows(path, { headers: true, mapped: true });
+const suppliedHeaderOptions = defineRowsOptions({
+  headers: ['id', 'name'],
+  columns: ['name'],
+  mapped: true,
+  where: (column) => column('id').equals('1'),
+});
+const suppliedHeaderObjects: AsyncGenerator<{ name: string; }[], void> = csv.rows(path, suppliedHeaderOptions);
+const namedCount = defineCountOptions({ headers, where: (column) => column('state').equals('SP') });
+void [fileHeaderObjects, fileHeaderArrays, implicitHeaderObjects, suppliedHeaderObjects];
+void csv.count(path, namedCount);
+void csv.count(path, { headers: true, where: (column) => column('state').equals('SP') });
+// @ts-expect-error The result cannot promise all keys without a projection.
+const unknownHeaderObjects: AsyncGenerator<{ name: string; }[], void> = csv.rows(path, { headers: true, mapped: true });
+void unknownHeaderObjects;
+// @ts-expect-error Named projections must use names.
+void defineRowsOptions({ headers: true, columns: [0] });
+// @ts-expect-error A projection name must occur in the supplied headers.
+void defineRowsOptions({ headers, columns: ['nmae'] });
+// @ts-expect-error Mapped rows cannot reuse arrays.
+void defineRowsOptions({ headers: true, mapped: true, reuseArrays: true });
+// @ts-expect-error Reject unknown named option keys.
+void defineRowsOptions({ headers: true, colums: ['name'] });
+declare const conditionalNamedOptions: { headers: true; } | { headers: true; colums: readonly ['name']; };
+// @ts-expect-error Reject unknown keys from every branch of a named option union.
+void defineRowsOptions(conditionalNamedOptions);
+// @ts-expect-error Named count callbacks must use supplied names.
+void csv.count(path, { headers, where: (column) => column('stat').equals('SP') });
+// @ts-expect-error Count helpers check the supplied header names, too.
+void defineCountOptions({ headers, where: (column) => column('stat').equals('SP') });
+
 const strictSchema = {
   strict: true,
   requireHeader: true,

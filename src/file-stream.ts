@@ -405,8 +405,8 @@ export function rejectAutoDelimiterSharding(
   }
 }
 
-async function* replayCsvFileChunks<T extends Uint8Array>(
-  bufferedChunks: readonly T[],
+export async function* replayCsvFileChunks<T extends Uint8Array>(
+  bufferedChunks: Iterable<T>,
   iterator: AsyncIterator<T>,
 ): AsyncGenerator<T, void> {
   try {
@@ -473,7 +473,7 @@ async function* stripUtf8StreamBom(chunks: AsyncIterable<Uint8Array>): AsyncGene
   }
 }
 
-async function closeCsvFileIterator(iterator: AsyncIterator<Uint8Array>): Promise<void> {
+export async function closeCsvFileIterator(iterator: AsyncIterator<Uint8Array>): Promise<void> {
   try {
     await iterator.return?.();
   } catch {

@@ -5,11 +5,13 @@ import {
   type NativeCsvRawRecordBatch,
 } from './batches.js';
 import {
+  closeCsvFileIterator,
+  type CsvFileInput,
+  type CsvFileProbe,
   prepareCsvFileInput,
   rejectAutoDelimiterSharding,
   rejectCompressedSharding,
 } from './file-stream.js';
-import type { CsvFileProbe } from './file-stream.js';
 import {
   findCsvSafeShards as findCsvSafeShardsNative,
   findCsvSafeSplitOffsets as findCsvSafeSplitOffsetsNative,
@@ -30,6 +32,7 @@ import { latin1RowsParser } from './native.js';
 import {
   MAX_COLUMN_INDEX,
   MAX_PROJECTION_LENGTH,
+  normalizeColumns,
   normalizeFixedColumnsCount,
   prepareCsvBufferInput,
   resolveInputEncoding,
@@ -40,8 +43,10 @@ import {
   createPreparedParser,
   parseFileChunks,
   parseRawRecordChunks,
+  readCsvHeader,
   validateRowSelection,
 } from './parser.js';
+import { strictSchemaValidator } from './strict-schema.js';
 import { transform } from './transforms.js';
 import type {
   CsvApiFileOptions,
@@ -49,8 +54,11 @@ import type {
   CsvColumns,
   CsvCountOptions,
   CsvFilter,
+  CsvHeaderName,
+  CsvHeaderSource,
   CsvInput,
   CsvMappedRow,
+  CsvNamedCountOptions,
   CsvNamedRowsBatch,
   CsvNamedRowsOptions,
   CsvNativeFilterProgramEntry,
@@ -115,7 +123,8 @@ export async function parse(
 /**
  * Stream materialized rows from a filesystem path or byte stream.
  *
- * Batches contain string arrays by default. Supply `headers` to address physical columns by name,
+ * Batches contain string arrays by default. Set `headers: true` to read and consume the input header,
+ * or supply names in physical input order. Use them to address columns by name,
  * and set `mapped: true` to emit fresh objects keyed by the selected header names. Options are
  * captured when this function is called. With `reuseArrays: true`, batches and their array
  * rows are borrowed until the next iteration. Copy a row with `row.slice()` to retain it.
@@ -127,32 +136,32 @@ export async function parse(
  * @throws {Error} At invocation for invalid named options, or during iteration when reading or parsing fails.
  */
 export function rows<
-  const THeaders extends readonly string[],
-  const TColumns extends readonly NoInfer<THeaders[number]>[],
+  const THeaders extends CsvHeaderSource,
+  const TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[],
   const TMapped extends boolean | undefined = undefined,
 >(
   path: CsvInput,
   options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly columns: TColumns; readonly mapped: TMapped; },
 ): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns, TMapped>, void>;
 export function rows<
-  const THeaders extends readonly string[],
-  const TColumns extends readonly NoInfer<THeaders[number]>[],
+  const THeaders extends CsvHeaderSource,
+  const TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[],
   const TMapped extends boolean | undefined = undefined,
 >(
   path: CsvInput,
   options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly columns: TColumns; },
 ): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns, TMapped | undefined>, void>;
 export function rows<
-  const THeaders extends readonly string[],
-  const TColumns extends readonly NoInfer<THeaders[number]>[] | undefined = undefined,
+  const THeaders extends CsvHeaderSource,
+  const TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined = undefined,
   const TMapped extends boolean | undefined = undefined,
 >(
   path: CsvInput,
   options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly mapped: TMapped; },
 ): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns | undefined, TMapped>, void>;
 export function rows<
-  const THeaders extends readonly string[],
-  const TColumns extends readonly NoInfer<THeaders[number]>[] | undefined = undefined,
+  const THeaders extends CsvHeaderSource,
+  const TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined = undefined,
   const TMapped extends boolean | undefined = undefined,
 >(
   path: CsvInput,
@@ -168,7 +177,7 @@ export function rows<TColumns extends CsvColumns | undefined = undefined>(
 ): AsyncGenerator<CsvRow[], void>;
 export function rows(
   path: CsvInput,
-  options: CsvRowsOptions<CsvColumns | undefined> | CsvNamedRowsOptions = {},
+  options: CsvRowsOptions<CsvColumns | undefined> | CsvNamedRowsOptions<CsvHeaderSource> = {},
 ): AsyncGenerator<(CsvRow | CsvMappedRow)[], void> {
   if (options.mapped !== undefined && typeof options.mapped !== 'boolean') {
     throw new TypeError('mapped must be a boolean');
@@ -179,38 +188,13 @@ export function rows(
   return options.headers === undefined ? iterateRows(path, snapshotCsvOptions(options)) : rowsWithHeaders(path, options);
 }
 
-function rowsWithHeaders(path: CsvInput, supplied: CsvNamedRowsOptions): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
+type NamedRowsBindings = Pick<CsvNamedRowsOptions<CsvHeaderSource>, 'columns' | 'mapped' | 'where' | 'transform'>;
+
+function rowsWithHeaders(path: CsvInput, supplied: CsvNamedRowsOptions<CsvHeaderSource>): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
   const { headers, columns, mapped, where, transform, ...fileOptions } = supplied;
-  if (!Array.isArray(headers)) {
-    throw new TypeError('headers must be an array of strings');
-  }
-  if (headers.length > MAX_COLUMN_INDEX + 1) {
-    throw new RangeError(`header count out of range: ${headers.length}`);
-  }
   if (mapped === true && fileOptions.reuseArrays === true) {
     throw new TypeError('reuseArrays requires array rows');
   }
-  const names = [...headers];
-  const indexes = new Map<string, number>();
-  for (const [index, name,] of names.entries()) {
-    if (typeof name !== 'string') {
-      throw new TypeError(`header at index ${index} must be a string`);
-    }
-    if (indexes.has(name)) {
-      throw new RangeError(`duplicate header: ${JSON.stringify(name)}`);
-    }
-    indexes.set(name, index);
-  }
-  const resolve = (name: string): number => {
-    if (typeof name !== 'string') {
-      throw new TypeError('column name must be a string');
-    }
-    const index = indexes.get(name);
-    if (index === undefined) {
-      throw new RangeError(`unknown header: ${JSON.stringify(name)}`);
-    }
-    return index;
-  };
   if (columns !== undefined && !Array.isArray(columns)) {
     throw new TypeError('columns must be an array of header names');
   }
@@ -218,16 +202,37 @@ function rowsWithHeaders(path: CsvInput, supplied: CsvNamedRowsOptions): AsyncGe
     throw new RangeError(`selected column count out of range: ${columns.length}`);
   }
   const selected = columns === undefined ? undefined : [...columns];
-  const physicalColumns = selected?.map(resolve);
   if (selected !== undefined && new Set(selected).size !== selected.length) {
     throw new RangeError('selected header names must be unique');
   }
 
-  const namedColumn = (name: string) => column(resolve(name));
-  const filter = typeof where === 'function' ? where(namedColumn) : where;
-  if (typeof where === 'function' && filter === undefined) {
-    throw new TypeError('where callback must return a filter');
+  if (headers === true) {
+    const options = snapshotCsvOptions({
+      ...fileOptions,
+      where: typeof where === 'function' ? undefined : where,
+      transform: typeof transform === 'function' ? undefined : transform,
+    });
+    return iterateRowsWithReadHeader(path, options, {
+      columns: selected,
+      mapped,
+      where: typeof where === 'function' ? where : options.where,
+      transform: typeof transform === 'function' ? transform : options.transform,
+    });
   }
+  const { options, layout } = bindNamedRows(fileOptions, headers, { columns: selected, mapped, where, transform });
+  return layout === undefined ? iterateRows(path, options) : iterateRows(path, options, undefined, layout);
+}
+
+function bindNamedRows(
+  fileOptions: CsvRowsOptions<CsvColumns | undefined>,
+  names: readonly string[],
+  { columns: selected, mapped, where, transform }: NamedRowsBindings,
+): { options: CsvRowsOptions<CsvColumns | undefined>; layout?: MappedRowLayout; } {
+  const resolve = headerIndexes(names);
+  const physicalColumns = selected?.map(resolve);
+  const keys = mapped === true ? selected ?? [...names] : undefined;
+  const namedColumn = (name: string) => column(resolve(name));
+  const filter = bindNamedFilter(where, namedColumn);
   const transforms = typeof transform === 'function' ? transform(namedColumn) : transform;
   if (typeof transform === 'function' && transforms === undefined) {
     throw new TypeError('transform callback must return an array of column transforms');
@@ -238,13 +243,85 @@ function rowsWithHeaders(path: CsvInput, supplied: CsvNamedRowsOptions): AsyncGe
     where: filter,
     transform: transforms,
   });
-  if (mapped !== true) {
-    return iterateRows(path, options);
+  if (keys === undefined) {
+    return { options };
   }
-  const keys = selected ?? names;
   // Define __proto__ as an own key before assigning any field to it.
   const template = keys.includes('__proto__') ? Object.fromEntries(keys.map((name) => [name, ''])) : undefined;
-  return iterateRows(path, options, undefined, { keys, template });
+  return { options, layout: { keys, template } };
+}
+
+function headerIndexes(names: readonly string[]): (name: string) => number {
+  if (!Array.isArray(names)) {
+    throw new TypeError('headers must be an array of strings or true');
+  }
+  if (names.length > MAX_COLUMN_INDEX + 1) {
+    throw new RangeError(`header count out of range: ${names.length}`);
+  }
+  const indexes = new Map<string, number>();
+  for (const [index, name,] of names.entries()) {
+    if (typeof name !== 'string') {
+      throw new TypeError(`header at index ${index} must be a string`);
+    }
+    if (indexes.has(name)) {
+      throw new RangeError(`duplicate header: ${JSON.stringify(name)}`);
+    }
+    indexes.set(name, index);
+  }
+  return (name) => {
+    if (typeof name !== 'string') {
+      throw new TypeError('column name must be a string');
+    }
+    const index = indexes.get(name);
+    if (index === undefined) {
+      throw new RangeError(`unknown header: ${JSON.stringify(name)}`);
+    }
+    return index;
+  };
+}
+
+function bindNamedFilter(
+  where: CsvNamedCountOptions['where'],
+  namedColumn: (name: string) => ReturnType<typeof column>,
+): CsvFilter | undefined {
+  if (typeof where !== 'function') {
+    return where;
+  }
+  const filter = where(namedColumn);
+  if (filter === undefined) {
+    throw new TypeError('where callback must return a filter');
+  }
+  return filter;
+}
+
+async function prepareInputWithReadHeader(
+  path: CsvInput,
+  options: CsvRowsOptions<CsvColumns | undefined> | CsvCountOptions,
+  mode: 'read-ahead' | 'count',
+  resources: AsyncDisposableStack,
+): Promise<{ readonly input: CsvFileInput; readonly names: CsvRow; readonly skipRows: number; }> {
+  validateRowSelection(options);
+  const input = resources.use(await prepareCsvFileInput(path, options, mode));
+  const source = input.chunks()[Symbol.asyncIterator]();
+  resources.defer(() => closeCsvFileIterator(source));
+  const { names, record, chunks } = await readCsvHeader(source, toParserOptions(options, input.parserEncoding, input.delimiter));
+  return { input: { ...input, chunks: () => chunks }, names, skipRows: Math.max(record, options.skipRows ?? 0) };
+}
+
+async function* iterateRowsWithReadHeader(
+  path: CsvInput,
+  fileOptions: CsvRowsOptions<CsvColumns | undefined>,
+  bindings: NamedRowsBindings,
+): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
+  await using resources = new AsyncDisposableStack();
+  const { input, names, skipRows } = await prepareInputWithReadHeader(path, fileOptions, 'read-ahead', resources);
+  const { options, layout } = bindNamedRows({ ...fileOptions, skipRows }, names, bindings);
+  const filters = toNativeFilters(options.where);
+  if (options.limit === 0) {
+    strictSchemaValidator(options)?.finish(1);
+    return;
+  }
+  yield* iteratePreparedRows(input, options, filters, layout);
 }
 
 export function iterateRows(
@@ -265,9 +342,18 @@ export async function* iterateRows(
   layout?: MappedRowLayout,
 ): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
   const filters = toNativeFilters(options.where);
+  await using input = await prepareCsvFileInput(path, options, 'read-ahead', probeFormat);
+  yield* iteratePreparedRows(input, options, filters, layout);
+}
+
+async function* iteratePreparedRows(
+  input: CsvFileInput,
+  options: CsvRowsOptions<CsvColumns | undefined>,
+  filters: readonly CsvNativeFilterProgramEntry[] | undefined,
+  layout?: MappedRowLayout,
+): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
   const columns = options.columns;
   const projected = filters !== undefined || columns !== undefined;
-  await using input = await prepareCsvFileInput(path, options, 'read-ahead', probeFormat);
   const reusableRows: CsvRow[] | undefined = options.reuseArrays === true ? [] : undefined;
   if (
     options.strict !== true && options.maxRecordBytes === undefined && input.parserEncoding === 'latin1' && options.quote !== false
@@ -357,8 +443,35 @@ async function* iterateBatches(path: CsvInput, options: BatchOptions): AsyncGene
  * @returns A promise containing the record count.
  * @throws {Error} If reading, parsing, or validation fails.
  */
-export async function count(path: CsvInput, suppliedOptions: CsvCountOptions = {}): Promise<number> {
-  const options = snapshotCsvOptions(suppliedOptions);
+export function count<const THeaders extends CsvHeaderSource>(
+  path: CsvInput,
+  suppliedOptions: CsvNamedCountOptions<THeaders>,
+): Promise<number>;
+export function count(path: CsvInput, suppliedOptions?: CsvCountOptions): Promise<number>;
+export async function count(path: CsvInput, suppliedOptions: CsvCountOptions | CsvNamedCountOptions = {}): Promise<number> {
+  if (suppliedOptions.headers === true) {
+    const { headers: _headers, where, ...fileOptions } = suppliedOptions;
+    const options = snapshotCsvOptions({ ...fileOptions, where: typeof where === 'function' ? undefined : where });
+    await using resources = new AsyncDisposableStack();
+    const { input, names, skipRows } = await prepareInputWithReadHeader(path, options, 'count', resources);
+    const resolve = headerIndexes(names);
+    const filter = bindNamedFilter(where, (name) => column(resolve(name)));
+    const filters = toNativeFilters(filter);
+    if (options.limit === 0) {
+      normalizeColumns(options.columns);
+      strictSchemaValidator(options)?.finish(1);
+      return 0;
+    }
+    return await countFileChunks(input, toParserOptions({ ...options, skipRows }, input.parserEncoding, input.delimiter), filters);
+  }
+  let options: CsvCountOptions;
+  if (suppliedOptions.headers === undefined) {
+    options = snapshotCsvOptions(suppliedOptions);
+  } else {
+    const { headers, where, ...fileOptions } = suppliedOptions;
+    const resolve = headerIndexes(headers);
+    options = snapshotCsvOptions({ ...fileOptions, where: bindNamedFilter(where, (name) => column(resolve(name))) });
+  }
   const filters = toNativeFilters(options.where);
   await using input = await prepareCsvFileInput(path, options, 'count');
   return await countFileChunks(input, toParserOptions(options, input.parserEncoding, input.delimiter), filters);
@@ -475,7 +588,8 @@ export const csv = {
   /**
    * Stream materialized row batches from a CSV file.
    * Options are captured at invocation. Batches are yielded in file order.
-   * Use `headers` for named columns and `mapped: true` for object rows.
+   * Set `headers: true` to read and consume the input header. Supply header names
+   * in physical order when the schema is already known. Use `mapped: true` for objects.
    * @param path - A filesystem path or a single-pass source of CSV byte chunks.
    * @param options - File, projection, filter, and validation settings.
    * @returns An async generator of row batches.
@@ -502,6 +616,7 @@ export const csv = {
   /**
    * Count CSV records without materializing them.
    * Counting supports compression and automatic encoding and delimiter detection.
+   * Use `headers` to build filters by column name. With `headers: true` the header is consumed before counting data.
    * Strict validation checks physical records before applying filters.
    * @param path - A filesystem path or a single-pass source of CSV byte chunks.
    * @param suppliedOptions - File, filter, and validation settings.

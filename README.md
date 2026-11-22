@@ -123,8 +123,9 @@ These examples read the `data.csv` shown above.
 
 ### Filter records and select columns
 
-Pass `headers` to `csv.rows()` to select, filter, and transform columns by name. Rows are arrays by default. Set
-`mapped: true` to receive objects keyed by the selected names. [Named columns and object rows](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#named-columns-and-object-rows)
+Set `headers: true` on `csv.rows()` to read the input header and select, filter, and transform columns by name. You can
+also supply names in physical order. Set `mapped: true` to receive objects keyed by the selected names. Use `headers` with
+`csv.count()` to build named filters. [Named columns and object rows](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#named-columns-and-object-rows)
 
 Column indexes are zero-based **source column indexes**: `id` is `0`, `name` is `1`, and `state` is `2`.
 Filters use source indexes even when output columns are reordered.

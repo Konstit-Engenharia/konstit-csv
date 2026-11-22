@@ -4,11 +4,22 @@ import {
   test,
 } from 'bun:test';
 import { rejects } from 'node:assert/strict';
-import { csv } from '../src/index.ts';
+import {
+  mkdtemp,
+  rm,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  csv,
+  defineCountOptions,
+  defineRowsOptions,
+} from '../src/index.ts';
 import {
   MAX_COLUMN_INDEX,
   MAX_PROJECTION_LENGTH,
 } from '../src/normalize.ts';
+import { createZip } from './zip-fixture.ts';
 
 async function* input(text: string, encoding: BufferEncoding = 'utf8'): AsyncGenerator<Uint8Array, void> {
   yield Buffer.from(text, encoding);
@@ -237,6 +248,126 @@ describe('csv.rows with named columns', () => {
     expect(() => csv.rows('unopened.csv', { headers, where: () => undefined } as never)).toThrow('where callback must return a filter');
     expect(() => csv.rows('unopened.csv', { headers, transform: () => undefined } as never)).toThrow(
       'transform callback must return an array',
+    );
+  });
+});
+
+describe('reading column names from input', () => {
+  test('resolves a split quoted header and streams projected objects from one reusable-buffer iterator', async () => {
+    let opened = 0;
+    let closed = 0;
+    let filterCalls = 0;
+    let transformCalls = 0;
+    const source = {
+      async *[Symbol.asyncIterator]() {
+        ++opened;
+        const buffer = Buffer.alloc(64);
+        try {
+          for (const chunk of ['state,"full', '', '\nname",id\r', '\nRJ, Bia ,2\r\nSP, Ana ,1\r\n']) {
+            const length = buffer.write(chunk);
+            yield buffer.subarray(0, length);
+          }
+          throw new Error('the stream advanced after the limit');
+        } finally {
+          ++closed;
+        }
+      },
+    };
+    const columns = ['full\nname', 'id'];
+    const options = defineRowsOptions({
+      headers: true,
+      mapped: true,
+      columns,
+      encoding: 'utf8',
+      compression: 'none',
+      strict: true,
+      limit: 1,
+      where: (column) => {
+        ++filterCalls;
+        return column('state').equals('SP');
+      },
+      transform: (column) => {
+        ++transformCalls;
+        return [column('full\nname').trim()];
+      },
+    });
+    const stream = csv.rows(source, options);
+    columns[0] = 'missing';
+    expect([opened, filterCalls, transformCalls]).toEqual([0, 0, 0]);
+    expect(await collect(stream)).toEqual([{ 'full\nname': 'Ana', 'id': '1' }]);
+    expect([opened, closed, filterCalls, transformCalls]).toEqual([1, 1, 1, 1]);
+  });
+
+  test('shares named filters for decoded ZIP members, with and without a stored projection', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'csv-read-headers-'));
+    try {
+      const path = join(directory, 'report.zip');
+      const data = Buffer.from('state;nomeé\nSP;João\nRJ;Ana\n', 'latin1');
+      await Bun.write(path, createZip([{ name: 'report.csv', data, method: 8 }]));
+      const options = {
+        headers: true,
+        delimiter: 'auto',
+        encoding: 'latin1',
+        compression: { format: 'zip', entry: 'report.csv' },
+      } as const;
+      expect(await collect(csv.rows(path, { ...options, mapped: true }))).toEqual([
+        { state: 'SP', nomeé: 'João' },
+        { state: 'RJ', nomeé: 'Ana' },
+      ]);
+      const countOptions = defineCountOptions({ ...options, where: (column) => column('nomeé').equals('João') });
+      expect(await csv.count(path, countOptions)).toBe(1);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('counts a headerless stream with supplied names and consumes a read header even without a filter', async () => {
+    const options = defineCountOptions({
+      headers: ['name', 'id'],
+      where: (column) => column('id').equals('2'),
+    });
+    expect(await csv.count(input('Ana,1\nBia,2\n'), options)).toBe(1);
+    expect(await csv.count(input('id,name\n1,Ana\n2,Bia\n'), { headers: true })).toBe(2);
+    expect(await csv.count(input('id,name'), { headers: true })).toBe(0);
+  });
+
+  test('preserves physical positions across a compacted blank prefix and split CRLF', async () => {
+    async function* source(tail: string) {
+      yield Buffer.from('\n\n');
+      yield Buffer.from('\r');
+      yield Buffer.from(`\nid,name\r\n1,Ana\r\n${tail}`);
+    }
+    const options = {
+      headers: true,
+      skipEmptyLines: true,
+      skipRows: 5,
+      encoding: 'utf8',
+      compression: 'none',
+      strict: true,
+      expectedHeaders: ['id', 'name'],
+    } as const;
+    expect(await collect(csv.rows(source('2,Bea\r\n3,Cal'), options))).toEqual([['2', 'Bea'], ['3', 'Cal']]);
+    await rejects(
+      csv.count(source('2\r\n'), { ...options, where: (column) => column('id').equals('no match') }),
+      /column count mismatch at record 6/,
+    );
+  });
+
+  test('validates required headers and minimum data rows when the output limit is zero', async () => {
+    const options = { headers: true, limit: 0, strict: true, requireHeader: true, expectedHeaders: ['id', 'name'] } as const;
+    expect(await collect(csv.rows(input('id,name\n1,"invalid'), options))).toEqual([]);
+    expect(await csv.count(input('id,name\n1,"invalid'), options)).toBe(0);
+    await rejects(collect(csv.rows(input('name,id\n'), options)), /header mismatch/);
+    await rejects(csv.count(input('id,name\n1,Ana\n'), { ...options, minDataRows: 1 }), /expected at least 1 data row/);
+  });
+
+  test('rejects missing and duplicate names before any row can be returned', async () => {
+    await rejects(csv.rows(input(''), { headers: true }).next(), /missing a header record/);
+    await rejects(csv.rows(input('id,id\n1,2\n'), { headers: true }).next(), /duplicate header: "id"/);
+    await rejects(csv.rows(input('id,name\n1,Ana\n'), { headers: true, columns: ['missing'] }).next(), /unknown header: "missing"/);
+    await rejects(
+      csv.count(input('id,name\n1,Ana\n'), { headers: true, where: (column) => column('missing').equals('1') }),
+      /unknown header/,
     );
   });
 });
