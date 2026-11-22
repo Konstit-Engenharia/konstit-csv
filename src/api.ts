@@ -1,6 +1,8 @@
-import type {
-  NativeCsvBatch,
-  NativeCsvRawRecordBatch,
+import {
+  mappedBatchRows,
+  type MappedRowLayout,
+  type NativeCsvBatch,
+  type NativeCsvRawRecordBatch,
 } from './batches.js';
 import {
   prepareCsvFileInput,
@@ -26,6 +28,8 @@ import {
 } from './latin1-rows.js';
 import { latin1RowsParser } from './native.js';
 import {
+  MAX_COLUMN_INDEX,
+  MAX_PROJECTION_LENGTH,
   normalizeFixedColumnsCount,
   prepareCsvBufferInput,
   resolveInputEncoding,
@@ -46,6 +50,9 @@ import type {
   CsvCountOptions,
   CsvFilter,
   CsvInput,
+  CsvMappedRow,
+  CsvNamedRowsBatch,
+  CsvNamedRowsOptions,
   CsvNativeFilterProgramEntry,
   CsvParseOptions,
   CsvParserOptions,
@@ -102,23 +109,55 @@ export async function parse(
     filters,
     options.transform,
   );
-  return consumeBatchRows(parser.writeBatch(input.bytes, true), columns, projected);
+  return consumeBatchRows(parser.writeBatch(input.bytes, true));
 }
 
 /**
  * Stream materialized rows from a filesystem path or byte stream.
  *
- * Each yielded value is one parser batch represented as ordinary string arrays. Options are
- * captured when this function is called, before iteration starts, so mutating the caller-owned
- * options object later does not change the stream. With `reuseArrays: true`, batches and their
+ * Batches contain string arrays by default. Supply `headers` to address physical columns by name,
+ * and set `mapped: true` to emit fresh objects keyed by the selected header names. Options are
+ * captured when this function is called. With `reuseArrays: true`, batches and their array
  * rows are borrowed until the next iteration. Copy a row with `row.slice()` to retain it.
  *
  * @typeParam TColumns - Literal projected column indexes, when a projection is supplied.
  * @param path - A filesystem path or async iterable of byte chunks.
  * @param options - Input, projection, filter, and validation settings.
  * @returns An async generator of row batches in file order.
- * @throws {Error} During iteration when reading, parsing, or validation fails.
+ * @throws {Error} At invocation for invalid named options, or during iteration when reading or parsing fails.
  */
+export function rows<
+  const THeaders extends readonly string[],
+  const TColumns extends readonly NoInfer<THeaders[number]>[],
+  const TMapped extends boolean | undefined = undefined,
+>(
+  path: CsvInput,
+  options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly columns: TColumns; readonly mapped: TMapped; },
+): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns, TMapped>, void>;
+export function rows<
+  const THeaders extends readonly string[],
+  const TColumns extends readonly NoInfer<THeaders[number]>[],
+  const TMapped extends boolean | undefined = undefined,
+>(
+  path: CsvInput,
+  options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly columns: TColumns; },
+): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns, TMapped | undefined>, void>;
+export function rows<
+  const THeaders extends readonly string[],
+  const TColumns extends readonly NoInfer<THeaders[number]>[] | undefined = undefined,
+  const TMapped extends boolean | undefined = undefined,
+>(
+  path: CsvInput,
+  options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly mapped: TMapped; },
+): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns | undefined, TMapped>, void>;
+export function rows<
+  const THeaders extends readonly string[],
+  const TColumns extends readonly NoInfer<THeaders[number]>[] | undefined = undefined,
+  const TMapped extends boolean | undefined = undefined,
+>(
+  path: CsvInput,
+  options: CsvNamedRowsOptions<THeaders, TColumns, TMapped>,
+): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns | undefined, TMapped | undefined>, void>;
 export function rows<TColumns extends CsvColumns>(
   path: CsvInput,
   options: CsvProjectedRowsOptions<TColumns>,
@@ -127,15 +166,104 @@ export function rows<TColumns extends CsvColumns | undefined = undefined>(
   path: CsvInput,
   options?: CsvRowsOptions<TColumns>,
 ): AsyncGenerator<CsvRow[], void>;
-export function rows(path: CsvInput, options: CsvRowsOptions<CsvColumns | undefined> = {}): AsyncGenerator<CsvRow[], void> {
-  return iterateRows(path, snapshotCsvOptions(options));
+export function rows(
+  path: CsvInput,
+  options: CsvRowsOptions<CsvColumns | undefined> | CsvNamedRowsOptions = {},
+): AsyncGenerator<(CsvRow | CsvMappedRow)[], void> {
+  if (options.mapped !== undefined && typeof options.mapped !== 'boolean') {
+    throw new TypeError('mapped must be a boolean');
+  }
+  if (options.mapped === true && options.headers === undefined) {
+    throw new TypeError('mapped rows require headers');
+  }
+  return options.headers === undefined ? iterateRows(path, snapshotCsvOptions(options)) : rowsWithHeaders(path, options);
 }
 
+function rowsWithHeaders(path: CsvInput, supplied: CsvNamedRowsOptions): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
+  const { headers, columns, mapped, where, transform, ...fileOptions } = supplied;
+  if (!Array.isArray(headers)) {
+    throw new TypeError('headers must be an array of strings');
+  }
+  if (headers.length > MAX_COLUMN_INDEX + 1) {
+    throw new RangeError(`header count out of range: ${headers.length}`);
+  }
+  if (mapped === true && fileOptions.reuseArrays === true) {
+    throw new TypeError('reuseArrays requires array rows');
+  }
+  const names = [...headers];
+  const indexes = new Map<string, number>();
+  for (const [index, name,] of names.entries()) {
+    if (typeof name !== 'string') {
+      throw new TypeError(`header at index ${index} must be a string`);
+    }
+    if (indexes.has(name)) {
+      throw new RangeError(`duplicate header: ${JSON.stringify(name)}`);
+    }
+    indexes.set(name, index);
+  }
+  const resolve = (name: string): number => {
+    if (typeof name !== 'string') {
+      throw new TypeError('column name must be a string');
+    }
+    const index = indexes.get(name);
+    if (index === undefined) {
+      throw new RangeError(`unknown header: ${JSON.stringify(name)}`);
+    }
+    return index;
+  };
+  if (columns !== undefined && !Array.isArray(columns)) {
+    throw new TypeError('columns must be an array of header names');
+  }
+  if (columns !== undefined && columns.length > MAX_PROJECTION_LENGTH) {
+    throw new RangeError(`selected column count out of range: ${columns.length}`);
+  }
+  const selected = columns === undefined ? undefined : [...columns];
+  const physicalColumns = selected?.map(resolve);
+  if (selected !== undefined && new Set(selected).size !== selected.length) {
+    throw new RangeError('selected header names must be unique');
+  }
+
+  const namedColumn = (name: string) => column(resolve(name));
+  const filter = typeof where === 'function' ? where(namedColumn) : where;
+  if (typeof where === 'function' && filter === undefined) {
+    throw new TypeError('where callback must return a filter');
+  }
+  const transforms = typeof transform === 'function' ? transform(namedColumn) : transform;
+  if (typeof transform === 'function' && transforms === undefined) {
+    throw new TypeError('transform callback must return an array of column transforms');
+  }
+  const options = snapshotCsvOptions({
+    ...fileOptions,
+    columns: physicalColumns,
+    where: filter,
+    transform: transforms,
+  });
+  if (mapped !== true) {
+    return iterateRows(path, options);
+  }
+  const keys = selected ?? names;
+  // Define __proto__ as an own key before assigning any field to it.
+  const template = keys.includes('__proto__') ? Object.fromEntries(keys.map((name) => [name, ''])) : undefined;
+  return iterateRows(path, options, undefined, { keys, template });
+}
+
+export function iterateRows(
+  path: CsvInput,
+  options: CsvRowsOptions<CsvColumns | undefined>,
+  probeFormat?: CsvFileProbe,
+): AsyncGenerator<CsvRow[], void>;
+export function iterateRows(
+  path: CsvInput,
+  options: CsvRowsOptions<CsvColumns | undefined>,
+  probeFormat: CsvFileProbe | undefined,
+  layout: MappedRowLayout,
+): AsyncGenerator<CsvMappedRow[], void>;
 export async function* iterateRows(
   path: CsvInput,
   options: CsvRowsOptions<CsvColumns | undefined>,
   probeFormat?: CsvFileProbe,
-): AsyncGenerator<CsvRow[], void> {
+  layout?: MappedRowLayout,
+): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
   const filters = toNativeFilters(options.where);
   const columns = options.columns;
   const projected = filters !== undefined || columns !== undefined;
@@ -150,13 +278,22 @@ export async function* iterateRows(
     const fixedColumns = normalizeFixedColumnsCount(options.fixedColumns, 'fixed column count');
     const createParser = latin1RowsParser(fixedColumns, Boolean(options.transform?.length));
     const chunks = options.limit === 0 ? [] : input.chunks();
-    yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, reusableRows, options);
+    if (layout === undefined) {
+      yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, reusableRows, options);
+    } else {
+      yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, layout, options);
+    }
     return;
   }
   const parserOptions = toParserOptions(options, input.parserEncoding, input.delimiter);
   using parser = createPreparedParser(parserOptions, projected ? columns : undefined, filters, options.transform, 'rows');
   for await (const batch of parseFileChunks(input, parser, options.limit)) {
-    yield consumeBatchRows(batch, columns, projected, reusableRows);
+    let rows: CsvRow[] | CsvMappedRow[];
+    {
+      using nativeBatch = batch;
+      rows = layout === undefined ? nativeBatch.rowsInto(reusableRows ?? []) : nativeBatch[mappedBatchRows](layout, 'utf8');
+    }
+    yield rows;
   }
 }
 
@@ -338,6 +475,7 @@ export const csv = {
   /**
    * Stream materialized row batches from a CSV file.
    * Options are captured at invocation. Batches are yielded in file order.
+   * Use `headers` for named columns and `mapped: true` for object rows.
    * @param path - A filesystem path or a single-pass source of CSV byte chunks.
    * @param options - File, projection, filter, and validation settings.
    * @returns An async generator of row batches.
@@ -419,12 +557,9 @@ function toParserOptions(
 
 function consumeBatchRows(
   nativeBatch: NativeCsvBatch,
-  columns: CsvColumns | undefined,
-  projected: boolean,
-  target: CsvRow[] = [],
 ): CsvRow[] {
   using batch = nativeBatch;
-  return batch.rowsInto(target, projected ? undefined : columns);
+  return batch.rows();
 }
 
 function toNativeFilters(where: CsvFilter | undefined): readonly CsvNativeFilterProgramEntry[] | undefined {

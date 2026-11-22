@@ -1,8 +1,11 @@
 import { read } from 'bun:ffi';
 import { isUtf8 } from 'node:buffer';
 import {
+  copyLatin1Range,
   decodeMaterializedField,
+  latin1Pair,
   prepareRow,
+  RowStorage,
 } from './materialize-field.js';
 import {
   EMPTY_BUFFER,
@@ -21,12 +24,20 @@ import type {
   CsvColumnRangeCallback,
   CsvColumns,
   CsvFieldRange,
+  CsvMappedRow,
   CsvRow,
   CsvScanColumnsCallback,
   NativeCsvRowCallback,
 } from './types.js';
 
 const visitBatchRows = Symbol('visitBatchRows');
+export const mappedBatchRows = Symbol('mappedBatchRows');
+
+export interface MappedRowLayout {
+  readonly keys: readonly string[];
+  readonly template: Record<string, string> | undefined;
+}
+
 // Bound the backing string a caller can retain by keeping one field.
 const WINDOW_BYTES = 1024;
 // Long fields amortize a direct decoder call without a speculative copy of nearby bytes.
@@ -413,6 +424,66 @@ export class NativeCsvBatch {
     }
 
     return target;
+  }
+
+  [mappedBatchRows](layout: MappedRowLayout, encoding: 'latin1' | 'utf8'): CsvMappedRow[] {
+    const { keys, template } = layout;
+    const rowCount = this.rowCount;
+    const totalFields = this.totalFields;
+    const rowOffsets = this.#rowOffsetWordsView();
+    const fieldOffsets = this.#fieldOffsetWordsView();
+    const data = this.data();
+    const dataLength = data.byteLength;
+    const flags = native.symbols.csv_batch_quoted_rows_ptr(this.#requireHandle());
+    const storageFlags = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
+    const rows: CsvMappedRow[] = [];
+    rows.length = rowCount;
+    let fieldStart = offsetAt(rowOffsets, 0, 0, totalFields);
+    let start = offsetAt(fieldOffsets, fieldStart, 'field offset', dataLength);
+    let windowEnd = 0;
+    let windowStart = 0;
+    let text = '';
+    for (let rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+      const row: Record<string, string> = template === undefined ? {} : { ...template };
+      const fieldEnd = offsetAt(rowOffsets, rowIndex + 1, rowIndex, totalFields);
+      const available = Math.min(keys.length, fieldEnd - fieldStart);
+      const storage = storageFlags?.[rowIndex];
+      // Quoted spans store the opening quote, closing quote, and delimiter together with each field.
+      const leading = storage === RowStorage.QuotedSpan ? 1 : 0;
+      const trailing = leading * 2;
+      const fieldEncoding = storage === RowStorage.PackedUtf8 ? 'utf8' : encoding;
+      let column = 0;
+      for (; column < available; ++column) {
+        const rawEnd = offsetAt(fieldOffsets, fieldStart + column + 1, 'field offset', dataLength);
+        const end = rawEnd - trailing;
+        start += leading;
+        const length = end - start;
+        let value: string;
+        if (fieldEncoding === 'latin1' && length > 2 && length <= MAX_WINDOW_FIELD_BYTES) {
+          if (end > windowEnd) {
+            windowStart = start;
+            windowEnd = Math.min(start + WINDOW_BYTES, dataLength);
+            text = copyLatin1Range(data, windowStart, windowEnd);
+          }
+          value = text.slice(start - windowStart, end - windowStart);
+        } else if (fieldEncoding === 'latin1' && length === 2) {
+          value = latin1Pair(data.readUInt16LE(start));
+        } else {
+          value = decodeMaterializedField(data, start, end, fieldEncoding);
+        }
+        row[keys[column] as string] = value;
+        start = rawEnd;
+      }
+      for (; column < keys.length; ++column) {
+        row[keys[column] as string] = '';
+      }
+      if (fieldStart + available < fieldEnd) {
+        start = offsetAt(fieldOffsets, fieldEnd, 'field offset', dataLength);
+      }
+      rows[rowIndex] = row;
+      fieldStart = fieldEnd;
+    }
+    return rows;
   }
 
   /**

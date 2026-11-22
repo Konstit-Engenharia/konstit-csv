@@ -54,7 +54,7 @@ const names = await csv.parse(source, { columns: [1] as const });
 
 ## Stream a local file
 
-`csv.rows()` returns an async generator. Each yielded value is one non-empty batch of materialized row arrays, and both
+`csv.rows()` returns an async generator. By default, each yielded value is one non-empty batch of row arrays. Both
 batches and rows are yielded in file order, so there are two loops:
 
 ```ts
@@ -85,7 +85,42 @@ The `csv` namespace provides these helpers:
 - `csv.findCsvSafeSplitOffsets(path, count, options)` and `csv.findCsvSafeShards(path, count, options)` find record-safe
   byte boundaries for advanced applications that process file ranges themselves.
 
-`columns` contains zero-based physical input indexes and preserves the requested output order.
+`columns` preserves the requested output order. It takes zero-based physical input indexes by default.
+
+### Named columns and object rows
+
+Supply `headers` in physical input order to use names in `columns` and in filter and transform builders.
+Use `skipRows: 1` when the first input record contains headers. The supplied names are independent of strict header
+validation through `expectedHeaders`.
+
+```ts
+for await (
+  const batch of csv.rows('data.csv', {
+    headers: ['id', 'name', 'state'],
+    skipRows: 1,
+    columns: ['name', 'id'],
+    where: (column) => column('state').equals('SP'),
+    transform: (column) => [column('name').trim()],
+    mapped: true,
+  })
+) {
+  for (const row of batch) {
+    console.log(row.name, row.id);
+  }
+}
+```
+
+The `where` and `transform` callbacks run once when `csv.rows()` is called. Their column builders address the original
+physical record. You can also pass a filter or transform chains that are already bound to physical indexes. Header names are
+case-sensitive, and duplicate names, duplicate selections, and unknown references fail before reading input.
+
+Omit `mapped` or pass `mapped: false` to emit arrays in projection order. Without `columns`, array rows contain every
+physical field. Set `mapped: true` with `headers` to emit fresh objects. Their keys come from `columns`, or from all supplied
+headers when `columns` is omitted. Missing selected fields are empty strings. `reuseArrays: true` is available in array mode.
+
+Inline header lists give TypeScript autocomplete in `columns`, `where`, and `transform`. Use `as const` for a header list
+stored in a separate variable. A literal projection infers a tuple in array mode and specific object keys in mapped mode.
+Header lists loaded dynamically are validated at runtime.
 
 ### Skip and limit records
 
@@ -385,7 +420,7 @@ Filters, projections, and transforms operate on records that pass strict validat
 
 ## Typed options and configuration snapshots
 
-The option factories preserve literal tuple inference while checking the operation-specific option shape:
+The option factories preserve literal tuple inference for indexed row options and check count options:
 
 ```ts
 import {

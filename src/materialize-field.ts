@@ -7,6 +7,12 @@ const utf8Slice = bufferPrototype.utf8Slice;
 // Each 16-bit key identifies an immutable two-byte string. ASCII pairs can also be reused for UTF-8.
 const LATIN1_PAIRS = Array.from<string | undefined>({ length: 256 * 256 });
 
+// Values are shared with row_storage in native/csv_parser.cpp.
+export enum RowStorage {
+  QuotedSpan = 1,
+  PackedUtf8 = 2,
+}
+
 export function prepareRow(row: string[] | undefined, width: number): string[] {
   if (row === undefined) {
     // oxlint-disable-next-line unicorn/no-new-array -- Allocate the final width before decoding fields into their slots.

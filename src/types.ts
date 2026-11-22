@@ -531,14 +531,48 @@ type CsvRowsBaseOptions =
     readonly reuseArrays?: boolean;
   };
 
+type CsvIndexedRowsBaseOptions = CsvRowsBaseOptions & {
+  readonly headers?: undefined;
+  readonly mapped?: false;
+};
+
 /** Options for streaming materialized rows in file order. */
 export type CsvRowsOptions<TColumns extends CsvColumns | undefined = undefined> = CsvValidationOptions<
-  CsvRowsBaseOptions & CsvColumnSelection<TColumns>
+  CsvIndexedRowsBaseOptions & CsvColumnSelection<TColumns>
 >;
 
 /** Row options that guarantee the specified projection for every emitted record. */
 export type CsvProjectedRowsOptions<TColumns extends CsvColumns> = CsvValidationOptions<
-  CsvRowsBaseOptions & Required<CsvColumnSelection<TColumns>>
+  CsvIndexedRowsBaseOptions & Required<CsvColumnSelection<TColumns>>
+>;
+
+/** Resolve a header name to a builder for filters and transforms on its physical column. */
+export type CsvHeaderColumn<TName extends string = string> = (name: TName) => CsvColumn;
+
+/** Stream rows with caller-supplied names for the physical input columns. */
+export type CsvNamedRowsOptions<
+  THeaders extends readonly string[] = readonly string[],
+  TColumns extends readonly NoInfer<THeaders[number]>[] | undefined = readonly NoInfer<THeaders[number]>[] | undefined,
+  TMapped extends boolean | undefined = boolean | undefined,
+> = CsvValidationOptions<
+  & Omit<CsvRowsBaseOptions, 'where' | 'transform' | 'reuseArrays'>
+  & {
+    /** Unique names in physical input order. Use skipRows to skip an input header record. */
+    readonly headers: THeaders;
+    /** Header names to emit, in projection order. */
+    readonly columns?: TColumns;
+    /** Emit fresh objects keyed by header name. Defaults to array rows. */
+    readonly mapped?: TMapped;
+    /** A filter or a callback that builds a filter using input header names. */
+    readonly where?: CsvFilter | ((column: CsvHeaderColumn<NoInfer<THeaders[number]>>) => CsvFilter) | undefined;
+    /** Transform chains or a callback that builds chains using input header names. */
+    readonly transform?:
+      | readonly CsvTransform[]
+      | ((column: CsvHeaderColumn<NoInfer<THeaders[number]>>) => readonly CsvTransform[])
+      | undefined;
+    /** Refill batches and rows in array mode. Copy rows that need to outlive the current batch. */
+    readonly reuseArrays?: TMapped extends true ? false : boolean;
+  }
 >;
 
 /** Batches of parsed fields, optionally projected after validation of the source row. */
@@ -570,9 +604,22 @@ export type CsvCountOptions = CsvValidationOptions<CsvFileOperationOptions<CsvCo
  * string tuple. Without a projection tuple the result is the variable-length
  * `CsvRow` shape.
  */
-export type CsvProjectedRow<TColumns extends CsvColumns | undefined> = TColumns extends readonly unknown[]
+export type CsvProjectedRow<TColumns extends CsvColumns | readonly string[] | undefined> = TColumns extends readonly unknown[]
   ? { -readonly [Index in keyof TColumns]: string; }
   : CsvRow;
+
+/** Materialized object row. A runtime list of names cannot guarantee a particular key. */
+export type CsvMappedRow<TKeys extends readonly string[] = readonly string[]> = number extends TKeys['length']
+  ? Partial<Record<TKeys[number], string>>
+  : Record<TKeys[number], string>;
+
+/** A homogeneous batch of array or object rows with the requested projection. */
+export type CsvNamedRowsBatch<
+  THeaders extends readonly string[],
+  TColumns extends readonly NoInfer<THeaders[number]>[] | undefined,
+  TMapped extends boolean | undefined,
+> = TMapped extends true ? CsvMappedRow<TColumns extends readonly string[] ? TColumns : THeaders>[]
+  : CsvProjectedRow<TColumns>[];
 
 /**
  * Synchronous callback invoked by `NativeCsvBatch.forEachRow()`.

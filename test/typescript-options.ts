@@ -95,6 +95,62 @@ const reusableOptions = defineRowsOptions({ reuseArrays: true, columns: [0, 2] a
 const reusableRows: AsyncGenerator<[string, string][], void> = csv.rows(path, reusableOptions);
 void reusableRows;
 
+const headers = ['id', 'name', 'state', 'email'] as const;
+const namedColumns = ['email', 'name'] as const;
+const namedArrayRows: AsyncGenerator<[string, string][], void> = csv.rows(path, {
+  headers,
+  columns: namedColumns,
+  where: (column) => column('state').equals('SP'),
+  transform: (column) => [column('email').trim()],
+});
+const namedAllArrays: AsyncGenerator<string[][], void> = csv.rows(path, { headers });
+const namedObjectRows: AsyncGenerator<{ email: string; name: string; }[], void> = csv.rows(path, {
+  headers: ['id', 'name', 'state', 'email'],
+  columns: ['email', 'name'],
+  mapped: true,
+});
+const allNamedObjectRows: AsyncGenerator<{ id: string; name: string; state: string; email: string; }[], void> = csv.rows(path, {
+  headers,
+  mapped: true,
+});
+declare const mapped: boolean;
+const eitherNamedOutput: AsyncGenerator<[string, string][] | { email: string; name: string; }[], void> = csv.rows(path, {
+  headers,
+  columns: namedColumns,
+  mapped,
+});
+declare const runtimeHeaders: string[];
+const dynamicObjects: AsyncGenerator<Partial<Record<string, string>>[], void> = csv.rows(path, {
+  headers: runtimeHeaders,
+  mapped: true,
+});
+void [
+  namedArrayRows,
+  namedAllArrays,
+  namedObjectRows,
+  allNamedObjectRows,
+  eitherNamedOutput,
+  dynamicObjects,
+];
+// @ts-expect-error A name outside the supplied headers cannot be projected.
+void csv.rows(path, { headers, columns: ['nmae'] });
+// @ts-expect-error The filter builder only accepts supplied names.
+void csv.rows(path, { headers, where: (column) => column('stat').equals('SP') });
+// @ts-expect-error The transform builder only accepts supplied names.
+void csv.rows(path, { headers, transform: (column) => [column('eamil').trim()] });
+// @ts-expect-error Object rows require header names.
+void csv.rows(path, { mapped: true });
+// @ts-expect-error Mapped rows are fresh objects.
+void csv.rows(path, { headers, mapped: true, reuseArrays: true });
+// @ts-expect-error A named projection needs headers.
+void csv.rows(path, { columns: ['name'] });
+// @ts-expect-error An optional named projection can produce a variable-width row.
+const optionalNamedTuple: AsyncGenerator<[string, string][], void> = csv.rows(path, {
+  headers,
+  columns: selectColumns ? namedColumns : undefined,
+});
+void optionalNamedTuple;
+
 const strictSchema = {
   strict: true,
   requireHeader: true,

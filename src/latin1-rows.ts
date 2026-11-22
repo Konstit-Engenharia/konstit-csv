@@ -1,9 +1,15 @@
 import { isAscii } from 'node:buffer';
 import {
+  mappedBatchRows,
+  type MappedRowLayout,
+  NativeCsvBatch,
+} from './batches.js';
+import {
   copyLatin1Range,
   decodeMaterializedField,
   latin1Pair,
   prepareRow,
+  RowStorage,
 } from './materialize-field.js';
 import {
   EMPTY_BUFFER,
@@ -29,6 +35,7 @@ import {
 import type {
   CsvColumns,
   CsvDelimiter,
+  CsvMappedRow,
   CsvNativeFilterProgramEntry,
   CsvParserOptions,
   CsvRow,
@@ -39,12 +46,6 @@ import type {
 // Bound the backing string retained by a single sliced field.
 const WINDOW_BYTES = 1024;
 const MAX_WINDOW_FIELD_BYTES = 64;
-
-// Values are shared with row_storage in native/csv_parser.cpp.
-enum RowStorage {
-  QuotedSpan = 1,
-  PackedUtf8 = 2,
-}
 
 // The native quoted-record scanner accepts whole rows and conjunctive ASCII equality/inequality predicates.
 export function canUseFilteredLatin1Cleanup(
@@ -62,15 +63,33 @@ export function canUseFilteredLatin1Cleanup(
 }
 
 // These private batches may mix quoted Latin-1 spans with packed transformed UTF-8 rows.
-export async function* latin1Rows(
+export function latin1Rows(
+  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  delimiter: CsvDelimiter,
+  columns: CsvColumns | undefined,
+  filters: readonly CsvNativeFilterProgramEntry[] | undefined,
+  createParser: (delimiter: number) => NativePointer | null,
+  layout: MappedRowLayout,
+  options?: Pick<CsvParserOptions, 'limit' | 'skipRows'> & CsvTransformOptions,
+): AsyncGenerator<CsvMappedRow[], void>;
+export function latin1Rows(
   chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
   delimiter: CsvDelimiter,
   columns: CsvColumns | undefined,
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   createParser: (delimiter: number) => NativePointer | null,
   reusableRows?: CsvRow[],
+  options?: Pick<CsvParserOptions, 'limit' | 'skipRows'> & CsvTransformOptions,
+): AsyncGenerator<CsvRow[], void>;
+export async function* latin1Rows(
+  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  delimiter: CsvDelimiter,
+  columns: CsvColumns | undefined,
+  filters: readonly CsvNativeFilterProgramEntry[] | undefined,
+  createParser: (delimiter: number) => NativePointer | null,
+  output?: CsvRow[] | MappedRowLayout,
   options: Pick<CsvParserOptions, 'limit' | 'skipRows'> & CsvTransformOptions = {},
-): AsyncGenerator<CsvRow[], void> {
+): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
   if (delimiter === 'auto') {
     throw new Error('automatic delimiter detection is only supported by file APIs');
   }
@@ -81,6 +100,12 @@ export async function* latin1Rows(
   // A suspended iterator can be abandoned before its finally block runs.
   const lifetime = {};
   nativeCsvParserFinalizer.register(lifetime, parser, lifetime);
+  const consume = output === undefined || Array.isArray(output)
+    ? (batch: NativePointer) => consumeLatin1Batch(batch, output)
+    : (batch: NativePointer) => {
+      using wrapper = new NativeCsvBatch(batch);
+      return wrapper[mappedBatchRows](output, 'latin1');
+    };
   try {
     setRowSelection(parser, options);
     if (options.transform?.length) {
@@ -94,7 +119,7 @@ export async function* latin1Rows(
     for await (const chunk of chunks) {
       const input = normalizeChunk(chunk);
       const batch = prepared.writeBatch(input, false);
-      const rows = consumeLatin1Batch(parser, batch, reusableRows);
+      const rows = consume(requireLatin1Batch(parser, batch));
       if (rows.length > 0) {
         if (remaining !== undefined) {
           remaining -= rows.length;
@@ -106,7 +131,7 @@ export async function* latin1Rows(
       }
     }
     const batch = prepared.writeBatch(EMPTY_BUFFER, true);
-    const rows = consumeLatin1Batch(parser, batch, reusableRows);
+    const rows = consume(requireLatin1Batch(parser, batch));
     if (rows.length > 0) {
       yield rows;
     }
@@ -116,10 +141,14 @@ export async function* latin1Rows(
   }
 }
 
-function consumeLatin1Batch(parser: NativePointer, batch: NativePointer | null, reusableRows?: CsvRow[]): CsvRow[] {
+function requireLatin1Batch(parser: NativePointer, batch: NativePointer | null): NativePointer {
   if (batch === null) {
     throw new Error(`native CSV parser failed: ${native.symbols.csv_parser_last_error(parser) ?? 'native parser error unavailable'}`);
   }
+  return batch;
+}
+
+function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvRow[] {
   try {
     const rowCount = u64ToSafeNumber(native.symbols.csv_batch_row_count(batch), 'CSV batch row count');
     if (rowCount === 0) {
