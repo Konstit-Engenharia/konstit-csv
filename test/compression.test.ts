@@ -12,11 +12,6 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  brotliCompressSync,
-  deflateRawSync,
-  deflateSync,
-} from 'node:zlib';
 import { readCsvFileChunks } from '../src/file-stream.ts';
 import {
   countCsvFile,
@@ -26,9 +21,17 @@ import {
   parseCsvFileProjected,
 } from '../src/index.ts';
 import { native } from '../src/native.ts';
+import {
+  csvFixturePath,
+  readCsvFixture,
+} from './fixtures.ts';
 import { createZip } from './zip-fixture.ts';
 
-const source = Buffer.from('id;name;state\n1;"Ana\nMaria";SP\n2;Bia;RJ\n3;Caio;SP\n');
+const source = readCsvFixture('compression/input.csv');
+const deflatedZipPath = csvFixturePath('compression/deflated-with-data-descriptor.zip');
+const storedZipPath = csvFixturePath('compression/stored.zip');
+const singleFileZipPath = csvFixturePath('compression/single-file.zip');
+const emptyZipPath = csvFixturePath('compression/empty.zip');
 const expectedRows = [
   ['id', 'name', 'state'],
   ['1', 'Ana\nMaria', 'SP'],
@@ -57,34 +60,12 @@ let temporaryDirectory: string;
 
 beforeAll(async () => {
   temporaryDirectory = await mkdtemp(join(tmpdir(), 'csv-parser-compression-'));
-  await Promise.all(
-    formats.map((format) => Bun.write(compressedPath(format), compress(source, format))),
-  );
-  await Bun.write(join(temporaryDirectory, 'corrupt.csv.gz'), compress(source, 'gzip').subarray(0, 8));
-  await Bun.write(join(temporaryDirectory, 'signature-only'), compress(source, 'gzip'));
-  await Bun.write(join(temporaryDirectory, 'mismatch.br'), compress(source, 'gzip'));
-  await Bun.write(join(temporaryDirectory, 'ambiguous.deflate'), compress(source, 'deflate-raw'));
+  const gzip = Bun.file(compressedPath('gzip'));
+  await Bun.write(join(temporaryDirectory, 'corrupt.csv.gz'), new Uint8Array(await gzip.arrayBuffer()).subarray(0, 8));
+  await Bun.write(join(temporaryDirectory, 'signature-only'), gzip);
+  await Bun.write(join(temporaryDirectory, 'mismatch.br'), gzip);
+  await Bun.write(join(temporaryDirectory, 'ambiguous.deflate'), Bun.file(compressedPath('deflate-raw')));
   await Bun.write(join(temporaryDirectory, 'plain.csv.gz'), source);
-  await Bun.write(join(temporaryDirectory, 'plain.tsv'), source);
-  await Bun.write(
-    join(temporaryDirectory, 'input.zip'),
-    createZip([
-      { data: Buffer.from('ignored'), method: 0, name: 'README.txt' },
-      { data: source, dataDescriptor: true, method: 8, name: 'nested/input.tsv' },
-    ]),
-  );
-  await Bun.write(
-    join(temporaryDirectory, 'stored.zip'),
-    createZip([{ data: source, method: 0, name: 'input.tsv' }]),
-  );
-  await Bun.write(
-    join(temporaryDirectory, 'single-file.zip'),
-    createZip([
-      { data: Buffer.alloc(0), method: 0, name: 'nested/' },
-      { data: source, method: 8, name: 'nested/input.tsv' },
-    ]),
-  );
-  await Bun.write(join(temporaryDirectory, 'empty.zip'), createZip([]));
   await Bun.write(join(temporaryDirectory, 'metadata-only.zip'), createZip(metadataEntries));
   await Bun.write(
     join(temporaryDirectory, 'with-metadata.zip'),
@@ -203,18 +184,17 @@ describe('compressed CSV file streams', () => {
   test('compressed signatures take precedence over text MIME types with tiny reads', async () => {
     const path = join(temporaryDirectory, 'signature.csv');
     for (const format of ['gzip', 'zstd', 'deflate'] as const) {
-      await Bun.write(path, compress(source, format));
+      await Bun.write(path, Bun.file(compressedPath(format)));
       expect((await Array.fromAsync(csv.rows(path, { delimiter: ';', chunkSize: 1 }))).flat()).toEqual(expectedRows);
     }
-    await Bun.write(path, compress(source, 'gzip').subarray(0, 8));
+    await Bun.write(path, Bun.file(join(temporaryDirectory, 'corrupt.csv.gz')));
     expect((await rejectedError(csv.count(path))).message).not.toBe('');
     await Bun.write(path, createZip([{ data: source, name: 'input.csv', method: 0 }]));
     expect(await csv.count(path, { chunkSize: 1, delimiter: ';' })).toBe(4);
   });
 
   test('auto-detects ZIP files and selects the only data entry', async () => {
-    for (const name of ['stored.zip', 'single-file.zip', 'with-metadata.zip']) {
-      const path = join(temporaryDirectory, name);
+    for (const path of [storedZipPath, singleFileZipPath, join(temporaryDirectory, 'with-metadata.zip')]) {
       expect(await csv.count(path, { chunkSize: 1, delimiter: 'auto' })).toBe(4);
       expect(await countCsvFile(path, { chunkSize: 1, compression: 'auto', delimiter: ';' })).toBe(4);
       const rows = await Array.fromAsync(csv.rows(path, { chunkSize: 1, delimiter: ';', encoding: 'latin1' }));
@@ -226,8 +206,8 @@ describe('compressed CSV file streams', () => {
   });
 
   test('auto-detected ZIP input requires exactly one data entry', async () => {
-    for (const name of ['input.zip', 'empty.zip', 'metadata-only.zip']) {
-      const error = await rejectedError(csv.count(join(temporaryDirectory, name)));
+    for (const path of [deflatedZipPath, emptyZipPath, join(temporaryDirectory, 'metadata-only.zip')]) {
+      const error = await rejectedError(csv.count(path));
       expect(error.message).toContain('entry \'*\' requires exactly one file');
     }
   });
@@ -359,7 +339,7 @@ describe('compressed CSV file streams', () => {
     const compression = { entry: 'nested/input.tsv', format: 'zip' } as const;
     const rows: string[][] = [];
     for await (
-      const batch of csv.rows(join(temporaryDirectory, 'input.zip'), {
+      const batch of csv.rows(deflatedZipPath, {
         chunkSize: 5,
         compression,
         delimiter: 'auto',
@@ -370,7 +350,7 @@ describe('compressed CSV file streams', () => {
 
     expect(rows).toEqual(expectedRows);
     expect(
-      await csv.count(join(temporaryDirectory, 'input.zip'), {
+      await csv.count(deflatedZipPath, {
         chunkSize: 7,
         compression,
         delimiter: ';',
@@ -549,8 +529,8 @@ describe('compressed CSV file streams', () => {
   test('captures nested ZIP settings before iteration without freezing the caller', async () => {
     const compression = { entry: 'nested/input.tsv', format: 'zip' as const, maxDecompressedBytes: source.byteLength };
     const options = { chunkSize: 1, compression, delimiter: ';' };
-    const stream = csv.rows(join(temporaryDirectory, 'input.zip'), options);
-    const count = csv.count(join(temporaryDirectory, 'input.zip'), options);
+    const stream = csv.rows(deflatedZipPath, options);
+    const count = csv.count(deflatedZipPath, options);
     expect(options.compression).toBe(compression);
     expect(Object.isFrozen(compression)).toBe(false);
     compression.entry = 'README.txt';
@@ -567,7 +547,7 @@ describe('compressed CSV file streams', () => {
 
   test('streams a stored ZIP entry', async () => {
     expect(
-      await csv.count(join(temporaryDirectory, 'stored.zip'), {
+      await csv.count(storedZipPath, {
         chunkSize: 3,
         compression: { entry: 'input.tsv', format: 'zip' },
         delimiter: ';',
@@ -577,7 +557,7 @@ describe('compressed CSV file streams', () => {
 
   test('selects the only file in a ZIP when entry is \'*\'', async () => {
     expect(
-      await csv.count(join(temporaryDirectory, 'single-file.zip'), {
+      await csv.count(singleFileZipPath, {
         chunkSize: 3,
         compression: { entry: '*', format: 'zip' },
         delimiter: ';',
@@ -646,10 +626,10 @@ describe('compressed CSV file streams', () => {
       delimiter: ';' as const,
     };
 
-    expect((await rejectedError(csv.count(join(temporaryDirectory, 'input.zip'), options))).message).toContain(
+    expect((await rejectedError(csv.count(deflatedZipPath, options))).message).toContain(
       'entry \'*\' requires exactly one file',
     );
-    expect((await rejectedError(csv.count(join(temporaryDirectory, 'empty.zip'), options))).message).toContain(
+    expect((await rejectedError(csv.count(emptyZipPath, options))).message).toContain(
       'entry \'*\' requires exactly one file',
     );
     expect((await rejectedError(csv.count(join(temporaryDirectory, 'metadata-only.zip'), options))).message).toContain(
@@ -664,7 +644,7 @@ describe('compressed CSV file streams', () => {
     });
 
     expect(
-      (await rejectedError(csv.count(join(temporaryDirectory, 'input.zip'), options('missing.tsv')))).message,
+      (await rejectedError(csv.count(deflatedZipPath, options('missing.tsv')))).message,
     ).toContain('requested ZIP entry was not found');
     expect(
       (await rejectedError(csv.count(join(temporaryDirectory, 'corrupt.zip'), options()))).message,
@@ -681,7 +661,7 @@ describe('compressed CSV file streams', () => {
     expect(
       (
         await rejectedError(
-          csv.count(join(temporaryDirectory, 'stored.zip'), {
+          csv.count(storedZipPath, {
             compression: { entry: 'input.tsv', format: 'zip', maxDecompressedBytes: source.byteLength - 1 },
             delimiter: ';',
           }),
@@ -725,22 +705,7 @@ function compressedPath(format: Bun.CompressionFormat): string {
     'gzip': 'gz',
     'zstd': 'zst',
   } satisfies Record<Bun.CompressionFormat, string>;
-  return join(temporaryDirectory, `input.tsv.${extensionByFormat[format]}`);
-}
-
-function compress(input: Uint8Array<ArrayBuffer>, format: Bun.CompressionFormat): Uint8Array {
-  switch (format) {
-    case 'brotli':
-      return brotliCompressSync(input);
-    case 'deflate':
-      return deflateSync(input);
-    case 'deflate-raw':
-      return deflateRawSync(input);
-    case 'gzip':
-      return Bun.gzipSync(input);
-    case 'zstd':
-      return Bun.zstdCompressSync(input);
-  }
+  return csvFixturePath(`compression/input.tsv.${extensionByFormat[format]}`);
 }
 
 async function rejectedError(promise: Promise<unknown>): Promise<Error> {

@@ -18,6 +18,7 @@ import {
   parseCsvFile,
   parseCsvFileProjected,
 } from '../src/index.ts';
+import { csvFixturePath } from './fixtures.ts';
 
 const tabSource = Buffer.from('id\tname\tstate\n1\t"Ana, Maria"\tbr\n2\t"Bia\nSilva"\tus\n');
 const tabRows = [
@@ -43,7 +44,6 @@ beforeAll(async () => {
     Bun.write(join(temporaryDirectory, 'tie.csv'), 'left,right;value\n1,2;3\n'),
     Bun.write(join(temporaryDirectory, 'tie.txt'), 'left,right;value\n1,2;3\n'),
     Bun.write(join(temporaryDirectory, 'single-column.txt'), 'alpha\nbeta\n'),
-    Bun.write(join(temporaryDirectory, 'empty.csv'), ''),
     Bun.write(
       join(temporaryDirectory, 'large.tsv'),
       `id\tvalue\n${Array.from({ length: 10_000 }, (_, index) => `${String(index)}\tvalue-${String(index)}\n`).join('')}`,
@@ -178,8 +178,7 @@ describe('automatic delimiter detection', () => {
   });
 
   test('rejects a stable filename hint that conflicts with quoted fields', async () => {
-    const path = join(temporaryDirectory, 'conflicting-hint.csv');
-    await Bun.write(path, 'a:"x,b\ny":z,c\n');
+    const path = csvFixturePath('detection/conflicting-hint.csv');
     for (const encoding of ['auto', 'utf8'] as const) {
       const error = await rejectedError(csv.rows(path, { encoding, delimiter: 'auto' }).next());
       expect(error.message).toContain('ambiguous between ",", ":"');
@@ -194,7 +193,7 @@ describe('automatic delimiter detection', () => {
     expect(
       (await rejectedError(csv.count(join(temporaryDirectory, 'single-column.txt'), { delimiter: 'auto' }))).message,
     ).toContain('no supported delimiter has a stable positive count');
-    expect((await rejectedError(csv.count(join(temporaryDirectory, 'empty.csv'), { delimiter: 'auto' }))).message)
+    expect((await rejectedError(csv.count(csvFixturePath('empty.csv'), { delimiter: 'auto' }))).message)
       .toContain('contains no complete non-empty row');
   });
 

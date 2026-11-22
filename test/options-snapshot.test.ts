@@ -1,16 +1,8 @@
 import {
-  afterAll,
-  beforeAll,
   describe,
   expect,
   test,
 } from 'bun:test';
-import {
-  mkdtemp,
-  rm,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import {
   countCsvFile,
   csv,
@@ -18,26 +10,19 @@ import {
   parseCsvFile,
   parseCsvFileProjected,
 } from '../src/index.ts';
+import {
+  csvFixturePath,
+  readCsvFixture,
+} from './fixtures.ts';
 
-let directory = '';
-let path = '';
-const source = 'id;name;state\n1;"Ana\nMaria";SP\n2;Bia;RJ\n3;Caio;SP';
+const fixture = 'api/options-snapshot.csv';
+const path = csvFixturePath(fixture);
 const expectedRows = [
   ['id', 'name', 'state'],
   ['1', 'Ana\nMaria', 'SP'],
   ['2', 'Bia', 'RJ'],
   ['3', 'Caio', 'SP'],
 ];
-
-beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'csv-options-snapshot-'));
-  path = join(directory, 'input.csv');
-  await Bun.write(path, source);
-});
-
-afterAll(async () => {
-  await rm(directory, { recursive: true, force: true });
-});
 
 describe('operation options snapshots', () => {
   test('rejects an unsupported projection before reading or returning fields', () => {
@@ -89,7 +74,7 @@ describe('operation options snapshots', () => {
       options.columns = [];
     }
     expect(rows).toEqual([['Ana\nMaria'], ['Caio']]);
-    expect(await csv.parse(Buffer.from(source), { columns: [0], delimiter: ';', where })).toEqual([['1'], ['3']]);
+    expect(await csv.parse(readCsvFixture(fixture), { columns: [0], delimiter: ';', where })).toEqual([['1'], ['3']]);
   });
 
   test('captures expected headers for delayed rows and pending counts', async () => {

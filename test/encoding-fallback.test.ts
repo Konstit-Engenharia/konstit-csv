@@ -1,16 +1,8 @@
 import {
-  afterAll,
-  beforeAll,
   expect,
   test,
 } from 'bun:test';
 import { rejects } from 'node:assert/strict';
-import {
-  mkdtemp,
-  rm,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import {
   countCsvFile,
   csv,
@@ -19,49 +11,43 @@ import {
   parseCsvFile,
   parseCsvFileProjected,
 } from '../src/index.ts';
+import {
+  csvFixturePath,
+  readCsvFixture,
+} from './fixtures.ts';
 
 const inputs = [
   {
     encoding: 'windows-1252',
-    bytes: Buffer.from('id;name\n1;\x80\n2;\x93quoted\x94', 'latin1'),
     names: ['€', '“quoted”'],
   },
   {
     encoding: 'utf-16le',
     // The BOM, surrogate pair, and quoted newline cross one-byte reads.
     // The low byte of 主 is 0x3b, which would resemble a semicolon in a raw-byte probe.
-    bytes: Buffer.from('\uFEFFid;name\n1;"東京;😀\n"\n2;漢主', 'utf16le'),
     names: ['東京;😀\n', '漢主'],
   },
   {
     encoding: 'shift_jis',
-    bytes: Buffer.from('id;name\n1;\x82\xa0\n2;\x93\xfa\x96\x7b', 'latin1'),
     names: ['あ', '日本'],
   },
   {
     encoding: 'cp949',
     // 0x81 0x41 uses the extended Korean code page.
-    bytes: Buffer.from('id;name\n1;\x81\x41\n2;\xb0\xa1', 'latin1'),
     names: ['갂', '가'],
   },
 ] as const;
-
-let directory: string;
-beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'csv-encoding-'));
-});
-afterAll(async () => {
-  await rm(directory, { recursive: true, force: true });
-});
 
 async function collectRows(batches: AsyncIterable<CsvRow[]>): Promise<CsvRow[]> {
   return (await Array.fromAsync(batches)).flat();
 }
 
-for (const { encoding, bytes, names } of inputs) {
+for (const { encoding, names } of inputs) {
+  const fixture = `encoding/${encoding}.csv`;
   const rows = [['id', 'name'], ['1', names[0]], ['2', names[1]]];
 
   test(`${encoding} buffer APIs honor the byte range of a view`, async () => {
+    const bytes = readCsvFixture(fixture);
     const padded = Buffer.concat([Buffer.from('bad prefix'), bytes, Buffer.from('bad suffix')]);
     const view = new DataView(padded.buffer, padded.byteOffset + 'bad prefix'.length, bytes.length);
     const options = { delimiter: ';', encoding };
@@ -70,8 +56,7 @@ for (const { encoding, bytes, names } of inputs) {
   });
 
   test(`${encoding} file APIs parse one-byte reads and filter decoded fields`, async () => {
-    const path = join(directory, `${encoding}.csv`);
-    await Bun.write(path, bytes);
+    const path = csvFixturePath(fixture);
     const options = { chunkSize: 1, delimiter: 'auto', encoding } as const;
     expect(await collectRows(csv.rows(path, options))).toEqual(rows);
     expect(await collectRows(parseCsvFile(path, options))).toEqual(rows);
@@ -83,8 +68,7 @@ for (const { encoding, bytes, names } of inputs) {
     expect(await csv.count(path, { ...options, where: csv.column(1).equals(names[0]) })).toBe(1);
     expect(await countCsvFile(path, options)).toBe(3);
 
-    const gzip = `${path}.gz`;
-    await Bun.write(gzip, Bun.gzipSync(bytes));
+    const gzip = csvFixturePath(`${fixture}.gz`);
     expect(await collectRows(csv.rows(gzip, { ...options, compression: 'gzip' }))).toEqual(rows);
   });
 }
@@ -97,19 +81,17 @@ test('CP949 alias accepts mixed-case labels', () => {
 });
 
 test('flushes an incomplete UTF-16LE code unit at end of input', async () => {
-  const bytes = Uint8Array.of(0x61, 0, 0x2c, 0, 0x62);
-  const path = join(directory, 'truncated.csv');
-  await Bun.write(path, bytes);
+  const fixture = 'encoding/truncated-utf-16le.csv';
   const options = { encoding: 'utf-16le', chunkSize: 1 } as const;
-  expect(await csv.parse(bytes, options)).toEqual([['a', '�']]);
-  expect(await collectRows(csv.rows(path, options))).toEqual([['a', '�']]);
+  expect(await csv.parse(readCsvFixture(fixture), options)).toEqual([['a', '�']]);
+  expect(await collectRows(csv.rows(csvFixturePath(fixture), options))).toEqual([['a', '�']]);
 });
 
 test('transcoded inputs require an ASCII delimiter and cannot be sharded', async () => {
   const options = { encoding: 'utf-16le', delimiter: 'é' } as const;
-  const path = join(directory, 'delimiters.csv');
-  const bytes = Buffer.from('aéb', 'utf16le');
-  await Bun.write(path, bytes);
+  const fixture = 'encoding/non-ascii-delimiter-utf-16le.csv';
+  const path = csvFixturePath(fixture);
+  const bytes = readCsvFixture(fixture);
   expect(() => parseCsvBuffer(bytes, options)).toThrow('ASCII delimiter');
   await rejects(csv.parse(bytes, options), /ASCII delimiter/);
   await rejects(collectRows(csv.rows(path, options)), /ASCII delimiter/);

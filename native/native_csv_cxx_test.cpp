@@ -2,8 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <string>
@@ -339,19 +340,12 @@ TEST_CASE("native C ABI count falls back for quote and CR state carried across c
 }
 
 TEST_CASE("native C ABI finds csv-safe split offsets") {
-  const std::string path = "/tmp/csv-native-split-offsets.csv";
-  {
-    std::FILE* file = std::fopen(path.c_str(), "wb");
-    REQUIRE(file != nullptr);
-    static constexpr char content[] = "id;name;notes\n"
-                                      "1;ana;\"um;dois\"\n"
-                                      "2;bob;\"linha\ninterna\"\n"
-                                      "3;cai;ok\n"
-                                      "4;dio;fim\n";
-    const size_t written = std::fwrite(content, 1, sizeof(content) - 1, file);
-    REQUIRE(written == sizeof(content) - 1);
-    REQUIRE(std::fclose(file) == 0);
-  }
+  const auto path =
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "corpus/native/safe-split-multiline.csv";
+  std::ifstream file(path, std::ios::binary);
+  REQUIRE(file.is_open());
+  const std::string bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  REQUIRE(!file.bad());
 
   void* batch = csv_parser_find_split_offsets(path.c_str(), 3, ';');
   REQUIRE(batch != nullptr);
@@ -361,20 +355,6 @@ TEST_CASE("native C ABI finds csv-safe split offsets") {
   const uint64_t* offsets = csv_split_offsets_batch_ptr(batch);
   REQUIRE(offsets != nullptr);
   REQUIRE(offsets[0] == 0);
-
-  std::string bytes;
-  {
-    std::FILE* file = std::fopen(path.c_str(), "rb");
-    REQUIRE(file != nullptr);
-    REQUIRE(std::fseek(file, 0, SEEK_END) == 0);
-    const int64_t end = std::ftell(file);
-    REQUIRE(end >= 0);
-    REQUIRE(std::fseek(file, 0, SEEK_SET) == 0);
-    bytes.resize(static_cast<size_t>(end));
-    const size_t read = std::fread(bytes.data(), 1, bytes.size(), file);
-    REQUIRE(read == bytes.size());
-    REQUIRE(std::fclose(file) == 0);
-  }
 
   for (uint64_t index = 1; index < count; ++index) {
     REQUIRE(offsets[index] >= offsets[index - 1]);
@@ -387,7 +367,6 @@ TEST_CASE("native C ABI finds csv-safe split offsets") {
 
   REQUIRE(offsets[count - 1] == bytes.size());
   csv_split_offsets_batch_destroy(batch);
-  REQUIRE(std::remove(path.c_str()) == 0);
 }
 
 TEST_CASE("native C ABI decodes latin1 batches to utf8") {

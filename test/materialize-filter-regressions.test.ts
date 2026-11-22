@@ -1,21 +1,13 @@
 import {
-  afterAll,
-  beforeAll,
   describe,
   expect,
   test,
 } from 'bun:test';
-import iconv from 'iconv-lite';
-import {
-  mkdtemp,
-  rm,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import {
   csv,
   parseCsvBuffer,
 } from '../src/index.ts';
+import { csvFixturePath } from './fixtures.ts';
 
 const sourceRows: readonly (readonly string[])[] = [
   ['1', 'Ana', 'SP', 'OK', 'plain'],
@@ -50,22 +42,8 @@ const EXPECTED_FILTERED_REORDERED_ROWS: string[][] = [
 ];
 const EXPECTED_ALL_ROWS = sourceRows.map((row) => REORDERED_COLUMNS.map((column) => row[column] ?? ''));
 
-let temporaryDirectory = '';
-let utf8Path = '';
-let latin1Path = '';
-
-beforeAll(async () => {
-  temporaryDirectory = await mkdtemp(join(tmpdir(), 'csv-materialization-regression-'));
-  utf8Path = join(temporaryDirectory, 'input-utf8.csv');
-  latin1Path = join(temporaryDirectory, 'input-latin1.csv');
-  const input = csvText(sourceRows);
-  await Bun.write(utf8Path, Buffer.from(input, 'utf8'));
-  await Bun.write(latin1Path, iconv.encode(input, 'latin1'));
-});
-
-afterAll(async () => {
-  await rm(temporaryDirectory, { force: true, recursive: true });
-});
+const utf8Path = csvFixturePath('api/materialization-ragged-utf8.csv');
+const latin1Path = csvFixturePath('api/materialization-ragged-latin1.csv');
 
 describe('filtered row materialization regressions', () => {
   test('matches the reference for nested filters, encodings, and every small chunk split', async () => {
@@ -173,11 +151,3 @@ describe('filtered row materialization regressions', () => {
     expect(() => parseCsvBuffer(input, { delimiter: ';', columns: [2, 2] })).toThrow('selected column repeated: 2');
   });
 });
-
-function csvText(rows: readonly (readonly string[])[]): string {
-  return rows.map((row) => row.map(quoteField).join(';')).join('\r\n');
-}
-
-function quoteField(value: string): string {
-  return /[;"\r\n]/u.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
-}

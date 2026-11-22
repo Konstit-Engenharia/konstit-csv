@@ -1,0 +1,10 @@
+1;Ana;SP;OK;plain
+2;João;RJ;EX;"line
+break"
+3;Bia;MG;OK;São
+4;Caio;SP;OK;"quote ""x"""
+5;Duda;RJ;OK
+6;Érico;SP
+7;Lia;RJ;EX;"escaped ""quote"""
+8;NoState
+9;Nina;SP;OK;

@@ -6,7 +6,6 @@ import {
   spyOn,
   test,
 } from 'bun:test';
-import iconv from 'iconv-lite';
 import {
   mkdtemp,
   rm,
@@ -18,36 +17,17 @@ import { csvFixturePath } from './fixtures.ts';
 import { createZip } from './zip-fixture.ts';
 
 const cliPath = join(import.meta.dir, '..', 'src', 'cli.ts');
+const gzipPath = csvFixturePath('cli/input.csv.gz');
+const zipPath = csvFixturePath('cli/input.zip');
+const highRatioZipPath = csvFixturePath('cli/high-ratio.zip');
+const equalsPath = csvFixturePath('cli/equals.csv');
+const windows1252Path = csvFixturePath('cli/windows-1252.csv');
+const quotedPath = csvFixturePath('cli/quoted.csv');
+const strictPrefixPath = csvFixturePath('cli/strict-prefix.csv');
 let temporaryDirectory: string;
 
 beforeAll(async () => {
   temporaryDirectory = await mkdtemp(join(tmpdir(), 'csv-cli-'));
-  await Bun.write(
-    join(temporaryDirectory, 'input.csv.gz'),
-    Bun.gzipSync(Buffer.from('id;name\n1;Ada\n2;Bob\n')),
-  );
-  await Bun.write(
-    join(temporaryDirectory, 'input.zip'),
-    createZip([{ data: Buffer.from('id;name\n1;Ada\n2;Bob\n'), method: 8, name: 'nested/input.csv' }]),
-  );
-  await Bun.write(
-    join(temporaryDirectory, 'high-ratio.zip'),
-    createZip([{ data: Buffer.from('a;b\n'.repeat(4_096)), method: 8, name: 'input.csv' }]),
-  );
-  await Bun.write(join(temporaryDirectory, 'equals.csv'), 'id,value\n1,a=b\n2,other\n');
-  await Bun.write(
-    join(temporaryDirectory, 'windows-1252.csv'),
-    Uint8Array.from(iconv.encode('id;name\n1;€\n2;“quoted”\n', 'windows-1252')),
-  );
-  await Bun.write(join(temporaryDirectory, 'empty.csv'), '');
-  await Bun.write(
-    join(temporaryDirectory, 'quoted.csv'),
-    'id;text;note\n1;"a,b";"say ""hi"""\n2;"multi\nline";\n3;plain;done\n',
-  );
-  await Bun.write(
-    join(temporaryDirectory, 'strict-prefix.csv'),
-    'id,name\n1,A"da\n',
-  );
   await Bun.write(
     join(temporaryDirectory, 'large.csv'),
     `id,value\n${Array.from({ length: 10_000 }, (_, index) => `${String(index)},value-${String(index)}\n`).join('')}`,
@@ -77,7 +57,7 @@ describe('csv CLI', () => {
     using write = spyOn(Bun, 'write');
     write.mockResolvedValue(0);
     try {
-      Bun.argv.splice(2, originalArgs.length, 'lines', join(temporaryDirectory, 'equals.csv'), '--limit', '1');
+      Bun.argv.splice(2, originalArgs.length, 'lines', equalsPath, '--limit', '1');
       process.exitCode = 42;
       await import('../src/cli.ts');
       expect(process.exitCode).toBe(0);
@@ -260,14 +240,13 @@ describe('csv CLI', () => {
   });
 
   test('detects the encoding with a fixed delimiter and detects both for filtered counts', async () => {
-    const path = join(temporaryDirectory, 'windows-1252.csv');
-    const lines = await runCli('lines', path, '--encoding', 'auto', '--delimiter', ';', '--json');
+    const lines = await runCli('lines', windows1252Path, '--encoding', 'auto', '--delimiter', ';', '--json');
     expect(lines.exitCode).toBe(0);
     expect(lines.stdout.toString()).toBe('["id","name"]\n["1","€"]\n["2","“quoted”"]\n');
-    const count = await runCli('count', path, '--where-eq', '1=€');
+    const count = await runCli('count', windows1252Path, '--where-eq', '1=€');
     expect(count.exitCode).toBe(0);
     expect(count.stdout.toString()).toBe('1\n');
-    expect((await runCli('lines', path, '--json')).stdout.toString()).toBe(lines.stdout.toString());
+    expect((await runCli('lines', windows1252Path, '--json')).stdout.toString()).toBe(lines.stdout.toString());
   });
 
   test('probe reports the compressed size and the format of quoted UTF-16 records', async () => {
@@ -335,8 +314,7 @@ describe('csv CLI', () => {
   });
 
   test('probe rejects delimiter evidence that conflicts with a stable filename hint', async () => {
-    const path = join(temporaryDirectory, 'conflicting-hint.csv');
-    await Bun.write(path, 'a:"x,b\ny":z,c\n');
+    const path = csvFixturePath('detection/conflicting-hint.csv');
     expectCommandError(await runCli('probe', path, '--json'), 'delimiter auto-detection is ambiguous between ",", ":"');
     const explicit = await runCli('probe', path, '--json', '--delimiter', ':');
     expect(explicit.exitCode).toBe(0);
@@ -352,7 +330,7 @@ describe('csv CLI', () => {
   });
 
   test('probe uses the only ZIP entry or the named entry in a multi-file archive', async () => {
-    const single = await runCli('probe', join(temporaryDirectory, 'input.zip'));
+    const single = await runCli('probe', zipPath);
     expect(single.exitCode).toBe(0);
     expect(single.stdout.toString()).toContain('Delimiter: ";"\nLine endings: LF\nCompression: zip\nFirst record columns: 2');
     expect(single.stdout.toString()).toContain('ZIP archive entries:\n  nested/\n    input.csv');
@@ -790,9 +768,8 @@ describe('csv CLI', () => {
     expect(plain.exitCode).toBe(0);
     expect(JSON.parse(plain.stdout.toString())).toMatchObject({ compression: 'none', compressionSource: 'explicit', sampledRecords: 2 });
 
-    const archive = join(temporaryDirectory, 'input.zip');
     for (const entry of [[], ['--zip-entry', 'nested/input.csv']]) {
-      const zip = await runCli('probe', archive, '--compression', 'zip', '--json', ...entry);
+      const zip = await runCli('probe', zipPath, '--compression', 'zip', '--json', ...entry);
       expect(zip.exitCode).toBe(0);
       expect(JSON.parse(zip.stdout.toString())).toMatchObject({
         compression: 'zip',
@@ -800,7 +777,7 @@ describe('csv CLI', () => {
         zipEntry: 'nested/input.csv',
       });
     }
-    expectCommandError(await runCli('probe', archive, '--compression', 'none', '--zip-entry', '*'), '--zip-entry requires a ZIP archive');
+    expectCommandError(await runCli('probe', zipPath, '--compression', 'none', '--zip-entry', '*'), '--zip-entry requires a ZIP archive');
     expectUsageError(await runCli('probe', path, '--compression', 'invalid'), 'invalid value', 'probe');
   });
 
@@ -909,7 +886,7 @@ describe('csv CLI', () => {
   });
 
   test('detects the encoding and delimiter with a strict line limit', async () => {
-    const result = await runCli('lines', join(temporaryDirectory, 'windows-1252.csv'), '--strict', '--skip-rows', '1', '--limit', '1');
+    const result = await runCli('lines', windows1252Path, '--strict', '--skip-rows', '1', '--limit', '1');
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('1,€\n');
   });
@@ -917,7 +894,7 @@ describe('csv CLI', () => {
   test('supports compression options', async () => {
     const result = await runCli(
       'count',
-      join(temporaryDirectory, 'input.csv.gz'),
+      gzipPath,
       '--chunk-size',
       '2',
       '--compression',
@@ -932,10 +909,10 @@ describe('csv CLI', () => {
   });
 
   test('defaults to auto compression for compressed and plain paths, with an explicit raw mode', async () => {
-    const gzip = await runCli('lines', join(temporaryDirectory, 'input.csv.gz'), '--limit', '1');
+    const gzip = await runCli('lines', gzipPath, '--limit', '1');
     expect(gzip.exitCode).toBe(0);
     expect(gzip.stdout.toString()).toBe('id,name\n');
-    const plain = await runCli('count', join(temporaryDirectory, 'equals.csv'), '--compression', 'auto');
+    const plain = await runCli('count', equalsPath, '--compression', 'auto');
     expect(plain.exitCode).toBe(0);
     expect(plain.stdout.toString()).toBe('3\n');
     const unknown = join(temporaryDirectory, 'records');
@@ -954,7 +931,7 @@ describe('csv CLI', () => {
   test('supports ZIP entry and safety options', async () => {
     const result = await runCli(
       'count',
-      join(temporaryDirectory, 'input.zip'),
+      zipPath,
       '--compression',
       'zip',
       '--zip-entry',
@@ -1013,7 +990,7 @@ describe('csv CLI', () => {
   test('forwards the ZIP decompressed byte limit', async () => {
     const result = await runCli(
       'count',
-      join(temporaryDirectory, 'input.zip'),
+      zipPath,
       '--compression',
       'zip',
       '--zip-entry',
@@ -1028,7 +1005,7 @@ describe('csv CLI', () => {
   test('forwards the ZIP compression ratio limit', async () => {
     const result = await runCli(
       'count',
-      join(temporaryDirectory, 'high-ratio.zip'),
+      highRatioZipPath,
       '--compression',
       'zip',
       '--zip-entry',
@@ -1043,7 +1020,7 @@ describe('csv CLI', () => {
   test('applies decimal and binary size limits to the actual decompressed ZIP bytes', async () => {
     const args = [
       'count',
-      join(temporaryDirectory, 'high-ratio.zip'),
+      highRatioZipPath,
       '--compression',
       'zip',
       '--zip-entry',
@@ -1084,7 +1061,7 @@ describe('csv CLI', () => {
   test('decodes a Bun encoding for lines output', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'windows-1252.csv'),
+      windows1252Path,
       '--delimiter',
       ';',
       '--encoding',
@@ -1105,7 +1082,7 @@ describe('csv CLI', () => {
     ['iso88591', '\u0080'],
     ['ISO-8859-1', '\u0080'],
   ])('decodes byte 0x80 with encoding label "%s"', async (label, character) => {
-    const result = await runCli('lines', join(temporaryDirectory, 'windows-1252.csv'), '--encoding', label);
+    const result = await runCli('lines', windows1252Path, '--encoding', label);
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toContain(`1,${character}\n`);
   });
@@ -1188,7 +1165,7 @@ describe('csv CLI', () => {
   });
 
   test('reports a missing required header', async () => {
-    const result = await runCli('count', join(temporaryDirectory, 'empty.csv'), '--strict', '--require-header', '--delimiter', ',');
+    const result = await runCli('count', csvFixturePath('empty.csv'), '--strict', '--require-header', '--delimiter', ',');
 
     expectCommandError(result, 'strict CSV schema error: missing header row');
   });
@@ -1401,7 +1378,7 @@ describe('csv CLI', () => {
   }
 
   test('allows equals signs in friendly filter values', async () => {
-    const result = await runCli('count', join(temporaryDirectory, 'equals.csv'), '--where-eq', '1=a=b');
+    const result = await runCli('count', equalsPath, '--where-eq', '1=a=b');
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('1\n');
@@ -1409,7 +1386,7 @@ describe('csv CLI', () => {
   });
 
   test('matches an empty friendly filter value', async () => {
-    const result = await runCli('count', join(temporaryDirectory, 'quoted.csv'), '--delimiter', ';', '--where-eq', '2=');
+    const result = await runCli('count', quotedPath, '--delimiter', ';', '--where-eq', '2=');
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('1\n');
   });
@@ -1453,7 +1430,7 @@ describe('csv CLI', () => {
   test('escapes quoted multiline fields in JSON output', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'quoted.csv'),
+      quotedPath,
       '--delimiter',
       ';',
       '--json',
@@ -1609,7 +1586,7 @@ describe('csv CLI', () => {
   test('quotes fields for the output delimiter', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'quoted.csv'),
+      quotedPath,
       '--delimiter',
       ';',
       '--output-delimiter',
@@ -1626,7 +1603,7 @@ describe('csv CLI', () => {
   test('uses the selected output delimiter', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'quoted.csv'),
+      quotedPath,
       '--delimiter',
       ';',
       '--output-delimiter',
@@ -1662,7 +1639,7 @@ describe('csv CLI', () => {
   test('supports compressed lines input', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'input.csv.gz'),
+      gzipPath,
       '--compression',
       'auto',
       '--delimiter',
@@ -1677,7 +1654,7 @@ describe('csv CLI', () => {
   });
 
   test('an empty file needs an explicit input delimiter and emits no bytes', async () => {
-    const path = join(temporaryDirectory, 'empty.csv');
+    const path = csvFixturePath('empty.csv');
     expectCommandError(await runCli('lines', path), 'specify delimiter explicitly');
     const result = await runCli('lines', path, '--delimiter', ',');
 
@@ -1723,11 +1700,10 @@ describe('csv CLI', () => {
   });
 
   test('skips a multiline record as one record across chunks', async () => {
-    const path = join(temporaryDirectory, 'quoted.csv');
-    const lines = await runCli('lines', path, '--skip-rows', '3', '--chunk-size', '1');
+    const lines = await runCli('lines', quotedPath, '--skip-rows', '3', '--chunk-size', '1');
     expect(lines.exitCode).toBe(0);
     expect(lines.stdout.toString()).toBe('3,plain,done\n');
-    const count = await runCli('count', path, '--skip-rows', '99');
+    const count = await runCli('count', quotedPath, '--skip-rows', '99');
     expect(count.exitCode).toBe(0);
     expect(count.stdout.toString()).toBe('0\n');
   });
@@ -1750,7 +1726,7 @@ describe('csv CLI', () => {
   test('counts a quoted multiline record as one output record', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'quoted.csv'),
+      quotedPath,
       '--delimiter',
       ';',
       '--limit',
@@ -1765,7 +1741,7 @@ describe('csv CLI', () => {
   test('does not validate input after the requested line', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'strict-prefix.csv'),
+      strictPrefixPath,
       '--strict',
       '--limit',
       '1',
@@ -1779,7 +1755,7 @@ describe('csv CLI', () => {
   test('keeps records streamed before a later input error', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'strict-prefix.csv'),
+      strictPrefixPath,
       '--strict',
       '--chunk-size',
       '8',
@@ -1793,7 +1769,7 @@ describe('csv CLI', () => {
   test('applies a strict line limit to compressed input', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'input.csv.gz'),
+      gzipPath,
       '--strict',
       '--limit',
       '1',
@@ -2027,7 +2003,7 @@ describe('csv CLI', () => {
   test('strict parsing stops inside a chunk at the requested record', async () => {
     const result = await runCli(
       'lines',
-      join(temporaryDirectory, 'strict-prefix.csv'),
+      strictPrefixPath,
       '--strict',
       '--limit',
       '1',

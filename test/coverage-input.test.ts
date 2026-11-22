@@ -7,6 +7,7 @@ import {
   mkdtemp,
   rm,
 } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import {
@@ -47,6 +48,7 @@ import {
 import { requireBunRuntime } from '../src/runtime.ts';
 import type { CsvNativeFilterProgramEntry } from '../src/types.ts';
 import { readZipEntryChunks } from '../src/zip-entry.ts';
+import { csvFixturePath } from './fixtures.ts';
 import { createZip } from './zip-fixture.ts';
 
 async function consume(chunks: AsyncIterable<unknown>): Promise<void> {
@@ -157,14 +159,12 @@ describe('coverage input boundaries', () => {
   });
 
   test('file input lifecycle, parsing, compression and zip errors', async () => {
-    const dir = await mkdtemp('/tmp/csv-coverage-');
+    const dir = await mkdtemp(join(tmpdir(), 'csv-coverage-'));
     try {
-      const path = join(dir, 'x.csv');
-      await Bun.write(path, 'a,b\n1,2\n');
+      const path = csvFixturePath('native/unquoted-comma-two-rows.csv');
       const noNewline = join(dir, 'no-newline.csv');
       await Bun.write(noNewline, 'a,b\n1,2');
-      const empty = join(dir, 'empty.csv');
-      await Bun.write(empty, '');
+      const empty = csvFixturePath('empty.csv');
       await Bun.write(join(dir, 'quoted.psv'), '"a""b"|c\r\n1|2\r\n');
       const psvInput = await prepareCsvFileInput(join(dir, 'quoted.psv'), { chunkSize: 64, delimiter: 'auto' });
       expect(psvInput.delimiter).toBe('|');
