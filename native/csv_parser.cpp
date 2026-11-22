@@ -699,9 +699,7 @@ public:
   }
 
   void enable_transformed_quoted_spans() {
-    if (prepared_quoted_records_ && transform_matched_rows_ && filters_.empty()) {
-      transforms_.prepare_ascii_cleanup();
-    }
+    transformed_quoted_spans_ = prepared_quoted_records_ && transform_matched_rows_ && filters_.empty();
   }
 
   // Strict schema validation reads the original batch before the caller requests its transformed copy.
@@ -769,6 +767,8 @@ public:
     prepared_configuration_ = true;
     prepared_direct_projection_ = direct_projection_;
     prepared_quoted_records_ = supports_quoted_records();
+    if (prepared_quoted_records_ && transform_matched_rows_)
+      transforms_.prepare_ascii_cleanup();
     if (encoding_ == csv_encoding::latin1 && !strict_quote_syntax_)
       transforms_.prepare_latin1_cleanup();
     prepare_raw_pair_filter();
@@ -821,7 +821,7 @@ public:
     direct_projection_ = false;
     emitted_rows_ = 0;
     select_input(data, len, false);
-    if (strict_quote_syntax_ && prepared_quoted_records_ && likely_quoted_records(data, len)) {
+    if ((strict_quote_syntax_ || !filters_.empty()) && prepared_quoted_records_ && likely_quoted_records(data, len)) {
       parse<true>(data, len);
     } else {
       parse(data, len);
@@ -1030,6 +1030,7 @@ public:
     prepared_configuration_ = false;
     prepared_direct_projection_ = false;
     prepared_quoted_records_ = false;
+    transformed_quoted_spans_ = false;
     owned_selected_columns_.clear();
     owned_filter_values_.clear();
     owned_filter_offsets_.clear();
@@ -1901,6 +1902,40 @@ private:
     batch_->quoted_rows.back() = row_storage::quoted_span;
   }
 
+  void append_uniform_ascii_cleanup(size_t len, size_t field_count, const auto& field_at, bool trim,
+                                    std::optional<transform_kind> casing) {
+    // Reserve for the untrimmed payload. The fields' two quotes and terminators are omitted.
+    const size_t start = batch_->data.size();
+    batch_->data.resize(start + (len - 3 * field_count));
+    const size_t first = batch_->field_offsets.size();
+    batch_->field_offsets.resize(first + field_count);
+    char* const data_out = batch_->data.data();
+    uint64_t* const offsets = batch_->field_offsets.data() + first;
+    size_t output = start;
+    for (size_t column = 0; column < field_count; ++column) {
+      auto field = field_at(column);
+      if (trim) {
+        while (!field.empty() && ascii_whitespace(field.front()))
+          field.remove_prefix(1);
+        while (!field.empty() && ascii_whitespace(field.back()))
+          field.remove_suffix(1);
+      }
+      if (!field.empty())
+        copy_field_bytes(data_out + output, field.data(), field.size());
+      output += field.size();
+      offsets[column] = output;
+    }
+    if (casing.has_value()) {
+      const char first_letter = *casing == transform_kind::upper ? 'a' : 'A';
+      const char last_letter = first_letter + ('z' - 'a');
+      for (size_t i = start; i < output; ++i) {
+        const char byte = data_out[i];
+        data_out[i] = byte >= first_letter && byte <= last_letter ? byte ^ ('a' ^ 'A') : byte;
+      }
+    }
+    batch_->data.resize(output);
+  }
+
   bool append_transformed_quoted_record(const uint8_t* data, size_t len, size_t field_count,
                                         const quoted_field_ends& ends, const auto& field_at) {
     if (layout_ == batch_layout::latin1_cleanup) {
@@ -1923,7 +1958,8 @@ private:
     }
     const auto* uniform = transforms_.uniform_ascii_cleanup(field_count);
     const bool plain_ascii = is_ascii_without_diacritics({reinterpret_cast<const char*>(data), len});
-    if (plain_ascii && uniform != nullptr && (!uniform->trim || !quoted_record_may_need_trim(data, len))) {
+    if (plain_ascii && transformed_quoted_spans_ && uniform != nullptr &&
+        (!uniform->trim || !quoted_record_may_need_trim(data, len))) {
       const size_t output = batch_->data.size();
       // The materializer skips syntax bytes, so alphabetic delimiters may be cased too.
       if (uniform->casing.has_value()) {
@@ -1938,6 +1974,13 @@ private:
         batch_->data.append(reinterpret_cast<const char*>(data), len);
       }
       finish_quoted_spans(output, ends, field_count);
+      return true;
+    }
+    // Batching short fields amortizes casing. Larger fields already vectorize while copying.
+    constexpr size_t max_average_field_bytes = 16;
+    if (plain_ascii && uniform != nullptr && layout_ == batch_layout::utf8 && !transformed_quoted_spans_ &&
+        len - 3 * field_count <= max_average_field_bytes * field_count) {
+      append_uniform_ascii_cleanup(len, field_count, field_at, uniform->trim, uniform->casing);
       return true;
     }
     if (plain_ascii && transforms_.only_ascii_cleanup()) {
@@ -3210,6 +3253,7 @@ private:
   bool transform_matched_rows_ = false;
   bool prepared_direct_projection_ = false;
   bool prepared_quoted_records_ = false;
+  bool transformed_quoted_spans_ = false;
   size_t filtered_batch_input_len_ = 0;
   size_t filtered_batch_data_size_ = 0;
   size_t filtered_batch_field_count_ = 0;

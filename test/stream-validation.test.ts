@@ -116,6 +116,24 @@ test('strict counts handle long quoted fields and mixed record endings in one wr
   }
 });
 
+test('relaxed filtered counts agree across complete and split quoted records', async () => {
+  const input = Buffer.from(
+    '"keep","skip"\n"keep","São\nPaulo"\n"drop","X"\n"keep","EX"\n"keep","A""B"\n"keep"\n"drop","X"\r\n"keep","last"',
+    'latin1',
+  );
+  const options = {
+    ...format,
+    encoding: 'latin1',
+    skipRows: 1,
+    where: csv.all(csv.column(0).equals('keep'), csv.column(1).doesNotEqual('EX')),
+  } as const;
+  for (const width of [1, 17, input.length]) {
+    expect(await csv.count(bytes(input, width), options)).toBe(3);
+    expect(await csv.count(bytes(input, width), { ...options, limit: 1 })).toBe(1);
+    await assert.rejects(csv.count(bytes(input, width), { ...options, fixedColumns: 2 }), /column count mismatch/);
+  }
+});
+
 test('maxRecordBytes measures quoted payload, escaped quotes and separators across writes', async () => {
   const record = 'a,"b\n""c"';
   const data = Buffer.from(`${record}\r\n${record}\n${record}`);

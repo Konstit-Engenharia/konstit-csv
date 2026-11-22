@@ -297,8 +297,6 @@ std::vector<uint32_t> field_transforms::bound_columns(size_t limit) const {
   return bound;
 }
 
-static constexpr bool ascii_whitespace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
-
 void field_transforms::append_latin1_cleanup(std::string& destination, size_t column, std::string_view field) const {
   const auto& chain = columns_[column];
   if (!chain.latin1_trim_only && is_ascii_without_diacritics(field))

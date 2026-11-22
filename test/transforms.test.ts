@@ -99,6 +99,39 @@ test('quoted Latin-1 cleanup keeps packed offsets for empty ASCII fields', () =>
   expect([...batch.fieldOffsets()]).toEqual([0n, 0n, 3n, 3n, 3n, 3n, 3n, 3n, 3n, 4n, 4n, 5n, 6n]);
 });
 
+test.each(['upper', 'lower'] as const)('uniform quoted cleanup packs unchanged, trimmed and %s fields', (casing) => {
+  for (const delimiter of [';', casing === 'upper' ? 'a' : 'A', '\t', '^', '§']) {
+    const chain = csv.transform().trim()[casing]().unaccent();
+    const caseString = (value: string): string => casing === 'upper' ? value.toUpperCase() : value.toLowerCase();
+    const records = [
+      [caseString('abc'), '7', ''],
+      [' xAa\t', '\v ', ' Ab\nCd '],
+      ['^Café`', '\u00a0', '\u0000a\u001c'],
+      ['same', '', ''],
+    ];
+    const expected = [
+      [caseString('abc'), '7', ''],
+      [caseString('xAa'), '', caseString('Ab\nCd')],
+      [caseString('Cafe'), '', caseString('\u0000a\u001c')],
+      [caseString('same'), '', ''],
+    ];
+    const lines = records.map((row) => row.map((field) => `"${field}"`).join(delimiter));
+    const input = Buffer.from(`${lines.join('\n')}\n`, 'latin1');
+    const expectedOffsets = [0n, 3n, 4n, 4n, 7n, 7n, 12n, 16n, 16n, 19n, 23n, 23n, 23n];
+    using parser = new NativeCsvParser({
+      encoding: 'latin1',
+      delimiter,
+      fixedColumns: 3,
+      transform: [chain.on(0, 1, 2)],
+    });
+    using batch = parser.writeBatch(input, true);
+    expect(batch.rows()).toEqual(expected);
+    expect(batch.data()).toEqual(Buffer.from(expected.flat().join('')));
+    expect([...batch.fieldOffsets()]).toEqual(expectedOffsets);
+    expect([...batch.rowOffsets()]).toEqual([0n, 3n, 6n, 9n, 12n]);
+  }
+});
+
 test.each(['utf8', 'latin1'] as const)('complete quoted records and split records emit the same transformed bytes (%s)', (encoding) => {
   const clean = csv.transform().trim().upper().unaccent();
   const options = {

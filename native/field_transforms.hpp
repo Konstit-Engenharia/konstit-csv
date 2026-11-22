@@ -13,6 +13,7 @@
 
 namespace csv_native {
 bool is_ascii_without_diacritics(std::string_view text);
+constexpr bool ascii_whitespace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 void append_latin1(std::string& out, const uint8_t* data, size_t len);
 struct latin1_cleanup_table;
 
