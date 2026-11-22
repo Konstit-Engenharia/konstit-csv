@@ -114,6 +114,7 @@ const fileArgs = [
     describe: 'Read 1 B through 64 MiB per chunk (default: 1MiB). Example: 256KiB',
   }),
   option('skip-rows', rowCount, { valueName: 'N', describe: 'Skip the first N input records before filtering, including any header' }),
+  flag('skip-empty-lines', { describe: 'Ignore records with no bytes before their terminator' }),
   zipEntry,
   option('max-compression-ratio', positiveUint32, {
     valueName: 'RATIO',

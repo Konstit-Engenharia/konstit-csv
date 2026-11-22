@@ -255,6 +255,7 @@ export function parseCsvFileProjected(
       fixedColumns: options.fixedColumns,
       maxRecordBytes: options.maxRecordBytes,
       skipRows: options.skipRows,
+      skipEmptyLines: options.skipEmptyLines,
       limit: options.limit,
       strict: options.strict,
       expectedHeaders: options.expectedHeaders,

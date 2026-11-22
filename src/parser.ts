@@ -149,6 +149,7 @@ export function createPreparedParser(
     maxRecordBytes: options.maxRecordBytes,
     strict: options.strict,
     skipRows: options.skipRows,
+    skipEmptyLines: options.skipEmptyLines,
     limit: options.limit,
     expectedHeaders: options.expectedHeaders,
     requireHeader: options.requireHeader,
@@ -218,9 +219,14 @@ export function prepareNativeParser(
   };
 }
 
-export function validateRowSelection({ skipRows, limit }: Pick<CsvParserOptions, 'skipRows' | 'limit'>): void {
+export function validateRowSelection(
+  { skipRows, skipEmptyLines, limit }: Pick<CsvParserOptions, 'skipRows' | 'skipEmptyLines' | 'limit'>,
+): void {
   if (skipRows !== undefined && (!Number.isSafeInteger(skipRows) || skipRows < 0)) {
     throw new RangeError('skipRows must be a non-negative safe integer');
+  }
+  if (skipEmptyLines !== undefined && typeof skipEmptyLines !== 'boolean') {
+    throw new TypeError('skipEmptyLines must be a boolean');
   }
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
     throw new RangeError('limit must be a non-negative safe integer');
@@ -228,6 +234,9 @@ export function validateRowSelection({ skipRows, limit }: Pick<CsvParserOptions,
 }
 
 export function setRowSelection(handle: NativePointer, options: CsvParserOptions): void {
+  if (options.skipEmptyLines === true) {
+    native.symbols.csv_parser_set_skip_empty_lines(handle);
+  }
   if (options.skipRows !== undefined || options.limit !== undefined) {
     native.symbols.csv_parser_set_row_selection(
       handle,
@@ -239,8 +248,8 @@ export function setRowSelection(handle: NativePointer, options: CsvParserOptions
 }
 
 function createNativeCsvParser(options: CsvParserOptions, prepared = false): NativePointer {
-  const { skipRows, limit, quote, recordDelimiter } = options;
-  validateRowSelection({ skipRows, limit });
+  const { quote, recordDelimiter } = options;
+  validateRowSelection(options);
   validateCsvDialect(options);
   const delimiter = options.delimiter ?? ',';
   if (delimiter === 'auto') {
@@ -266,7 +275,7 @@ function createNativeCsvParser(options: CsvParserOptions, prepared = false): Nat
   if (handle === null) {
     throw new Error('failed to create native CSV parser');
   }
-  setRowSelection(handle, { skipRows, limit });
+  setRowSelection(handle, options);
   if (options.strict || maxRecordBytes !== undefined) {
     native.symbols.csv_parser_set_validation(
       handle,
@@ -562,10 +571,11 @@ export class NativeCsvParser {
       const header = native.symbols.csv_parser_take_skipped_header(handle);
       if (header !== null) {
         using first = new NativeCsvBatch(header);
-        this.#validator.validateHeader(first);
+        const record = u64ToSafeNumber(native.symbols.csv_parser_header_record(handle), 'CSV header record number');
+        this.#validator.validateHeader(first, record);
       }
       if (final) {
-        this.#validator.finish(u64ToSafeNumber(native.symbols.csv_parser_physical_rows(handle), 'CSV physical row count'));
+        this.#validator.finish(u64ToSafeNumber(native.symbols.csv_parser_schema_rows(handle), 'CSV schema row count'));
       }
     } catch (error) {
       this.#schemaFailure = { error };

@@ -263,6 +263,7 @@ function parseCommonOptions(values: CountArguments): CsvCountOptions {
   options.delimiter = values.delimiter ?? 'auto';
   options.encoding = values.encoding ?? 'auto';
   options.skipRows = values['skip-rows'];
+  options.skipEmptyLines = values['skip-empty-lines'];
   if (values['chunk-size'] !== undefined) {
     options.chunkSize = values['chunk-size'];
   }

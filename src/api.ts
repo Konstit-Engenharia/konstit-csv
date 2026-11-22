@@ -548,6 +548,7 @@ function toParserOptions(
     fixedColumns: options.fixedColumns,
     maxRecordBytes: options.maxRecordBytes,
     skipRows: options.skipRows,
+    skipEmptyLines: options.skipEmptyLines,
     limit: options.limit,
     expectedHeaders: options.expectedHeaders,
     requireHeader: options.requireHeader,

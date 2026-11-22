@@ -327,6 +327,7 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 | `--encoding <value>`               | A `Bun.Encoding` label, or `auto` (the default) to infer the input encoding.                                                |
 | `--chunk-size <bytes>`             | Input chunk size from 1 through 67,108,864 bytes. Defaults to 1 MiB.                                                        |
 | `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.                                      |
+| `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.                                   |
 | `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.                                     |
 | `--zip-entry <path>`               | ZIP entry to read; required with `--compression zip`. `*` selects the only file after ignoring directories and OS metadata. |
 | `--max-compression-ratio <ratio>`  | Maximum ZIP expansion ratio, from 1 through 4,294,967,295. Defaults to 1,000.                                               |

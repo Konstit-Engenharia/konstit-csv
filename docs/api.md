@@ -129,6 +129,11 @@ number of matching records emitted or counted. Quoted fields containing newlines
 Both options accept non-negative safe integers. The defaults are zero skipped rows and unlimited output.
 A zero limit or a skip beyond the end yields no records.
 
+Set `skipEmptyLines: true` to ignore records with no bytes before their terminator. Quoted empty values,
+whitespace-only records, and empty lines inside quoted fields are preserved. The first nonempty record is the
+header in strict mode. Empty records are ignored for width validation, `minDataRows`, and `limit`. `skipRows`
+and error locations still use input record positions, including empty records. The default is `false`.
+
 ```ts
 const rows = await csv.parse(source, { skipRows: 1, limit: 1 });
 // [['1', 'Ada', 'SP']]
@@ -598,7 +603,7 @@ Replace `writeProjectedBatch*` and `endProjectedBatch*` with `writeBatch` and `e
 final flag to writes. The parser owns its configuration across writes, flushes, and resets.
 
 `NativeCsvParser` accepts native UTF-8 and Latin-1 labels. It captures `encoding`, `delimiter`, `strict`,
-`fixedColumns`, `skipRows`, and `limit` at construction. The skip and limit apply across writes and restart on `reset()`.
+`fixedColumns`, `skipRows`, `skipEmptyLines`, and `limit` at construction. Record selection applies across writes and restarts on `reset()`.
 `NativeCsvParser` reads the supplied bytes directly. For BOM-marked UTF-8, remove the leading BOM before the first write.
 `writeCount()` validates and counts records directly. Schema options use the physical header and row count across writes. `maxRecordBytes` applies across writes and resets with the stream. Use a fixed delimiter and dispose the parser with `close()` or `using`. Its `closed` property reports whether the native handle has been released.
 

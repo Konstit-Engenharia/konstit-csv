@@ -267,6 +267,8 @@ export interface CsvShard {
 interface CsvRowSelectionOptions {
   /** Number of initial input records to skip, including any header, before filtering. Defaults to zero. */
   readonly skipRows?: number;
+  /** Ignore records with no bytes before their terminator. Defaults to false. */
+  readonly skipEmptyLines?: boolean;
   /** Maximum number of matching rows to emit or count across the entire input. Defaults to unlimited. */
   readonly limit?: number;
 }

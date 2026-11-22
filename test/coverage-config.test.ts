@@ -41,13 +41,13 @@ describe('strict schema validation', () => {
       fieldString: (row: number, column: number) => row === 0 ? (column === 0 ? 'a' : 'b') : '1',
     };
     const batch = batchData as unknown as import('../src/batches.ts').NativeCsvBatch;
-    expect(() => new CsvStrictSchemaValidator({ requireHeader: true }).validateHeader(batch)).not.toThrow();
+    expect(() => new CsvStrictSchemaValidator({ requireHeader: true }).validateHeader(batch, 1)).not.toThrow();
     const validator = new CsvStrictSchemaValidator({ expectedHeaders: ['a', 'b'] });
-    validator.validateHeader(batch);
+    validator.validateHeader(batch, 1);
     expect(() => validator.finish(2)).not.toThrow();
     const wrongLength = { ...batchData, rowCount: 1, rowFieldCount: () => 1 } as unknown as import('../src/batches.ts').NativeCsvBatch;
-    expect(() => new CsvStrictSchemaValidator({ expectedHeaders: ['a', 'b'] }).validateHeader(wrongLength)).toThrow('header field');
+    expect(() => new CsvStrictSchemaValidator({ expectedHeaders: ['a', 'b'] }).validateHeader(wrongLength, 1)).toThrow('header field');
     const wrongValue = { ...batchData, rowCount: 1, fieldString: () => 'x' } as unknown as import('../src/batches.ts').NativeCsvBatch;
-    expect(() => new CsvStrictSchemaValidator({ expectedHeaders: ['a', 'b'] }).validateHeader(wrongValue)).toThrow('header mismatch');
+    expect(() => new CsvStrictSchemaValidator({ expectedHeaders: ['a', 'b'] }).validateHeader(wrongValue, 1)).toThrow('header mismatch');
   });
 });

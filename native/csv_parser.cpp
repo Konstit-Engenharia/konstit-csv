@@ -631,6 +631,9 @@ public:
 
   csv_batch* take_skipped_header() { return capturing_header() ? nullptr : skipped_header_.release(); }
   uint64_t physical_rows() const { return physical_rows_; }
+  uint64_t schema_rows() const { return physical_rows_ - empty_rows_; }
+  uint64_t header_record() const { return header_record_; }
+  void set_skip_empty_lines() { skip_empty_lines_ = true; }
   bool has_pending_record() const { return saw_row_data_ || skip_state_.saw_row_data; }
   void set_validation(bool strict, bool capture_header, uint64_t max_record_bytes) {
     strict_quote_syntax_ = strict;
@@ -942,6 +945,8 @@ public:
   void reset_stream() {
     skipped_header_.reset();
     physical_rows_ = 0;
+    empty_rows_ = 0;
+    header_record_ = 0;
     record_bytes_ = 0;
     rows_to_skip_ = initial_skip_;
     rows_left_ = initial_limit_;
@@ -1001,7 +1006,16 @@ public:
   void set_error(const char* value) { error_ = value; }
 
 private:
-  bool capturing_header() const { return capture_physical_header_ && physical_rows_ == 0; }
+  bool capturing_header() const { return capture_physical_header_ && schema_rows() == 0; }
+
+  void skip_empty_record() {
+    ++physical_rows_;
+    ++empty_rows_;
+    if (rows_to_skip_ != 0) {
+      --rows_to_skip_;
+    }
+  }
+
   static constexpr size_t max_raw_pair_values = 8;
 
   template <bool pair_filter> csv_batch* write_raw_batch(const uint8_t* data, size_t len, bool final) {
@@ -1135,6 +1149,10 @@ private:
 
   template <bool pair_filter>
   bool append_raw_record(raw_record_output& output, std::string_view record, size_t payload_length) {
+    if (skip_empty_lines_ && payload_length == 0) {
+      skip_empty_record();
+      return true;
+    }
     const bool skipping = rows_to_skip_ != 0;
     if (skipping && (pair_filter || fixed_columns_ == 0)) {
       --rows_to_skip_;
@@ -1221,8 +1239,8 @@ private:
       len = 0;
       return;
     }
-    if (rows_to_skip_ == 0 || validate_rows || strict_quote_syntax_ || max_record_bytes_ != 0 || fixed_columns_ != 0 ||
-        data == nullptr || len == 0 || !quotes_ || lf_only_) {
+    if (rows_to_skip_ == 0 || validate_rows || strict_quote_syntax_ || skip_empty_lines_ || max_record_bytes_ != 0 ||
+        fixed_columns_ != 0 || data == nullptr || len == 0 || !quotes_ || lf_only_) {
       return;
     }
     size_t consumed = len;
@@ -2013,16 +2031,17 @@ private:
     }
 
     // A fixed-width count with an empty projection carries only the physical column across writes.
-    if (!strict_quote_syntax_ && last_row_end == nullptr && quotes && !lf_only && mode_ == output_mode::count &&
-        filters_.empty() && (fixed_columns_ == 0 || (projection_enabled_ && selected_columns_len_ == 0))) {
+    if (!strict_quote_syntax_ && !skip_empty_lines_ && last_row_end == nullptr && quotes && !lf_only &&
+        mode_ == output_mode::count && filters_.empty() &&
+        (fixed_columns_ == 0 || (projection_enabled_ && selected_columns_len_ == 0))) {
       parse_count_only(data, len);
       return;
     }
 
     size_t i = 0;
     // Skipping a rejected tail ignores delimiters, which fixed-width validation needs to count.
-    const bool can_skip_rejected_tail =
-        last_row_end == nullptr && quotes && !lf_only && !strict_quote_syntax_ && fixed_columns_ == 0;
+    const bool can_skip_rejected_tail = last_row_end == nullptr && quotes && !lf_only && !strict_quote_syntax_ &&
+                                        !skip_empty_lines_ && fixed_columns_ == 0;
     unsigned misses_left = quoted_record_miss_limit;
     const auto finish_borrowed_field = [this, data, len](std::string_view field, size_t terminator_index,
                                                          bool can_skip_tail) -> size_t {
@@ -2511,6 +2530,10 @@ private:
 
   void finish_latin1_batch_row(bool strict) {
     if (!saw_row_data_) {
+      if (skip_empty_lines_) {
+        skip_empty_record();
+        return;
+      }
       at_field_start_ = true;
     }
 
@@ -2580,6 +2603,10 @@ private:
 
   template <typename Field> void finish_row(const Field& field) {
     if (!saw_row_data_) {
+      if (skip_empty_lines_) {
+        skip_empty_record();
+        return;
+      }
       at_field_start_ = true;
     }
 
@@ -2588,8 +2615,10 @@ private:
     if (fixed_columns_ != 0 && current_column_ != fixed_columns_) {
       fail_parse("fixed row column count mismatch", current_column_);
     } else if (!strict_quote_syntax_ || valid_strict_width(current_column_)) {
-      if (capturing_header())
+      if (capturing_header()) {
+        header_record_ = physical_rows_ + 1;
         skipped_header_->row_offsets.push_back(current_column_);
+      }
       emit_matching_row();
       ++physical_rows_;
     }
@@ -3153,7 +3182,10 @@ private:
   bool direct_projection_ = false;
   bool strict_quote_syntax_ = false;
   bool capture_physical_header_ = false;
+  bool skip_empty_lines_ = false;
   uint64_t physical_rows_ = 0;
+  uint64_t empty_rows_ = 0;
+  uint64_t header_record_ = 0;
   uint64_t max_record_bytes_ = 0;
   uint64_t record_bytes_ = 0;
   uint32_t fixed_columns_ = 0;
@@ -3533,6 +3565,19 @@ CSV_EXPORT void csv_parser_set_validation(void* parser, bool strict, bool captur
 
 CSV_EXPORT uint64_t csv_parser_physical_rows(void* parser) {
   return parser == nullptr ? 0 : csv_native::checked_parser(parser)->physical_rows();
+}
+
+CSV_EXPORT void csv_parser_set_skip_empty_lines(void* parser) {
+  if (parser != nullptr)
+    csv_native::checked_parser(parser)->set_skip_empty_lines();
+}
+
+CSV_EXPORT uint64_t csv_parser_schema_rows(void* parser) {
+  return parser == nullptr ? 0 : csv_native::checked_parser(parser)->schema_rows();
+}
+
+CSV_EXPORT uint64_t csv_parser_header_record(void* parser) {
+  return parser == nullptr ? 0 : csv_native::checked_parser(parser)->header_record();
 }
 
 CSV_EXPORT bool csv_parser_has_pending_record(void* parser) {

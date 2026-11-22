@@ -101,6 +101,12 @@ const CSV_SYMBOLS = {
   csv_parser_set_validation: { args: ['ptr', 'bool', 'bool', 'u64'], returns: 'void' },
   // uint64_t csv_parser_physical_rows(void* parser);
   csv_parser_physical_rows: { args: ['ptr'], returns: 'u64' },
+  // void csv_parser_set_skip_empty_lines(void* parser);
+  csv_parser_set_skip_empty_lines: { args: ['ptr'], returns: 'void' },
+  // uint64_t csv_parser_schema_rows(void* parser);
+  csv_parser_schema_rows: { args: ['ptr'], returns: 'u64' },
+  // uint64_t csv_parser_header_record(void* parser);
+  csv_parser_header_record: { args: ['ptr'], returns: 'u64' },
   // C signature:
   // bool csv_parser_has_pending_record(void* parser);
   csv_parser_has_pending_record: { args: ['ptr'], returns: 'bool' },

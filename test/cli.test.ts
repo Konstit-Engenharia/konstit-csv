@@ -59,6 +59,18 @@ afterAll(async () => {
 });
 
 describe('csv CLI', () => {
+  test('skips empty lines in strict count and lines output', async () => {
+    const path = join(temporaryDirectory, 'blank-lines.csv');
+    await Bun.write(path, '\r\nid,value\r\n\r\n1,""\r\n\r\n');
+    const args = [path, '--strict', '--skip-empty-lines', '--chunk-size', '1'];
+    const count = await runCli('count', ...args);
+    expect(count.exitCode).toBe(0);
+    expect(count.stdout.toString()).toBe('2\n');
+    const lines = await runCli('lines', ...args, '--json');
+    expect(lines.exitCode).toBe(0);
+    expect(lines.stdout.toString()).toBe('["id","value"]\n["1",""]\n');
+  });
+
   test('the executable forwards its arguments, output, and exit status', async () => {
     const originalArgs = Bun.argv.slice(2);
     const status = process.exitCode;

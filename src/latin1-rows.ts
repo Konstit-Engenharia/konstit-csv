@@ -70,7 +70,7 @@ export function latin1Rows(
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   createParser: (delimiter: number) => NativePointer | null,
   layout: MappedRowLayout,
-  options?: Pick<CsvParserOptions, 'limit' | 'skipRows'> & CsvTransformOptions,
+  options?: Pick<CsvParserOptions, 'limit' | 'skipRows' | 'skipEmptyLines'> & CsvTransformOptions,
 ): AsyncGenerator<CsvMappedRow[], void>;
 export function latin1Rows(
   chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
@@ -79,7 +79,7 @@ export function latin1Rows(
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   createParser: (delimiter: number) => NativePointer | null,
   reusableRows?: CsvRow[],
-  options?: Pick<CsvParserOptions, 'limit' | 'skipRows'> & CsvTransformOptions,
+  options?: Pick<CsvParserOptions, 'limit' | 'skipRows' | 'skipEmptyLines'> & CsvTransformOptions,
 ): AsyncGenerator<CsvRow[], void>;
 export async function* latin1Rows(
   chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
@@ -88,7 +88,7 @@ export async function* latin1Rows(
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   createParser: (delimiter: number) => NativePointer | null,
   output?: CsvRow[] | MappedRowLayout,
-  options: Pick<CsvParserOptions, 'limit' | 'skipRows'> & CsvTransformOptions = {},
+  options: Pick<CsvParserOptions, 'limit' | 'skipRows' | 'skipEmptyLines'> & CsvTransformOptions = {},
 ): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
   if (delimiter === 'auto') {
     throw new Error('automatic delimiter detection is only supported by file APIs');

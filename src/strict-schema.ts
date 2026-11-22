@@ -18,7 +18,7 @@ export class CsvStrictSchemaValidator {
     this.#requireHeader = options.requireHeader === true || this.#expectedHeaders !== undefined;
   }
 
-  validateHeader(batch: NativeCsvBatch): void {
+  validateHeader(batch: NativeCsvBatch, record: number): void {
     const expected = this.#expectedHeaders;
     if (expected === undefined) {
       return;
@@ -26,7 +26,9 @@ export class CsvStrictSchemaValidator {
     const width = batch.rowFieldCount(0);
     if (width !== expected.length) {
       const field = Math.min(width, expected.length) + 1;
-      throw new Error(`strict CSV schema error: expected ${expected.length} header field(s), got ${width} at record 1, field ${field}`);
+      throw new Error(
+        `strict CSV schema error: expected ${expected.length} header field(s), got ${width} at record ${record}, field ${field}`,
+      );
     }
     for (const [column, value,] of expected.entries()) {
       const actual = batch.fieldString(0, column);
@@ -34,7 +36,7 @@ export class CsvStrictSchemaValidator {
         throw new Error(
           `strict CSV schema error: header mismatch at column ${column}: expected ${JSON.stringify(value)}, got ${
             JSON.stringify(actual)
-          } at record 1, field ${column + 1}`,
+          } at record ${record}, field ${column + 1}`,
         );
       }
     }
