@@ -1175,6 +1175,7 @@ TEST_CASE("prepared Latin-1 rows match ASCII predicates across quoted records, f
       if (spans && split == input.size()) {
         REQUIRE(flags.front() == 1);
         REQUIRE(flags[1] == 0);     // escaped quotes
+        REQUIRE(flags[2] == 1);     // complete CRLF record
         REQUIRE(flags.back() == 0); // EOF without a terminator
       }
     }

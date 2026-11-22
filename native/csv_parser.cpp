@@ -54,6 +54,8 @@ enum class output_mode {
   count,
 };
 
+enum class quoted_record_output { all_fields, projection };
+
 enum class row_filter_kind : uint8_t {
   none = 0,
   equals = 1,
@@ -1317,13 +1319,18 @@ private:
   void parse_projected_batch(const uint8_t* data, size_t len, bool final, bool try_quoted_records = false) {
     parse_failed_ = false;
     emitted_rows_ = 0;
+    const auto parse_span = [&](size_t size) {
+      if (!try_quoted_records) {
+        parse(data, size);
+      } else if (projection_enabled_) {
+        parse<true, quoted_record_output::projection>(data, size);
+      } else {
+        parse<true>(data, size);
+      }
+    };
     if (prepared_configuration_ && !filters_.empty() && filtered_batch_input_len_ == 0 && len > 256 * 1024) {
       const size_t sample_len = std::clamp<size_t>(len / 64, 64 * 1024, 256 * 1024);
-      if (try_quoted_records) {
-        parse<true>(data, sample_len);
-      } else {
-        parse(data, sample_len);
-      }
+      parse_span(sample_len);
       if (parse_failed_) {
         return;
       }
@@ -1336,11 +1343,7 @@ private:
       }
     }
     if (!limit_reached()) {
-      if (try_quoted_records) {
-        parse<true>(data, len);
-      } else {
-        parse(data, len);
-      }
+      parse_span(len);
     }
     if (parse_failed_) {
       return;
@@ -1727,17 +1730,18 @@ private:
     }
   }
 
-  // Sample one line ending per count chunk. CRLF and unquoted endings favor the general field loop.
+  // Sample one line ending per count chunk. Unquoted endings favor the general field loop.
   static bool likely_quoted_records(const uint8_t* data, size_t len) {
     if (len == 0)
       return false;
     const size_t sample = std::min(len, max_quoted_record_bytes);
     const auto* lf = static_cast<const uint8_t*>(std::memchr(data, '\n', sample));
-    return lf != nullptr && lf != data && lf[-1] == '"';
+    return lf != nullptr && lf != data && (lf[-1] == '"' || (lf[-1] == '\r' && lf - data >= 2 && lf[-2] == '"'));
   }
 
-  // Return bytes consumed for a complete LF-terminated record of simple quoted fields.
+  // Return bytes consumed for a complete LF- or CRLF-terminated record of simple quoted fields.
   // Zero leaves all parser and batch state at the record start for the general parser.
+  template <quoted_record_output output_fields = quoted_record_output::all_fields>
   HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
     if (capturing_header())
       return 0;
@@ -1791,6 +1795,7 @@ private:
 
     size_t field_count = 0;
     size_t cursor = 0;
+    size_t crlf_extra = 0;
     while (true) {
       if (field_count == ends.size() || cursor >= len || next_quote() != cursor) {
         return 0;
@@ -1801,20 +1806,27 @@ private:
       }
       ends[field_count++] = static_cast<uint16_t>(end);
       cursor = end + 2;
-      if (data[end + 1] == '\n') {
+      const uint8_t terminator = data[end + 1];
+      if (terminator == '\n') {
         break;
       }
-      if (data[end + 1] != delimiter_) {
-        return 0;
+      if (terminator != delimiter_) {
+        if (terminator != '\r' || cursor >= len || data[cursor] != '\n') {
+          return 0;
+        }
+        // Quoted spans store one terminator byte per field, including the last field.
+        crlf_extra = 1;
+        break;
       }
     }
+    const size_t consumed = cursor + crlf_extra;
 
     // Let finish_row report the physical width mismatch, even if a filter would reject this record.
     if (fixed_columns_ != 0 && field_count != fixed_columns_) {
       return 0;
     }
     if (strict_quote_syntax_ && !valid_strict_width(field_count)) {
-      return cursor;
+      return consumed;
     }
     if (rows_to_skip_ != 0) {
       // Strict reads validate skipped widths and may capture the original header.
@@ -1823,7 +1835,7 @@ private:
       }
       --rows_to_skip_;
       ++physical_rows_;
-      return cursor;
+      return consumed;
     }
 
     const auto field_at = [&](size_t column) {
@@ -1838,26 +1850,42 @@ private:
       // A missing physical column fails every leaf predicate, including inequality.
       if (filter.column >= field_count) {
         ++physical_rows_;
-        return cursor;
+        return consumed;
       }
       const bool equal = field_equals_filter(field_at(filter.column), filter.value, filter.value_len);
       if (equal != (filter.kind == row_filter_kind::equals)) {
         ++physical_rows_;
-        return cursor;
+        return consumed;
       }
     }
 
     if (mode_ == output_mode::count) {
       record_emitted_row();
       ++physical_rows_;
-      return cursor;
+      return consumed;
     }
 
     size_t output = batch_->data.size();
-    if (transform_matched_rows_) {
+    if constexpr (output_fields == quoted_record_output::projection) {
+      const bool transcode = layout_ == batch_layout::utf8 && encoding_ == csv_encoding::latin1;
+      for (size_t index = 0; index < selected_columns_len_; ++index) {
+        const auto column = selected_columns_[index];
+        if (column < field_count) {
+          const auto field = field_at(column);
+          if (!field.empty()) {
+            if (transcode) {
+              append_latin1(batch_->data, reinterpret_cast<const uint8_t*>(field.data()), field.size());
+            } else {
+              batch_->data.append(field);
+            }
+          }
+        }
+        batch_->field_offsets.push_back(batch_->data.size());
+      }
+    } else if (transform_matched_rows_) {
       if (!append_transformed_quoted_record(data, cursor, field_count, ends, field_at)) {
         fail_parse("invalid field transform");
-        return cursor;
+        return consumed;
       }
     } else if (layout_ == batch_layout::latin1_quoted_spans && prepared_configuration_) {
       batch_->data.append(reinterpret_cast<const char*>(data), cursor);
@@ -1888,11 +1916,12 @@ private:
       record_emitted_row();
       ++physical_rows_;
     }
-    return cursor;
+    return consumed;
   }
 
   void finish_quoted_spans(size_t output, const quoted_field_ends& ends, size_t field_count) {
     // Each span includes its opening quote, closing quote and one terminator.
+    batch_->data.back() = '\n'; // Store LF for both record endings.
     const size_t first = batch_->field_offsets.size();
     batch_->field_offsets.resize(first + field_count);
     for (size_t column = 0; column < field_count; ++column) {
@@ -2045,8 +2074,13 @@ private:
     if (layout_ == batch_layout::latin1_cleanup && (filters_.empty() || !transforms_.only_ascii_cleanup())) {
       return false;
     }
+    constexpr size_t max_quoted_projection = 8;
+    if (projection_enabled_ && (transform_matched_rows_ || layout_ == batch_layout::latin1_cleanup ||
+                                selected_columns_len_ == 0 || selected_columns_len_ > max_quoted_projection)) {
+      return false;
+    }
     if ((transform_matched_rows_ && layout_ != batch_layout::utf8 && layout_ != batch_layout::latin1_cleanup) ||
-        !conjunctive_filters_ || projection_enabled_) {
+        !conjunctive_filters_) {
       return false;
     }
     for (const auto& filter : filters_) {
@@ -2066,7 +2100,8 @@ private:
     return true;
   }
 
-  template <bool try_quoted_records = false> void parse(const uint8_t* data, size_t len) {
+  template <bool try_quoted_records = false, quoted_record_output output_fields = quoted_record_output::all_fields>
+  void parse(const uint8_t* data, size_t len) {
     if (max_record_bytes_ != 0) {
       parse_bounded(data, len);
       return;
@@ -2080,9 +2115,9 @@ private:
         parse_dialect_fields<false>(data, len);
       }
     } else if (borrow) {
-      parse_fields<try_quoted_records, true>(data, len);
+      parse_fields<try_quoted_records, true, false, true, output_fields>(data, len);
     } else {
-      parse_fields<try_quoted_records, false>(data, len);
+      parse_fields<try_quoted_records, false, false, true, output_fields>(data, len);
     }
   }
 
@@ -2121,7 +2156,8 @@ private:
     }
   }
 
-  template <bool try_quoted_records, bool can_borrow_fields, bool lf_only = false, bool quotes = true>
+  template <bool try_quoted_records, bool can_borrow_fields, bool lf_only = false, bool quotes = true,
+            quoted_record_output output_fields = quoted_record_output::all_fields>
   void parse_fields(const uint8_t* data, size_t len, size_t* last_row_end = nullptr) {
     if (data == nullptr || len == 0) {
       return;
@@ -2231,7 +2267,7 @@ private:
       if (quotes && byte == '"' && at_field_start_) {
         if constexpr (try_quoted_records) {
           if (!saw_row_data_ && current_column_ == 0) {
-            const size_t consumed = try_quoted_record(data + i, len - i);
+            const size_t consumed = try_quoted_record<output_fields>(data + i, len - i);
             if (consumed != 0) {
               if (parse_failed_ || limit_reached()) {
                 return;

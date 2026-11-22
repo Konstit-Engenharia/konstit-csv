@@ -134,6 +134,82 @@ test('relaxed filtered counts agree across complete and split quoted records', a
   }
 });
 
+test('complete quoted CRLF records preserve payload and consume both terminator bytes', async () => {
+  const input = Buffer.from(
+    '"drop","skip"\r\n"keep","abc"\r\n"keep","café"\r\n"keep","a\r\nb"\r\n"keep","c""d"\r\n"keep","lone"\r"keep","last"',
+    'latin1',
+  );
+  const options = {
+    ...format,
+    encoding: 'latin1',
+    fixedColumns: 2,
+    where: csv.column(0).equals('keep'),
+  } as const;
+  const values = ['abc', 'café', 'a\r\nb', 'c"d', 'lone', 'last'];
+  const expected = values.map((value) => ['keep', value]);
+  const cleanup = [csv.transform().trim().upper().unaccent().on(1)];
+  const transformed = ['ABC', 'CAFE', 'A\r\nB', 'C"D', 'LONE', 'LAST'].map((value) => ['keep', value]);
+  for (const width of [1, input.indexOf(13) + 1, input.length]) {
+    expect(await csv.count(bytes(input, width), options)).toBe(values.length);
+    expect(await csv.count(bytes(input, width), { ...options, strict: true })).toBe(values.length);
+    expect((await Array.fromAsync(csv.rows(bytes(input, width), options))).flat()).toEqual(expected);
+    expect((await Array.fromAsync(csv.rows(bytes(input, width), { ...options, transform: cleanup }))).flat()).toEqual(transformed);
+    const rows = [];
+    for await (using batch of csv.batches(bytes(input, width), options)) {
+      rows.push(...batch.rows());
+    }
+    expect(rows).toEqual(expected);
+  }
+});
+
+test.each(['latin1', 'utf8'] as const)('sparse quoted projection preserves field order and missing columns (%s)', async (encoding) => {
+  const input = Buffer.from(
+    '"keep","café","x"\n"drop","skip","x"\n"keep","été"\n"keep","a""b",""\r\n"keep","last","z"',
+    encoding,
+  );
+  const options = {
+    ...format,
+    encoding,
+    columns: [2, 1, 4, 0] as const,
+    where: csv.column(0).equals('keep'),
+  } as const;
+  const expected: [string, string, string, string][] = [
+    ['x', 'café', '', 'keep'],
+    ['', 'été', '', 'keep'],
+    ['', 'a"b', '', 'keep'],
+    ['z', 'last', '', 'keep'],
+  ];
+  for (const width of [1, 29, input.length]) {
+    expect((await Array.fromAsync(csv.rows(bytes(input, width), options))).flat()).toEqual(expected);
+    const rows = [];
+    for await (using batch of csv.batches(bytes(input, width), options)) {
+      rows.push(...batch.rows());
+      expect(batch.totalFields).toBe(batch.rowCount * options.columns.length);
+      expect(batch.data()).toEqual(Buffer.from(batch.rows().flat().join('')));
+    }
+    expect(rows).toEqual(expected);
+  }
+  const invalidWidth = Buffer.from('"keep","a","b"\n"drop","x"\n');
+  await assert.rejects(async () => {
+    for await (using _batch of csv.batches(bytes(invalidWidth, invalidWidth.length), { ...options, fixedColumns: 3 })) {
+      /* Consume all physical rows, including rejected rows. */
+    }
+  }, /column count mismatch/);
+});
+
+test('filtered counts preserve quoted fields across mask positions and line endings', async () => {
+  const records = Array.from({ length: 64 }, (_, lane) => {
+    const value = lane % 2 === 0 ? 'keep' : 'drop';
+    const field = 'x'.repeat(64 + lane) + (lane % 7 === 0 ? '""z' : '');
+    return `"${field}","${value}","tail"${lane % 3 === 0 ? '\r\n' : '\n'}`;
+  });
+  const input = Buffer.from(records.join(''));
+  const options = { ...format, fixedColumns: 3, where: csv.column(1).equals('keep') };
+  for (const width of [17, 64, 65, input.length]) {
+    expect(await csv.count(bytes(input, width), options)).toBe(32);
+  }
+});
+
 test('maxRecordBytes measures quoted payload, escaped quotes and separators across writes', async () => {
   const record = 'a,"b\n""c"';
   const data = Buffer.from(`${record}\r\n${record}\n${record}`);
