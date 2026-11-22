@@ -1,12 +1,14 @@
 import { csv } from '../src/index.ts';
+import {
+  DELIMITER,
+  FILE,
+} from './config.ts';
 
 /**
  * Find record-safe byte ranges for an application-owned processing pipeline.
  * Dividing a file at arbitrary byte positions would be incorrect when fields
  * contain embedded newlines.
  */
-const FILE = Bun.env['CSV_EXAMPLE_FILE'] ?? Bun.env['CSV_BENCH_FILE'] ?? 'corpus/large/example.csv';
-const DELIMITER = Bun.env['CSV_BENCH_DELIMITER'] ?? ';';
 const SHARDS = Number(Bun.env['CSV_SHARD_COUNT'] ?? 4);
 
 // Offsets contain record-safe starts plus the terminal file boundary. The API

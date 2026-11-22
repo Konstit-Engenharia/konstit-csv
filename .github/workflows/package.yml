@@ -21,6 +21,7 @@ jobs:
       id-token: write
     outputs:
       release_tag: ${{ steps.release.outputs.tag }}
+      docs_ref: ${{ steps.pack.outputs.docs_ref }}
       sha256: ${{ steps.checksum.outputs.sha256 }}
     steps:
       - name: Checkout
@@ -69,10 +70,14 @@ jobs:
       - name: Build distribution files
         run: bun run build:dist
 
-      - name: Pack verified artifact once
+      - id: pack
+        name: Pack verified artifact once
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          mkdir -p artifacts
-          bun pm pack --filename artifacts/package.tgz --ignore-scripts
+          docs_ref="${RELEASE_TAG:-$(git rev-parse HEAD)}"
+          bun scripts/pack.ts artifacts/package.tgz "$docs_ref"
+          echo "docs_ref=$docs_ref" >> "$GITHUB_OUTPUT"
 
       - id: checksum
         name: Record artifact checksum
@@ -129,7 +134,9 @@ jobs:
         run: echo "${{ needs.assemble.outputs.sha256 }}  artifacts/package.tgz" | shasum -a 256 --check
 
       - name: Smoke-test installed package
-        run: bun scripts/test-package.ts artifacts/package.tgz
+        env:
+          DOCS_REF: ${{ needs.assemble.outputs.docs_ref }}
+        run: bun scripts/test-package.ts artifacts/package.tgz "$DOCS_REF"
 
   publish:
     name: Publish package

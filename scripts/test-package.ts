@@ -17,8 +17,9 @@ import {
 } from './native-target.ts';
 
 const tarball = process.argv[2];
+const docsRef = process.argv[3];
 if (tarball === undefined) {
-  throw new Error('usage: bun scripts/test-package.ts <package.tgz>');
+  throw new Error('usage: bun scripts/test-package.ts <package.tgz> [docs-ref]');
 }
 
 const directory = await mkdtemp(join(tmpdir(), 'konstit-csv-parser-package-'));
@@ -122,6 +123,7 @@ async function verifyInstalledPackage(directory: string): Promise<void> {
 
   const files = await Array.fromAsync(new Glob('**/*').scan({ cwd: packageDirectory, onlyFiles: true }));
   const requiredFiles = [
+    'README.md',
     'dist/index.js',
     'dist/index.d.ts',
     'dist/cli.js',
@@ -131,6 +133,15 @@ async function verifyInstalledPackage(directory: string): Promise<void> {
   const missingFile = requiredFiles.find((file) => !files.includes(file));
   if (missingFile !== undefined) {
     throw new Error(`installed package is missing ${missingFile}`);
+  }
+  const readme = await Bun.file(join(packageDirectory, 'README.md')).text();
+  const docsRoot = 'https://github.com/Konstit-Engenharia/csv-parser/blob';
+  if (
+    readme.includes('](docs/') || (docsRef && (
+      !readme.includes(`${docsRoot}/${docsRef}/docs/api.md#strict-validation`) || readme.includes(`${docsRoot}/main/`)
+    ))
+  ) {
+    throw new Error('installed package README has unresolved or unversioned guide links');
   }
   const runtimeTypeScriptFile = files.find((file) => file.endsWith('.ts') && !file.endsWith('.d.ts'));
   if (runtimeTypeScriptFile !== undefined) {

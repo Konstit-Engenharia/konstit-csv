@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+
 /**
  * Shared operator-controlled configuration for the examples.
  *
@@ -6,8 +8,9 @@
  * These values cross an environment boundary; the public API performs final
  * validation when an operation starts.
  */
-export const FILE = Bun.env['CSV_EXAMPLE_FILE'] ?? Bun.env['CSV_BENCH_FILE'] ?? 'corpus/large/example.csv';
-export const DELIMITER = Bun.env['CSV_EXAMPLE_DELIMITER'] ?? Bun.env['CSV_BENCH_DELIMITER'] ?? ';';
+const configuredFile = Bun.env['CSV_EXAMPLE_FILE'] ?? Bun.env['CSV_BENCH_FILE'];
+export const FILE = configuredFile ?? join(import.meta.dir, 'orders.csv');
+export const DELIMITER = Bun.env['CSV_EXAMPLE_DELIMITER'] ?? Bun.env['CSV_BENCH_DELIMITER'] ?? (configuredFile === undefined ? ',' : ';');
 // LIMIT affects printing only. It does not cap parsing work for APIs that lack
 // cooperative early termination, such as a synchronous per-batch callback.
 export const LIMIT = Number(Bun.env['CSV_EXAMPLE_LIMIT'] ?? Bun.env['CSV_PRINT_ROWS'] ?? 10);

@@ -230,7 +230,7 @@ const rows = await csv.parse(
 console.log(rows.length); // 3
 ```
 
-Strict mode validates quote syntax and physical row widths before applying filters or projections. Header and minimum-row checks use the consumed input records. Syntax and width errors identify the one-based record and field. See [strict validation](docs/api.md#strict-validation).
+Strict mode validates quote syntax and physical row widths before applying filters or projections. Header and minimum-row checks use the consumed input records. Syntax and width errors identify the one-based record and field. See [strict validation](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#strict-validation).
 
 ## CLI
 

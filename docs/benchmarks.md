@@ -258,9 +258,12 @@ the native median was 0.71 ms and the `csv-parser` median was 50.98 ms, a ratio 
 
 ## Select the native library
 
-Benchmark scripts can rebuild native code, but the loader prefers the tracked library in `prebuilds/` over local
-build outputs. Set `CSV_NATIVE_LIBRARY_PATH` to the absolute library path when measuring a particular local build.
-See [native development](../CONTRIBUTING.md#develop-the-native-library) for build and staging instructions.
+`bun run bench` and the benchmark and profiling scripts that rebuild `@konstit/csv`
+use the host library under `build/<platform>-<arch>/`. They print the selected
+path to stderr. Set `CSV_NATIVE_LIBRARY_PATH` to an absolute path to measure a
+different build. Direct invocations such as `bun scripts/bench.ts` use the
+tracked prebuild by default. See [native development](../CONTRIBUTING.md#develop-the-native-library)
+for build and staging instructions.
 
 For custom inputs, see the [example and benchmark environment variables](../CONTRIBUTING.md#example-environment-variables).
 Record the dataset, native library, runtime, machine, and repeated-run statistics alongside new measurements.

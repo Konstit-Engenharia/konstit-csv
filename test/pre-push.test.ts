@@ -22,20 +22,40 @@ async function rejectedError(operation: Promise<unknown>): Promise<Error> {
 }
 
 describe('pre-push checks', () => {
-  test('stages the built prebuilds after prepush validation', async () => {
-    const invocations: Array<{ command: string[]; label: string; }> = [];
+  test.each(['darwin', 'linux'] as const)('builds and stages the right libraries on %s', async (platform) => {
+    const commands: string[][] = [];
 
     await main({
-      run: async (command, label) => {
-        invocations.push({ command, label });
+      platform,
+      run: async (command) => {
+        commands.push(command.slice(1));
       },
     });
 
-    const targets = process.platform === 'darwin' ? ['darwin-arm64', 'darwin-x64', 'linux-x64'] : [];
-    expect(invocations).toEqual([
-      { command: [process.execPath, 'run', 'prepush'], label: 'pre-push checks' },
-      { command: [process.execPath, 'run', 'stage:native', ...targets], label: 'stage native prebuilds' },
+    const targets = platform === 'darwin' ? ['darwin-arm64', 'darwin-x64', 'linux-x64'] : ['linux-x64'];
+    expect(commands).toEqual([
+      ['run', 'build:native'],
+      ...(platform === 'darwin' ? [['run', 'build:native:linux']] : []),
+      ['run', 'fmt:check'],
+      ['run', 'fmt:native:check'],
+      ['run', 'lint'],
+      ['run', 'test:source-native'],
+      ['scripts/test-native.ts'],
+      ['run', 'stage:native', ...targets],
     ]);
+  });
+
+  test('runs validation without staging in check-only mode', async () => {
+    const commands: string[][] = [];
+    await main({
+      checkOnly: true,
+      platform: 'linux',
+      run: async (command) => {
+        commands.push(command.slice(1));
+      },
+    });
+    expect(commands.at(-1)).toEqual(['scripts/test-native.ts']);
+    expect(commands.some((command) => command.includes('stage:native'))).toBe(false);
   });
 
   test('skips staging when prepush validation fails', async () => {
@@ -49,7 +69,7 @@ describe('pre-push checks', () => {
       },
     }));
     expect(error).toBe(failure);
-    expect(labels).toEqual(['pre-push checks']);
+    expect(labels).toEqual(['build native libraries']);
   });
 
   test('runs commands and reports failures', async () => {

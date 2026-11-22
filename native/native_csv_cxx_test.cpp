@@ -1015,12 +1015,7 @@ TEST_CASE("native C ABI materializes filtered unprojected rows directly across c
   const std::string second_chunk = "ored\nc,keep\n";
   const std::string values = "keep";
   const uint32_t value_offsets[] = {0, 4};
-  const uint32_t filters[] = {
-      1,
-      1,
-      0,
-      1, // column 1 equals "keep"
-  };
+  const uint32_t filters[] = {1, 1, 0, 1}; // column 1 equals "keep"
 
   void* parser = csv_parser_create(0, ',');
   REQUIRE(parser != nullptr);

@@ -1,27 +1,32 @@
 import { packagedNativeTargets } from './native-target.ts';
 
-await (import.meta.main ? main() : Promise.resolve());
+await (import.meta.main ? main({ checkOnly: Bun.argv[2] === '--check-only' }) : Promise.resolve());
 
 export interface PrePushDependencies {
+  readonly checkOnly?: boolean;
+  readonly platform?: NodeJS.Platform;
   readonly run?: typeof run;
 }
 
 export async function main(dependencies: PrePushDependencies = {}): Promise<void> {
   const runCommand = dependencies.run ?? run;
-  await runCommand([
-    process.execPath,
-    'run',
-    'prepush',
-  ], 'pre-push checks');
+  const platform = dependencies.platform ?? process.platform;
+  const bun = process.execPath;
+  await runCommand([bun, 'run', 'build:native'], 'build native libraries');
+  if (platform === 'darwin') {
+    await runCommand([bun, 'run', 'build:native:linux'], 'build the Linux x64 library');
+  }
+  await runCommand([bun, 'run', 'fmt:check'], 'check formatting');
+  await runCommand([bun, 'run', 'fmt:native:check'], 'check native formatting');
+  await runCommand([bun, 'run', 'lint'], 'check types and lint');
+  await runCommand([bun, 'run', 'test:source-native'], 'check coverage against the native build');
+  await runCommand([bun, 'scripts/test-native.ts'], 'run native tests');
+  if (dependencies.checkOnly === true) {
+    return;
+  }
 
-  // macOS builds both Darwin targets and the Linux x64 target through Docker.
-  const targets = process.platform === 'darwin' ? packagedNativeTargets : [];
-  await runCommand([
-    process.execPath,
-    'run',
-    'stage:native',
-    ...targets,
-  ], 'stage native prebuilds');
+  const targets = platform === 'darwin' ? packagedNativeTargets : ['linux-x64'];
+  await runCommand([bun, 'run', 'stage:native', ...targets], 'stage native prebuilds');
 }
 
 export async function run(command: string[], label: string): Promise<void> {

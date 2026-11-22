@@ -36,7 +36,7 @@ jobs:
         run: bun test test/native-parser-core.test.ts
 
       - name: Check format
-        run: bunx dprint check
+        run: bun run fmt:check
 
       - name: Lint
         run: bun run lint
