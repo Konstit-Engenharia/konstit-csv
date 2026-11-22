@@ -426,7 +426,7 @@ async function* iterateBatches(path: CsvInput, options: BatchOptions): AsyncGene
   if (options.output !== undefined && options.output !== 'fields') {
     throw new TypeError('output must be fields or raw-records');
   }
-  await using input = await prepareCsvFileInput(path, options);
+  await using input = await prepareCsvFileInput(path, options, 'batches');
   using parser = createPreparedParser(toParserOptions(options, input.parserEncoding, input.delimiter), columns, filters, options.transform);
   yield* parseFileChunks(input, parser, options.limit);
 }

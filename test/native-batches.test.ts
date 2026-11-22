@@ -273,6 +273,11 @@ describe('NativeCsvParser batches and materialization', () => {
       const target: string[][] = [];
       expect(batch.rowsInto(target)).toEqual(expected);
       expect(batch.rowsInto(target, [0])).toEqual(expected);
+      const viewed: (string | null)[][] = [];
+      batch.forEachRow((row) => {
+        viewed.push([row.get(0)]);
+      });
+      expect(viewed).toEqual(expected);
     }
   });
 

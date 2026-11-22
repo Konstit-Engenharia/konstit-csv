@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import {
+  appendFile,
   mkdtemp,
   open,
   rm,
@@ -61,6 +62,58 @@ test('file input with an explicit format can only be opened once', async () => {
   await using input = await prepareCsvFileInput(path, { encoding: 'utf8', delimiter: ',' });
   expect(Buffer.concat(await Array.fromAsync(input.chunks())).toString()).toBe('a,b\n');
   expect(() => input.chunks()).toThrow('can only be read once');
+});
+
+test('rows and batches read a small plain file with either compression setting', async () => {
+  const path = join(directory, 'small.csv');
+  const source = '\uFEFFid;name\r\n1;"Ana; Maria"\r\n2;Belém';
+  const expected = [['1', 'Ana; Maria'], ['2', 'Belém']];
+  await Bun.write(path, source);
+
+  for (const compression of ['auto', 'none'] as const) {
+    for (const chunkSize of [5, Buffer.byteLength(source)]) {
+      const options = { chunkSize, compression, delimiter: 'auto', skipRows: 1 } as const;
+      expect((await Array.fromAsync(csv.rows(path, options))).flat()).toEqual(expected);
+      const rows = [];
+      for await (using batch of csv.batches(path, options)) {
+        rows.push(...batch.rows());
+      }
+      expect(rows).toEqual(expected);
+    }
+  }
+});
+
+test('a small-file read falls back to streaming when the file grows after stat', async () => {
+  const path = join(directory, 'growing.csv');
+  for (const compression of ['auto', 'none'] as const) {
+    await Bun.write(path, 'id,name\n1,Ana\n');
+    await using file = await open(path, 'r');
+    const beforeAppend = await file.stat();
+    await appendFile(path, '2,Beto');
+    using openFile = spyOn(fsPromises, 'open');
+    openFile.mockResolvedValueOnce(file);
+    using stat = spyOn(file, 'stat');
+    stat.mockResolvedValueOnce(beforeAppend);
+
+    expect((await Array.fromAsync(csv.rows(path, { compression, encoding: 'utf8', skipRows: 1 }))).flat()).toEqual([
+      ['1', 'Ana'],
+      ['2', 'Beto'],
+    ]);
+  }
+});
+
+test('auto-detected decompression starts at byte zero after reading a small file', async () => {
+  const path = join(directory, 'small.csv.zlib');
+  await Bun.write(path, zlib.deflateSync('id,name\n1,Ana\n2,Beto'));
+  const options = { encoding: 'utf8', skipRows: 1 } as const;
+  const expected = [['1', 'Ana'], ['2', 'Beto']];
+
+  expect((await Array.fromAsync(csv.rows(path, options))).flat()).toEqual(expected);
+  const rows = [];
+  for await (using batch of csv.batches(path, options)) {
+    rows.push(...batch.rows());
+  }
+  expect(rows).toEqual(expected);
 });
 
 test('file counts replay probed bytes across repeated reads into the same buffers', async () => {

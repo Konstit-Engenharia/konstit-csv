@@ -174,7 +174,7 @@ export class NativeCsvRowView {
     if (range === null) {
       return null;
     }
-    return this.#data.toString('utf8', range.start, range.end);
+    return range.end < range.start ? '' : decodeMaterializedField(this.#data, range.start, range.end, 'utf8');
   }
 
   /**
@@ -199,8 +199,8 @@ export class NativeCsvRowView {
   #rowRange(rowIndex: number): readonly [number, number] {
     this.#requireActive();
     const maxFieldIndex = this.#fieldOffsets.length - 1;
-    const rowStart = offsetAt(this.#rowOffsetWords, rowIndex, `row ${rowIndex} offset`, maxFieldIndex);
-    const rowEnd = offsetAt(this.#rowOffsetWords, rowIndex + 1, `row ${rowIndex} offset`, maxFieldIndex);
+    const rowStart = offsetAt(this.#rowOffsetWords, rowIndex, rowIndex, maxFieldIndex);
+    const rowEnd = offsetAt(this.#rowOffsetWords, rowIndex + 1, rowIndex, maxFieldIndex);
     if (rowEnd < rowStart) {
       throw new RangeError(`row ${rowIndex} offsets are not monotonic`);
     }

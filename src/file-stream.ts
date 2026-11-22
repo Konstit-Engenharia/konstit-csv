@@ -1,5 +1,8 @@
 import { ptr } from 'bun:ffi';
-import { createReadStream } from 'node:fs';
+import {
+  createReadStream,
+  type Stats,
+} from 'node:fs';
 import {
   type FileHandle,
   open,
@@ -35,6 +38,8 @@ import type {
 import { readZipEntryChunks } from './zip-entry.js';
 
 export const FILE_PROBE_SIZE = 64 * 1024;
+const SMALL_PLAIN_FILE_MAX_BYTES = 64 * 1024;
+const COMPRESSION_PROBE_SIZE = 64;
 const PROBED_BYTE_ENCODINGS = ['utf8', 'latin1', 'windows-1252'] as const;
 const MAX_DELIMITER_PROBE_ROWS = 128;
 export const DELIMITER_CANDIDATES = [
@@ -93,10 +98,14 @@ export type CsvFileProbe = (path: string, prefix: Uint8Array, sourceEnded: boole
   skipBytes: number;
 };
 
-type FileReadMode = 'stream' | 'parse' | 'read-ahead' | 'count' | 'raw-records';
+type FileReadMode = 'stream' | 'parse' | 'batches' | 'read-ahead' | 'count' | 'raw-records';
 
 function usesPlainFileReadAhead(mode: FileReadMode): boolean {
   return mode === 'read-ahead' || mode === 'count';
+}
+
+function usesSmallPlainFileRead(mode: FileReadMode, chunkSize: number): boolean {
+  return (mode === 'read-ahead' || mode === 'batches') && Number.isSafeInteger(chunkSize) && chunkSize > 0;
 }
 
 export async function prepareCsvFileInput(
@@ -221,11 +230,23 @@ export async function prepareCsvFileInput(
   }
 }
 
-// The row parser consumes each chunk before advancing this iterator.
-async function* readAheadFileChunks(path: string, chunkSize: number): AsyncGenerator<Buffer<ArrayBuffer>, void> {
+async function* readPlainFileChunks(path: string, chunkSize: number, mode: FileReadMode): AsyncGenerator<Uint8Array, void> {
   validateReadAheadChunkSize(chunkSize);
   await using file = await open(path, 'r');
-  yield* readAheadOpenFileChunks(file, chunkSize, (await file.stat()).isFile());
+  const stats = await file.stat();
+  const smallRead = usesSmallPlainFileRead(mode, chunkSize) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
+  if (smallRead !== undefined) {
+    const bytes = await smallRead;
+    if (bytes.length <= stats.size) {
+      yield* closeWhileYielding(file, bytes);
+      return;
+    }
+  }
+
+  // The row and count parsers consume each chunk before advancing the iterator.
+  yield* smallRead === undefined && usesPlainFileReadAhead(mode)
+    ? readAheadOpenFileChunks(file, chunkSize, stats.isFile())
+    : file.createReadStream({ highWaterMark: chunkSize, autoClose: false, start: smallRead === undefined ? undefined : 0 });
 }
 
 function validateReadAheadChunkSize(chunkSize: number): void {
@@ -281,8 +302,8 @@ export function readCsvFileChunks(
     return readAutoDetectedCsvFileChunks(path, chunkSize, readMode, zipReadAhead);
   }
   if (compression === 'none') {
-    return usesPlainFileReadAhead(readMode)
-      ? readAheadFileChunks(path, chunkSize)
+    return usesPlainFileReadAhead(readMode) || usesSmallPlainFileRead(readMode, chunkSize)
+      ? readPlainFileChunks(path, chunkSize, readMode)
       : createReadStream(path, { highWaterMark: chunkSize });
   }
   if (compression === 'gzip') {
@@ -819,30 +840,21 @@ async function* readAutoDetectedCsvFileChunks(
     validateReadAheadChunkSize(chunkSize);
   }
   await using file = await open(path, 'r');
-  const regularFile = (await file.stat()).isFile();
+  const stats = await file.stat();
+  const regularFile = stats.isFile();
+  const smallRead = usesSmallPlainFileRead(readMode, chunkSize) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
   const raw = (): AsyncIterable<Uint8Array<ArrayBuffer>> =>
-    reusesBuffer
+    reusesBuffer && smallRead === undefined
       ? readAheadOpenFileChunks(file, chunkSize, regularFile)
-      : file.createReadStream({ highWaterMark: chunkSize, autoClose: false });
+      : file.createReadStream({ highWaterMark: chunkSize, autoClose: false, start: smallRead === undefined ? undefined : 0 });
   const iterator = regularFile ? undefined : raw()[Symbol.asyncIterator]();
   const buffered: Uint8Array<ArrayBuffer>[] = [];
   try {
-    let sample: Uint8Array;
-    if (iterator === undefined) {
-      // Peek without advancing the descriptor used to read a regular file.
-      const prefix = new Uint8Array(64);
-      let length = 0;
-      while (length < prefix.length) {
-        const { bytesRead } = await file.read(prefix, length, prefix.length - length, length);
-        if (bytesRead === 0) {
-          break;
-        }
-        length += bytesRead;
-      }
-      sample = prefix.subarray(0, length);
-    } else {
-      sample = await peekStreamSignature(iterator, buffered, reusesBuffer);
-    }
+    const bytes = smallRead === undefined ? undefined : await smallRead;
+    const smallFile = bytes !== undefined && bytes.length <= stats.size ? bytes : undefined;
+    const sample = smallFile?.subarray(0, COMPRESSION_PROBE_SIZE) ?? (iterator === undefined
+      ? await readRegularFilePrefix(file, COMPRESSION_PROBE_SIZE)
+      : await peekStreamSignature(iterator, buffered, reusesBuffer));
     if (isZipSignature(sample)) {
       if (!regularFile || !(await stat(path)).isFile()) {
         throw new Error('ZIP input requires a regular file; save the archive before reading it');
@@ -867,6 +879,10 @@ async function* readAutoDetectedCsvFileChunks(
       yield* readAheadOpenFileChunks(file, chunkSize, true);
       return;
     }
+    if (compression === undefined && smallFile !== undefined) {
+      yield* closeWhileYielding(file, smallFile);
+      return;
+    }
     const source = iterator === undefined ? raw() : replayCsvFileChunks(buffered, iterator);
     if (compression === undefined) {
       yield* source;
@@ -879,6 +895,43 @@ async function* readAutoDetectedCsvFileChunks(
       await closeCsvFileIterator(iterator);
     }
   }
+}
+
+function readSmallRegularFile(file: FileHandle, stats: Stats, chunkSize: number): Promise<Uint8Array> | undefined {
+  // Some virtual regular files report a size of zero despite being readable.
+  if (!stats.isFile() || stats.size === 0 || stats.size > Math.min(SMALL_PLAIN_FILE_MAX_BYTES, chunkSize)) {
+    return undefined;
+  }
+  // Bun reads to EOF or the slice limit in one asynchronous task. The extra
+  // byte detects growth. Reading the slice may advance the descriptor offset.
+  return Bun.file(file.fd).slice(0, stats.size + 1).bytes();
+}
+
+async function* closeWhileYielding(file: FileHandle, bytes: Uint8Array): AsyncGenerator<Uint8Array, void> {
+  const closing = file.close();
+  // Parsing may suspend the iterator before it can await the close result.
+  void closing.catch(() => {});
+  try {
+    if (bytes.length > 0) {
+      yield bytes;
+    }
+  } finally {
+    await closing;
+  }
+}
+
+async function readRegularFilePrefix(file: FileHandle, capacity: number): Promise<Uint8Array> {
+  const bytes = new Uint8Array(capacity);
+  let length = 0;
+  // Positioned reads leave the file descriptor at the start for the streaming fallback.
+  while (length < capacity) {
+    const { bytesRead } = await file.read(bytes, length, capacity - length, length);
+    if (bytesRead === 0) {
+      break;
+    }
+    length += bytesRead;
+  }
+  return bytes.subarray(0, length);
 }
 
 async function* readGzipPathChunks(path: string, chunkSize: number, reuseBuffer: boolean): AsyncGenerator<Uint8Array, void> {
