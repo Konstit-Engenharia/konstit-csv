@@ -1,23 +1,28 @@
 # @konstit/csv
 
-A high-performance streaming CSV parsing library for Bun using a native C++ parser with SIMD acceleration (AVX2/NEON), streaming file access, filtering, and column selection.
+`@konstit/csv` is a Bun-native CSV parser accelerated with AVX2 and NEON. Its main API, `csv.rows()`, streams CSV files
+and byte streams in batches of string arrays or objects keyed by column name.
 
-[Quick start](#quick-start) · [Choose an API](#choose-an-api) · [CLI](#cli) · [Documentation](#documentation)
+[Quick start](#quick-start) · [Test corpus](#test-corpus) · [Choose an API](#choose-an-api) · [CLI](#cli) · [Documentation](#documentation)
 
-- Stream large files in batches, or parse a buffer you already have in memory.
-- Filter records and select columns before materializing results as JavaScript rows.
-- Reads [RFC 4180](https://www.rfc-editor.org/info/rfc4180) CSV. Set `strict: true` to reject malformed quoting.
-- Tested against [csv-spectrum](https://github.com/maxogden/csv-spectrum), selected [W3C CSVW](https://w3c.github.io/csvw/tests/) cases,
-  and fixtures derived from [csvkit](https://github.com/wireservice/csvkit).
-- Stream compressed files:
-  - zip
-  - gzip
-  - brotli
-  - zstd
-  - deflate
-- Auto detect delimiters, encoding and compression.
-- UTF-8 and Latin-1 have specialized native fast paths.
-  - More encodings are supported out of the box, including Windows-1252, UTF-16LE, and Shift_JIS.
+- **Named columns and typed object rows.** Read headers from the input or supply your own. Select, filter, and transform
+  columns by name, and set `mapped: true` to emit objects.
+- **Native filters and field transforms.** Filter source records before creating JavaScript rows, then trim, change
+  case, replace text, map values, or format dates in the accepted rows.
+- **Compressed and legacy inputs.** Stream gzip, Brotli, Zstandard, deflate, and ZIP, including nested ZIP members selected
+  by path or glob. Detect compression and encoding automatically and opt in to delimiter detection. UTF-8 and Latin-1
+  use native fast paths. Windows-1252, UTF-16, Shift_JIS, and CP949 are also supported.
+- **Validation and format diagnostics.** Skip empty records with `skipEmptyLines`, cap logical record size with
+  `maxRecordBytes`, and validate quotes, field counts, and headers with strict mode. The CLI's `probe` command explains
+  format detection and can display a nested ZIP archive tree.
+
+## Test corpus
+
+The compatibility suite covers valid and malformed CSV, including multiline fields, alternate delimiters, missing final
+newlines, and uneven record widths. It uses [RFC 4180 fixtures](https://github.com/Konstit-Engenharia/csv-parser/tree/main/corpus/rfc4180),
+selected [Pollock fixtures](https://github.com/Konstit-Engenharia/csv-parser/tree/main/corpus/pollock),
+[csv-spectrum](https://github.com/maxogden/csv-spectrum), selected [W3C CSVW cases](https://w3c.github.io/csvw/tests/),
+and fixtures derived from [csvkit](https://github.com/wireservice/csvkit).
 
 ## Installation
 
@@ -38,41 +43,17 @@ No native build is needed on supported targets. For building from source, see
 
 ## Quick start
 
-Parse a buffer with `await csv.parse()`. Save this example as `parse.ts`:
+### Stream a file
 
-```ts
-import { csv } from '@konstit/csv';
-
-const input = Buffer.from('id,name,state\n1,Ada,SP\n2,Grace,RJ\n');
-const rows = await csv.parse(input);
-
-console.log(rows);
-// [
-//   ['id', 'name', 'state'],
-//   ['1', 'Ada', 'SP'],
-//   ['2', 'Grace', 'RJ'],
-// ]
-```
-
-```sh
-bun parse.ts
-```
-
-Each row is an array of strings. Headers remain ordinary records, and numeric-looking fields remain strings.
-File and buffer APIs default to a comma delimiter. Buffers default to UTF-8; file readers detect UTF-8, Latin-1,
-Windows-1252 or BOM-marked UTF-16 from the first 64 KiB after decompression. Set `delimiter: 'auto'` on a file
-to detect both from the same sample. To skip detection, pass the encoding and delimiter explicitly.
-UTF-8 and Latin-1 use native paths; other supported `Bun.Encoding` labels are transcoded to UTF-8.
-
-## Stream a file
-
-For files that do not fit in memory, use `csv.rows()`. Create `data.csv` with the same sample data:
+Create `data.csv` with these rows.
 
 ```csv
 id,name,state
 1,Ada,SP
 2,Grace,RJ
 ```
+
+Save the code below as `rows.ts`. Run it with `bun rows.ts`.
 
 ```ts
 import { csv } from '@konstit/csv';
@@ -84,38 +65,13 @@ for await (const batch of csv.rows('data.csv')) {
 }
 ```
 
-Each iteration yields a **batch of rows** in file order, so use the inner loop to process individual records. Process
-batches as they arrive to avoid collecting the complete file in memory. The header is returned as the first row.
+Each iteration yields a **batch of rows** in file order. The first row is the header, and every field is returned as a
+string. Process batches as they arrive to avoid collecting the complete file in memory.
 
 `csv.rows()`, `csv.batches()`, and `csv.count()` also accept a byte stream, such as a non-null `Response.body` or an async generator of `Uint8Array` chunks. Set `maxRecordBytes` to bound the size of an individual logical record.
 
 Pass `{ skipRows: 1, limit: 10 }` to skip the header and emit up to ten rows. With a filter, `skipRows` counts
 input records and `limit` counts matches across all batches.
-
-To count records without materializing rows:
-
-```ts
-import { csv } from '@konstit/csv';
-
-console.log(await csv.count('data.csv')); // 3, including the header
-```
-
-## Choose an API
-
-| Task                         | API                                                         | Result or lifecycle                                 |
-| ---------------------------- | ----------------------------------------------------------- | --------------------------------------------------- |
-| Parse an in-memory buffer    | `await csv.parse(buffer)`                                   | All rows as arrays of strings                       |
-| Stream a file                | `csv.rows(path)`                                            | Async stream of row batches                         |
-| Count records                | `await csv.count(path)`                                     | Record count, optionally filtered                   |
-| Access native batches        | `csv.batches(path, options)`                                | Use `using` to close each batch after its iteration |
-| Visit rows or scan columns   | `batch.forEachRow()` / `batch.scanColumns()`                | Read projected fields by position within the batch  |
-| Supply your own input chunks | `NativeCsvParser`                                           | Manual parser and batch disposal                    |
-| Find record-safe boundaries  | `csv.findCsvSafeSplitOffsets()` / `csv.findCsvSafeShards()` | Advanced byte-range processing                      |
-
-Start with `csv.rows()` for streaming records. Use batches or views when you need byte access or lower allocation
-overhead. Advanced applications can use the record-safe boundary helpers to divide an uncompressed CSV file into
-byte ranges for their own processing pipeline. See the [API guide](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md)
-for options and resource lifetimes.
 
 ## Common operations
 
@@ -123,9 +79,25 @@ These examples read the `data.csv` shown above.
 
 ### Filter records and select columns
 
-Set `headers: true` on `csv.rows()` to read the input header and select, filter, and transform columns by name. You can
-also supply names in physical order. Set `mapped: true` to receive objects keyed by the selected names. Use `headers` with
-`csv.count()` to build named filters. [Named columns and object rows](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#named-columns-and-object-rows)
+Set `headers: true` to read and consume the input header. Use `mapped: true` to get objects keyed by the selected names.
+
+```ts
+import { csv } from '@konstit/csv';
+
+for await (
+  const batch of csv.rows('data.csv', {
+    headers: true,
+    columns: ['name', 'id'],
+    where: (column) => column('state').equals('SP'),
+    mapped: true,
+  })
+) {
+  console.log(batch); // [{ name: 'Ada', id: '1' }]
+}
+```
+
+You can also supply column names in input order, use them in transforms, or build named filters for `csv.count()`.
+[Named columns and object rows](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#named-columns-and-object-rows)
 
 Column indexes are zero-based **source column indexes**: `id` is `0`, `name` is `1`, and `state` is `2`.
 Filters use source indexes even when output columns are reordered.
@@ -204,7 +176,8 @@ Regular gzip files use native read-ahead, whether gzip is detected or specified 
 Gzip from pipes and other non-regular inputs uses Bun's `DecompressionStream`.
 
 ZIP archives automatically select the only data file, ignoring directories and OS metadata.
-For archives with multiple data files, select an entry with `compression: { format: 'zip', entry: 'data.csv' }`. See
+For archives with multiple data files, select an entry with `compression: { format: 'zip', entry: 'data.csv' }`.
+Use a selector such as `imports.zip!/data.csv` to read through a nested ZIP. See
 [Compression](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#compression-and-delimiter-detection)
 for supported formats, detection rules, and limits.
 
@@ -218,19 +191,44 @@ decompressed bytes, including its line ending. See
 ```ts
 import { csv } from '@konstit/csv';
 
-const rows = await csv.parse(
-  Buffer.from('id,name,state\n1,Ada,SP\n2,Grace,RJ\n'),
-  {
+for await (
+  const batch of csv.rows('data.csv', {
+    headers: true,
     strict: true,
     expectedHeaders: ['id', 'name', 'state'],
     minDataRows: 1,
-  },
-);
-
-console.log(rows.length); // 3
+  })
+) {
+  console.log(batch); // [['1', 'Ada', 'SP'], ['2', 'Grace', 'RJ']]
+}
 ```
 
 Strict mode validates quote syntax and physical row widths before applying filters or projections. Header and minimum-row checks use the consumed input records. Syntax and width errors identify the one-based record and field. See [strict validation](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#strict-validation).
+
+## Choose an API
+
+| Task                         | API                                                         | Result or lifecycle                                 |
+| ---------------------------- | ----------------------------------------------------------- | --------------------------------------------------- |
+| Stream a file or byte stream | `csv.rows(input, options)`                                  | Async stream of row batches                         |
+| Count records                | `await csv.count(input, options)`                           | Record count, optionally filtered                   |
+| Parse an in-memory buffer    | `await csv.parse(buffer, options)`                          | All rows as arrays of strings                       |
+| Access native batches        | `csv.batches(input, options)`                               | Use `using` to close each batch after its iteration |
+| Visit rows or scan columns   | `batch.forEachRow()` / `batch.scanColumns()`                | Read projected fields by position within the batch  |
+| Supply your own input chunks | `NativeCsvParser`                                           | Manual parser and batch disposal                    |
+| Find record-safe boundaries  | `csv.findCsvSafeSplitOffsets()` / `csv.findCsvSafeShards()` | Advanced byte-range processing                      |
+
+```ts
+import { csv } from '@konstit/csv';
+
+const total = await csv.count('data.csv'); // 3, including the header
+const rows = await csv.parse(
+  Buffer.from('id,name,state\n1,Ada,SP\n2,Grace,RJ\n'),
+);
+```
+
+File and buffer APIs default to comma. Buffers default to UTF-8. File readers detect encoding from the first 64 KiB
+after decompression and use the same sample for `delimiter: 'auto'`. See the
+[API guide](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md) for options and resource lifetimes.
 
 ## CLI
 

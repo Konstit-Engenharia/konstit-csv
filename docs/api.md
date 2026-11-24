@@ -1,19 +1,13 @@
 # TypeScript API
 
-[Back to the README](../README.md) · [CLI usage](../README.md#cli)
+[Back to the README](../README.md) · [`csv.rows()`](#stream-a-local-file) · [CLI usage](../README.md#cli)
 
-`@konstit/csv` requires Bun `^1.4.5`. The package parses CSV bytes with a native parser and exposes a high-level
-streaming API plus lower-level batch and parser surfaces.
+`csv.rows(input, options?)` is the main API in `@konstit/csv`. It reads a file path or a byte stream and yields batches
+of decoded rows. The package requires Bun `^1.4.5`.
 
-The examples in this guide use the same UTF-8 input:
+## Stream a local file
 
-```ts
-const source = Buffer.from(
-  'id,name,state\n1,Ada,SP\n2,Grace,RJ\n',
-);
-```
-
-To run the file examples, save the same data as `data.csv` in your working directory:
+The file examples use a UTF-8 file named `data.csv` with these rows.
 
 ```csv
 id,name,state
@@ -21,43 +15,12 @@ id,name,state
 2,Grace,RJ
 ```
 
-Rows are mutable arrays of decoded strings by default. Parsing and counting include the header unless you consume it with
-`headers: true` on `csv.rows()` or `csv.count()`, or skip or filter it explicitly. The default delimiter is
-`,`. File readers detect the encoding by default, and buffers default to UTF-8. Parsing options accept Bun's `TextDecoder`
-labels and `cp949`, a case-insensitive alias for `windows-949`.
-
-## Start with an in-memory buffer
-
-Use `csv.parse()` when the complete input is already in memory. It is asynchronous and returns a promise containing all
-rows:
+`csv.rows()` returns an async generator. Each yielded batch is nonempty, and rows arrive in input order.
+The inner loop processes individual records.
 
 ```ts
 import { csv } from '@konstit/csv';
 
-const rows = await csv.parse(source);
-
-console.log(rows);
-// [
-//   ['id', 'name', 'state'],
-//   ['1', 'Ada', 'SP'],
-//   ['2', 'Grace', 'RJ'],
-// ]
-```
-
-`csv.parse()` accepts bytes, not a file path. Compression and automatic delimiter and encoding detection are available through file
-APIs instead. Use `columns` to project and reorder fields:
-
-```ts
-const names = await csv.parse(source, { columns: [1] as const });
-// [['name'], ['Ada'], ['Grace']]
-```
-
-## Stream a local file
-
-`csv.rows()` returns an async generator. By default, each yielded value is one non-empty batch of row arrays. Both
-batches and rows are yielded in file order, so there are two loops:
-
-```ts
 for await (const batch of csv.rows('data.csv')) {
   for (const row of batch) {
     console.log(row);
@@ -65,25 +28,13 @@ for await (const batch of csv.rows('data.csv')) {
 }
 ```
 
+Rows are mutable arrays of decoded strings by default, and the input header is returned as the first row. The default
+delimiter is `,`, and file readers detect the encoding by default. Parsing options accept Bun's `TextDecoder` labels
+and `cp949`, a case-insensitive alias for `windows-949`.
+
 By default, you can retain batches and individual rows. Set `reuseArrays: true` on a file stream to let the iterator refill
 the batch and its row arrays. Treat both as read-only and finish using them before requesting the next batch.
 Use `row.slice()` to keep a row or retain individual field strings directly.
-
-File streams preserve file order, and `count()` counts records without returning row arrays, including the header when
-one is present:
-
-```ts
-const totalRecords = await csv.count('data.csv');
-```
-
-The `csv` namespace provides these helpers:
-
-- `csv.parse(buffer, options)` returns a promise of all materialized rows.
-- `csv.rows(path, options)` streams materialized row batches.
-- `csv.count(path, options)` counts records, optionally through a native filter.
-- `csv.batches(path, options)` streams disposable native field batches or [raw record batches](#raw-record-batches).
-- `csv.findCsvSafeSplitOffsets(path, count, options)` and `csv.findCsvSafeShards(path, count, options)` find record-safe
-  byte boundaries for advanced applications that process file ranges themselves.
 
 `columns` preserves the requested output order. It takes zero-based physical input indexes by default.
 
@@ -169,8 +120,9 @@ header in strict mode. Empty records are ignored for width validation, `minDataR
 and error locations still use input record positions, including empty records. The default is `false`.
 
 ```ts
-const rows = await csv.parse(source, { skipRows: 1, limit: 1 });
-// [['1', 'Ada', 'SP']]
+for await (const batch of csv.rows('data.csv', { skipRows: 1, limit: 1 })) {
+  console.log(batch); // [['1', 'Ada', 'SP']]
+}
 ```
 
 These options apply to buffer parsing, file streams, native batches, counts, and manual parsers.
@@ -179,6 +131,30 @@ against `expectedHeaders`, and skipped data rows contribute to `minDataRows`. Pa
 limit is reached, so schema requirements must be satisfied within the consumed prefix. The iterator validates
 that prefix before yielding the batch that reaches the limit. At a zero limit, the prefix consists of the header with
 `headers: true` and is otherwise empty. File format detection and decompression can read ahead.
+
+## Stream input and record sizes
+
+Pass a Web `ReadableStream<Uint8Array>` or an `AsyncIterable<Uint8Array>` to `csv.rows()`, `csv.count()`, or `csv.batches()`.
+Each operation consumes the stream once. Ending iteration early closes its iterator. Stream input supports compression
+signature detection and explicit streaming compression formats. ZIP reads require a seekable file path.
+
+For live sources with a known encoding, set `encoding` explicitly and use a fixed delimiter to skip the 64 KiB format probe.
+Automatic compression detection can return a plain row as soon as its bytes rule out compression.
+A printable prefix that resembles a zlib header can require up to 64 bytes or the end of the stream to resolve.
+
+```ts
+const input = new Blob(['id,name\n1,Ada\n']).stream();
+
+for await (
+  const batch of csv.rows(input, { headers: true, encoding: 'utf8' })
+) {
+  console.log(batch); // [['1', 'Ada']]
+}
+```
+
+`maxRecordBytes` accepts a positive safe integer. It counts parser-input bytes after decompression and any transcoding, including field separators, quotes, escaped quotes, and embedded newlines. It excludes the terminating LF, CR, or CRLF according to the selected dialect. The limit applies to skipped and rejected records across chunk boundaries. The default is unlimited. `chunkSize` controls file reads independently.
+
+An explicit delimiter must fit in one parser byte. UTF-8 and transcoded input accept ASCII delimiters. Native Latin-1 also accepts single-byte values through U+00FF.
 
 ## Filters
 
@@ -227,23 +203,25 @@ full-field match. Patterns are limited to 4096 UTF-8 bytes, and one operation ca
 
 ## Field transforms
 
-Use `transform` with `csv.parse()`, `csv.rows()`, `csv.batches()`, or the `NativeCsvParser` constructor.
+Use `transform` with `csv.rows()`, `csv.parse()`, `csv.batches()`, or the `NativeCsvParser` constructor.
 Build a reusable chain with `csv.transform()` and bind it to one or more zero-based physical input columns with `.on(...columns)`.
 Filters, fixed widths and strict headers use the original record.
 Accepted rows emit transformed values in the requested column order, including through native batch byte views.
 
 ```ts
 const state = csv.column(2);
-const rows = await csv.parse(Buffer.from('Ana;12,50; sp \nBia;9,00;SP'), {
-  delimiter: ';',
-  where: state.equals(' sp '),
-  columns: [2, 0, 1] as const,
-  transform: [
-    state.trim().upper().map({ SP: 'São Paulo' }, 'Unknown'),
-    csv.column(1).replace(',', '.'),
-  ],
-});
-// [['São Paulo', 'Ana', '12.50']]
+for await (
+  const batch of csv.rows('data.csv', {
+    where: state.equals('SP'),
+    columns: [2, 0, 1],
+    transform: [
+      state.map({ SP: 'São Paulo' }),
+      csv.column(1).upper(),
+    ],
+  })
+) {
+  console.log(batch); // [['São Paulo', '1', 'ADA']]
+}
 ```
 
 | Operation                      | Behavior                                                                                                                                                          |
@@ -383,86 +361,46 @@ const rows = await csv.parse(
 // [['name'], ['€']]
 ```
 
-## Record-safe byte boundaries
-
-Advanced applications that process an uncompressed CSV file in their own pipeline can use the boundary helpers to avoid
-starting a range in the middle of a quoted record. `csv.findCsvSafeSplitOffsets()` returns record-safe starts plus the
-terminal file boundary. `csv.findCsvSafeShards()` returns the same boundaries as non-empty inclusive `{ start, end }` ranges.
-These helpers calculate offsets and ranges. For UTF-8 files, an initial BOM is skipped during boundary detection
-and remains part of the first byte range. `csv.parse()` and `parseCsvBuffer()` remove it when parsing that range.
-
-```ts
-const offsets = csv.findCsvSafeSplitOffsets('data.csv', 4, { delimiter: ',' });
-const shards = csv.findCsvSafeShards('data.csv', 4, { delimiter: ',' });
-
-console.log(offsets);
-console.log(shards);
-```
-
-These helpers scan source-file bytes and require uncompressed UTF-8 or Latin-1 input with a fixed one-character
-delimiter. A small file can produce fewer non-empty shards than requested.
-
-## Stream input and record sizes
-
-Pass a file path, a Web `ReadableStream<Uint8Array>`, or an `AsyncIterable<Uint8Array>` to `csv.rows()`, `csv.batches()`, or `csv.count()`. Each operation consumes the stream once. Ending iteration early closes its iterator. Stream input supports compression signature detection and explicit streaming compression formats. ZIP reads require a seekable file path.
-
-For live sources with a known encoding, set `encoding` explicitly and use a fixed delimiter to skip the 64 KiB format probe.
-Automatic compression detection can return a plain row as soon as its bytes rule out compression.
-A printable prefix that resembles a zlib header can require up to 64 bytes or the end of the stream to resolve.
-
-```ts
-const input = new Blob(['id,name\n1,Ada\n']).stream();
-const matches = await csv.count(input, {
-  strict: true,
-  where: csv.column(1).equals('Ada'),
-});
-```
-
-`maxRecordBytes` accepts a positive safe integer. It counts parser-input bytes after decompression and any transcoding, including field separators, quotes, escaped quotes, and embedded newlines. It excludes the terminating LF, CR, or CRLF according to the selected dialect. The limit applies to skipped and rejected records across chunk boundaries. The default is unlimited. `chunkSize` controls file reads independently.
-
-An explicit delimiter must fit in one parser byte. UTF-8 and transcoded input accept ASCII delimiters. Native Latin-1 also accepts single-byte values through U+00FF.
-
 ## Strict validation
 
-Set `strict: true` to validate quote syntax and physical row widths in `csv.parse()`, `csv.rows()`, `csv.batches()`, or `csv.count()`.
-
-```ts
-await csv.parse(
-  Buffer.from('id,name,state\n1,"Ada,SP'),
-  { strict: true },
-);
-// throws a strict CSV quote-syntax error
-```
-
-Strict row parsing can still project columns: the parser validates each complete row first, then materializes the
-requested columns.
+Set `strict: true` to validate quote syntax and physical row widths in `csv.rows()`, `csv.parse()`, `csv.batches()`, or `csv.count()`.
+The parser validates each complete row before materializing the selected columns.
 
 Use `fixedColumns` to require a specific number of fields in every input row, including rows rejected by a filter.
 For example, `fixedColumns: 3` with `columns: [0]` requires three input fields and returns the first field.
 
 ```ts
-const strictProjection = await csv.parse(source, {
-  columns: [0, 2] as const,
-  strict: true,
-});
-// [['id', 'state'], ['1', 'SP'], ['2', 'RJ']]
+for await (
+  const batch of csv.rows('data.csv', { columns: [0, 2], strict: true })
+) {
+  console.log(batch); // [['id', 'state'], ['1', 'SP'], ['2', 'RJ']]
+}
 ```
 
-Schema metadata is checked only when strict mode is enabled:
+Enable strict mode to check schema metadata.
 
 ```ts
-const checked = await csv.parse(source, {
-  strict: true,
-  expectedHeaders: ['id', 'name', 'state'],
-  requireHeader: true,
-  minDataRows: 2,
-});
+for await (
+  const batch of csv.rows('data.csv', {
+    strict: true,
+    expectedHeaders: ['id', 'name', 'state'],
+    requireHeader: true,
+    minDataRows: 2,
+  })
+) {
+  console.log(batch);
+}
 ```
 
 `expectedHeaders` compares the first row exactly. `requireHeader` rejects empty input when a header row is required.
 `minDataRows` counts records after the first row. By default the header is included in returned rows and in `csv.count()`.
 
 Filters, projections, and transforms operate on records that pass strict validation. Schema checks use the original header and every physical record consumed up to the output limit. Syntax and width errors report one-based logical record and field positions, including for records with embedded newlines.
+
+```ts
+await csv.parse(Buffer.from('id,name,state\n1,"Ada,SP'), { strict: true });
+// throws a strict CSV quote-syntax error
+```
 
 ## Typed options and configuration snapshots
 
@@ -506,6 +444,41 @@ expected headers, and nested ZIP settings are copied, so later mutation of the o
 operation. The option types are readonly, but this is a type-level contract rather than a runtime freeze: caller-owned
 objects remain mutable. Filters created by `csv.column()`, `csv.all()`, `csv.any()`, and `csv.not()` are immutable and
 reusable. Start a new operation to apply changed settings.
+
+## Count records
+
+Use `csv.count(input, options?)` to count records without allocating row arrays. It accepts the same input sources as
+`csv.rows()` and supports [filters](#filters), [named headers](#named-columns-and-object-rows), and
+[strict validation](#strict-validation). By default, the count includes the header.
+
+```ts
+const totalRecords = await csv.count('data.csv'); // 3
+```
+
+## Start with an in-memory buffer
+
+Use `csv.parse(buffer, options?)` when you already have the complete input in memory and want all rows at once.
+It returns a promise of row arrays. Buffers default to UTF-8 and comma separation.
+
+```ts
+const source = Buffer.from('id,name,state\n1,Ada,SP\n2,Grace,RJ\n');
+const rows = await csv.parse(source);
+
+console.log(rows);
+// [
+//   ['id', 'name', 'state'],
+//   ['1', 'Ada', 'SP'],
+//   ['2', 'Grace', 'RJ'],
+// ]
+```
+
+Use `columns` to project and reorder fields. For compression or automatic delimiter and encoding detection, use a file
+path or byte stream with `csv.rows()`.
+
+```ts
+const names = await csv.parse(source, { columns: [1] as const });
+// [['name'], ['Ada'], ['Grace']]
+```
 
 ## Native batches and reusable views
 
@@ -599,6 +572,25 @@ a caller-defined cap on valid rows. The parser's `limit` counts all filter match
 Raw batches support native UTF-8 and Latin-1 encodings for filter comparisons and default to UTF-8.
 The output preserves every source byte, including any BOM and bytes that are invalid UTF-8.
 Projection, field transforms, and strict validation are available with parsed field output.
+
+## Record-safe byte boundaries
+
+Advanced applications that process an uncompressed CSV file in their own pipeline can use the boundary helpers to avoid
+starting a range in the middle of a quoted record. `csv.findCsvSafeSplitOffsets()` returns record-safe starts plus the
+terminal file boundary. `csv.findCsvSafeShards()` returns the same boundaries as non-empty inclusive `{ start, end }` ranges.
+These helpers calculate offsets and ranges. For UTF-8 files, an initial BOM is skipped during boundary detection
+and remains part of the first byte range. `csv.parse()` and `parseCsvBuffer()` remove it when parsing that range.
+
+```ts
+const offsets = csv.findCsvSafeSplitOffsets('data.csv', 4, { delimiter: ',' });
+const shards = csv.findCsvSafeShards('data.csv', 4, { delimiter: ',' });
+
+console.log(offsets);
+console.log(shards);
+```
+
+These helpers scan source-file bytes and require uncompressed UTF-8 or Latin-1 input with a fixed one-character
+delimiter. A small file can produce fewer non-empty shards than requested.
 
 ## Manual parser
 

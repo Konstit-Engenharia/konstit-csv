@@ -1,18 +1,27 @@
 {
   "name": "@konstit/csv",
   "version": "0.6.1",
-  "description": "Bun-native CSV parser with streaming rows, filters, and low-allocation batches.",
+  "description": "Bun-native CSV parser with csv.rows() streaming, named columns and object rows, native filters and transforms, and nested ZIP input.",
   "keywords": [
     "AVX2",
     "NEON",
     "bun",
+    "byte-streams",
     "cli",
     "compressed",
     "csv",
+    "encoding-detection",
+    "transforms",
     "filters",
+    "named-columns",
     "native",
+    "nested-zip",
     "parser",
-    "streaming"
+    "rfc4180",
+    "streaming",
+    "strict-validation",
+    "tsv",
+    "zip"
   ],
   "license": "MIT",
   "author": {
