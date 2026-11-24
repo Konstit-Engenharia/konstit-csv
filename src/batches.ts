@@ -899,7 +899,10 @@ export class NativeCsvRawRecordBatch {
   #byteOffsets: Uint32Array | undefined;
   #fieldCounts: Uint32Array | undefined;
 
-  /** @internal */
+  /**
+   * Wraps an owned native raw-record batch handle. Get batches from `csv.batches()`.
+   * @internal
+   */
   constructor(handle: NativePointer) {
     this.#handle = handle;
   }

@@ -68,6 +68,7 @@ import type {
   CsvProjectedRow,
   CsvProjectedRowsOptions,
   CsvRawRecordBatchesOptions,
+  CsvRequiredNamedRowsOptions,
   CsvRow,
   CsvRowsOptions,
   CsvShard,
@@ -75,7 +76,7 @@ import type {
 } from './types.js';
 
 /**
- * Parse one in-memory CSV buffer into materialized rows.
+ * Parse an in-memory CSV buffer into tuples in the requested projection order.
  *
  * Use this when the input is already buffered and a single promise containing all rows is suitable.
  * The buffer is parsed as one complete input, so a record may not be split across calls. Use
@@ -92,6 +93,10 @@ export function parse<TColumns extends CsvColumns>(
   buffer: NodeJS.TypedArray | DataView,
   suppliedOptions: CsvProjectedParseOptions<TColumns>,
 ): Promise<CsvProjectedRow<TColumns>[]>;
+/**
+ * Parse an in-memory CSV buffer into materialized arrays in input order.
+ * Supply uncompressed bytes and a fixed delimiter. Use {@link rows} to stream a file.
+ */
 export function parse<TColumns extends CsvColumns | undefined = undefined>(
   buffer: NodeJS.TypedArray | DataView,
   suppliedOptions?: CsvParseOptions<TColumns>,
@@ -129,7 +134,9 @@ export async function parse(
  * captured when this function is called. With `reuseArrays: true`, batches and their array
  * rows are borrowed until the next iteration. Copy a row with `row.slice()` to retain it.
  *
- * @typeParam TColumns - Literal projected column indexes, when a projection is supplied.
+ * @typeParam THeaders - Names supplied by the caller, or `true` to read them from input.
+ * @typeParam TColumns - Header names to emit in projection order.
+ * @typeParam TMapped - Whether to emit objects keyed by header name.
  * @param path - A filesystem path or async iterable of byte chunks.
  * @param options - Input, projection, filter, and validation settings.
  * @returns An async generator of row batches in file order.
@@ -141,24 +148,27 @@ export function rows<
   const TMapped extends boolean | undefined = undefined,
 >(
   path: CsvInput,
-  options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly columns: TColumns; readonly mapped: TMapped; },
+  options: CsvRequiredNamedRowsOptions<THeaders, TColumns, TMapped, 'columns' | 'mapped'>,
 ): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns, TMapped>, void>;
+/** Stream row batches with a required projection by header name. Array rows follow the requested column order. */
 export function rows<
   const THeaders extends CsvHeaderSource,
   const TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[],
   const TMapped extends boolean | undefined = undefined,
 >(
   path: CsvInput,
-  options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly columns: TColumns; },
+  options: CsvRequiredNamedRowsOptions<THeaders, TColumns, TMapped, 'columns'>,
 ): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns, TMapped | undefined>, void>;
+/** Stream row batches with an explicit choice of array or object output. Objects are keyed by the selected header names. */
 export function rows<
   const THeaders extends CsvHeaderSource,
   const TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined = undefined,
   const TMapped extends boolean | undefined = undefined,
 >(
   path: CsvInput,
-  options: CsvNamedRowsOptions<THeaders, TColumns, TMapped> & { readonly mapped: TMapped; },
+  options: CsvRequiredNamedRowsOptions<THeaders, TColumns, TMapped, 'mapped'>,
 ): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns | undefined, TMapped>, void>;
+/** Stream row batches addressed by header name. Set `headers: true` to consume the input header, or supply names in input order. */
 export function rows<
   const THeaders extends CsvHeaderSource,
   const TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined = undefined,
@@ -167,10 +177,12 @@ export function rows<
   path: CsvInput,
   options: CsvNamedRowsOptions<THeaders, TColumns, TMapped>,
 ): AsyncGenerator<CsvNamedRowsBatch<THeaders, TColumns | undefined, TMapped | undefined>, void>;
+/** Stream batches of string tuples projected by zero-based input index, in the requested column order. */
 export function rows<TColumns extends CsvColumns>(
   path: CsvInput,
   options: CsvProjectedRowsOptions<TColumns>,
 ): AsyncGenerator<CsvProjectedRow<TColumns>[], void>;
+/** Stream batches of materialized string arrays from a file or byte stream, in input order. */
 export function rows<TColumns extends CsvColumns | undefined = undefined>(
   path: CsvInput,
   options?: CsvRowsOptions<TColumns>,
@@ -386,11 +398,10 @@ async function* iteratePreparedRows(
 type BatchOptions = CsvBatchesOptions | CsvRawRecordBatchesOptions;
 
 /**
- * Stream native batches with explicit lifetime control.
+ * Stream disposable batches of original decompressed record bytes.
  *
- * Field batches provide low-allocation access to row views, byte ranges, and column data.
- * With `output: 'raw-records'`, batches expose original decompressed bytes for the literal LF
- * dialect. Filters use physical input indexes. Options are captured at invocation time.
+ * Raw-record output uses the literal LF dialect. Filters address physical input indexes.
+ * Options are captured at invocation time.
  * Use `for await (using batch of csv.batches(...))` to close each batch at the end of its iteration.
  *
  * @param path - A filesystem path or async iterable of byte chunks.
@@ -399,7 +410,9 @@ type BatchOptions = CsvBatchesOptions | CsvRawRecordBatchesOptions;
  * @throws {Error} During iteration when reading, parsing, or validation fails.
  */
 export function batches(path: CsvInput, options: CsvRawRecordBatchesOptions): AsyncGenerator<NativeCsvRawRecordBatch, void>;
+/** Stream disposable native field batches with row views, byte ranges, and column data. Close each batch after use. */
 export function batches(path: CsvInput, options?: CsvBatchesOptions): AsyncGenerator<NativeCsvBatch, void>;
+/** Stream disposable batches of parsed fields or original record bytes, depending on `output`. */
 export function batches(path: CsvInput, options: BatchOptions): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void>;
 export function batches(path: CsvInput, options: BatchOptions = {}): AsyncGenerator<NativeCsvBatch | NativeCsvRawRecordBatch, void> {
   return iterateBatches(path, snapshotCsvOptions(options));
@@ -432,11 +445,11 @@ async function* iterateBatches(path: CsvInput, options: BatchOptions): AsyncGene
 }
 
 /**
- * Count CSV records without materializing them.
+ * Count CSV records with optional predicates addressed by header name.
  *
  * Filters created with `csv.column()` and composed with `csv.all()`, `csv.any()`, or `csv.not()`
  * are evaluated by native fast paths. The input may be compressed or use automatic delimiter
- * detection.
+ * detection. With `headers: true`, the input header is consumed before counting data.
  *
  * @param path - A filesystem path or async iterable of byte chunks.
  * @param suppliedOptions - Input, filter, and validation settings.
@@ -447,6 +460,7 @@ export function count<const THeaders extends CsvHeaderSource>(
   path: CsvInput,
   suppliedOptions: CsvNamedCountOptions<THeaders>,
 ): Promise<number>;
+/** Count CSV records without materializing rows. Filters address zero-based input columns. */
 export function count(path: CsvInput, suppliedOptions?: CsvCountOptions): Promise<number>;
 export async function count(path: CsvInput, suppliedOptions: CsvCountOptions | CsvNamedCountOptions = {}): Promise<number> {
   if (suppliedOptions.headers === true) {
@@ -537,7 +551,7 @@ function shardingEncoding(options: CsvShardingOptions, operation: string): 'utf8
  * record-safe sharding helpers in one discoverable object.
  */
 export const csv = {
-  /** Build a reusable field transform, then bind it to physical input columns with on(). */
+  /** Build a reusable field transform, then bind it to physical input columns with `on()`. */
   transform,
   /**
    * Combine one or more filters with logical AND semantics.
@@ -554,9 +568,9 @@ export const csv = {
    */
   any,
   /**
-   * Select a zero-based physical CSV column for building reusable filters.
+   * Select a zero-based physical CSV column for building filters and transforms.
    * @param columnIndex - Column index from 0 through 2024.
-   * @returns An immutable column predicate builder.
+   * @returns An immutable column builder.
    */
   column,
   /**
@@ -608,7 +622,7 @@ export const csv = {
    * to access original decompressed records in the literal LF dialect.
    * Filters address the input record.
    * Close each yielded batch, or use `for await (using batch of ...)`.
-   * @param path - Path to the CSV file.
+   * @param path - A filesystem path or a single-pass source of CSV byte chunks.
    * @param options - File and parser options.
    * @returns An async generator of disposable native batches.
    */

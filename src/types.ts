@@ -133,9 +133,10 @@ export interface CsvTransform extends CsvTransformMethods {
   readonly on: CsvTransformChain['on'];
 }
 
-/** A physical input column can start a filter or a transform. */
+/** A zero-based input column with methods for building filters and transforms. */
 export interface CsvColumn extends CsvFilterColumn, CsvTransformMethods {}
 
+/** Field transforms to apply while producing parsed rows or field batches. */
 export interface CsvTransformOptions {
   /** Apply one chain per physical column to present, selected fields after filtering. */
   readonly transform?: readonly CsvTransform[] | undefined;
@@ -265,19 +266,29 @@ export interface CsvShard {
 }
 
 interface CsvRowSelectionOptions {
-  /** Number of initial input records to skip, including any header, before filtering. Defaults to zero. */
+  /**
+   * Number of initial input records to skip before filtering. Defaults to zero.
+   * The count includes headers and empty records, even with `headers: true` or `skipEmptyLines: true`.
+   * Use a non-negative safe integer.
+   */
   readonly skipRows?: number;
-  /** Ignore records with no bytes before their terminator. Defaults to false. */
+  /** Ignore empty records. Whitespace-only records and quoted empty fields are kept. Defaults to false. */
   readonly skipEmptyLines?: boolean;
-  /** Maximum number of matching rows to emit or count across the entire input. Defaults to unlimited. */
+  /** Maximum number of matching rows to emit or count across the input. Defaults to unlimited. Use a non-negative safe integer. */
   readonly limit?: number;
 }
 
-interface CsvDialectOptions {
+/** CSV quoting and record terminator settings. */
+export interface CsvDialectOptions {
   /** Treat double quotes as literal data when false. Defaults to true, which strict validation requires. */
   readonly quote?: boolean;
   /** End records at LF outside quotes and retain CR as data. The default recognizes CRLF, LF, and CR. */
   readonly recordDelimiter?: '\n';
+}
+
+interface CsvInputProjection {
+  /** Zero-based input column indexes to emit when reading rows, in the requested order. Defaults to all columns. */
+  readonly columns?: CsvColumns;
 }
 
 /**
@@ -290,15 +301,14 @@ interface CsvDialectOptions {
  * @typeParam TEncoding - Defaults to the native parser's labels. File and buffer
  * parsing accept the full {@link CsvEncoding} set.
  */
-export interface CsvParserOptions<TEncoding extends CsvFileEncoding = CsvNativeEncoding> extends CsvRowSelectionOptions, CsvDialectOptions {
+export interface CsvParserOptions<TEncoding extends CsvFileEncoding = CsvNativeEncoding>
+  extends CsvRowSelectionOptions, CsvDialectOptions, CsvInputProjection {
   /** Maximum parser-input bytes per record, including quotes and field separators and excluding the record terminator. */
   readonly maxRecordBytes?: number;
   /** Input field encoding used when decoding bytes into JavaScript strings. Defaults to `'utf8'`. */
   readonly encoding?: TEncoding;
   /** Field separator. Defaults to comma. File parsing also accepts `'auto'`. */
   readonly delimiter?: CsvDelimiter;
-  /** Physical columns to emit from each row, in the requested output order. */
-  readonly columns?: CsvColumns;
   /** Require exactly this many fields per row; malformed rows fail instead of being padded or truncated. */
   readonly fixedColumns?: number;
   /** Enable RFC-style quote and schema validation. Defaults to `false`. */
@@ -332,62 +342,60 @@ export interface CsvFileOptions extends CsvParserOptions<CsvFileEncoding> {
 /**
  * File options accepted by byte-offset sharding helpers.
  *
- * Compression is excluded because compressed byte streams cannot be split into
- * independently readable file ranges.
+ * Only the field delimiter and input encoding affect the boundary scan. The
+ * other file parser options can be reused when reading the resulting ranges.
  */
 export type CsvShardingOptions =
-  & Omit<CsvFileOptions, 'compression' | 'encoding' | 'maxRecordBytes' | keyof CsvRowSelectionOptions | keyof CsvDialectOptions>
+  & Omit<
+    CsvFileOptions,
+    'compression' | 'delimiter' | 'encoding' | 'maxRecordBytes' | keyof CsvRowSelectionOptions | keyof CsvDialectOptions
+  >
   & {
     /** Compression is unsupported for byte-offset sharding. */
     readonly compression?: never;
+    /** Field separator for the boundary scan. Supply a fixed delimiter. Defaults to comma. */
+    readonly delimiter?: CsvDelimiter;
     /** Sharding scans raw file bytes and supports native encodings only. */
     readonly encoding?: CsvNativeEncoding;
   };
 
-/** Native equality predicate used by projection and count fast paths. */
-export interface CsvEqualsFilter {
+interface CsvPhysicalFilter {
   /** Zero-based physical column to inspect. */
   readonly column: number;
+}
+
+/** Native equality predicate used by projection and count fast paths. */
+export interface CsvEqualsFilter extends CsvPhysicalFilter {
   /** Field bytes or text that must equal the input field. */
   readonly value: CsvFieldValue;
 }
 
 /** Native membership predicate used by projection and count fast paths. */
-export interface CsvInFilter {
-  /** Zero-based physical column to inspect. */
-  readonly column: number;
+export interface CsvInFilter extends CsvPhysicalFilter {
   /** Values for which the input field matches. */
   readonly values: readonly CsvFieldValue[];
 }
 
 /** Native inequality predicate used by projection and count fast paths. */
-export interface CsvNotEqualsFilter {
-  /** Zero-based physical column to inspect. */
-  readonly column: number;
+export interface CsvNotEqualsFilter extends CsvPhysicalFilter {
   /** Field bytes or text that must differ from the input field. */
   readonly notEquals: CsvFieldValue;
 }
 
 /** Native negative-membership predicate used by projection and count fast paths. */
-export interface CsvNotInFilter {
-  /** Zero-based physical column to inspect. */
-  readonly column: number;
+export interface CsvNotInFilter extends CsvPhysicalFilter {
   /** Values that the input field must not match. */
   readonly notIn: readonly CsvFieldValue[];
 }
 
 /** Native prefix predicate used by projection and count fast paths. */
-export interface CsvStartsWithFilter {
-  /** Zero-based physical column to inspect. */
-  readonly column: number;
+export interface CsvStartsWithFilter extends CsvPhysicalFilter {
   /** Field bytes or text that must occur at the start of the input field. */
   readonly prefix: CsvFieldValue;
 }
 
 /** Native regular-expression predicate used by projection and count fast paths. */
-export interface CsvRegexFilter {
-  /** Zero-based physical column to inspect. */
-  readonly column: number;
+export interface CsvRegexFilter extends CsvPhysicalFilter {
   /** Validated pattern created by `csv.re()`. */
   readonly regex: CsvRegex;
 }
@@ -413,9 +421,7 @@ export type CsvNativeFilter =
  * `equalsFilter` and `filters` are mutually exclusive. When `filters` contains
  * several entries, the native path combines them with an AND operation.
  */
-export interface CsvNativeProjectionOptions {
-  /** Physical columns to emit, in output order. */
-  readonly columns?: CsvColumns;
+export interface CsvNativeProjectionOptions extends CsvInputProjection {
   /** One equality predicate on a physical column. */
   readonly equalsFilter?: CsvEqualsFilter;
   /** Native predicates combined for the operation. */
@@ -457,17 +463,26 @@ export interface CsvApiFileOptions extends CsvFileOptions {
   readonly where?: CsvFilter;
 }
 
-/** Retains the literal input indexes and their order for projected row types. */
-export interface CsvColumnSelection<TColumns extends CsvColumns | undefined> {
-  /** Physical columns to emit from each row, in the requested output order. */
+type CsvIndexedProjection<TColumns extends CsvColumns | undefined> = {
+  /** Zero-based physical column indexes to emit, in the requested output order. Defaults to all columns. */
   readonly columns?: TColumns;
-}
+};
 
-/** Shared operation properties have declarations that editors can use for hover documentation. */
-interface CsvOperationOptions<TColumns extends CsvColumns | undefined>
-  extends CsvColumnSelection<TColumns>, CsvRowSelectionOptions, CsvDialectOptions {
+/** Retains the literal input indexes and their order for projected row types. */
+export interface CsvColumnSelection<TColumns extends CsvColumns | undefined> extends CsvIndexedProjection<TColumns> {}
+
+type CsvRequiredIndexedProjection<TColumns extends CsvColumns> = {
+  /** Zero-based physical column indexes to emit, in the requested output order. */
+  readonly columns: TColumns;
+};
+
+interface CsvIndexedFilterOptions {
   /** Filter records using predicates on the physical input columns. */
   readonly where?: CsvFilter | undefined;
+}
+
+/** Record selection and validation shared by buffer and file operations. */
+interface CsvOperationOptions extends CsvRowSelectionOptions {
   /** Maximum bytes in a logical record after transcoding, excluding its record terminator. */
   readonly maxRecordBytes?: number;
   /** Field separator. Defaults to comma. File parsing also accepts `'auto'`. */
@@ -484,12 +499,15 @@ interface CsvOperationOptions<TColumns extends CsvColumns | undefined>
   readonly chunkSize?: number;
 }
 
-/** File operations support encoding detection and streamed decompression. */
-interface CsvFileOperationOptions<TColumns extends CsvColumns | undefined> extends CsvOperationOptions<TColumns> {
-  /** Defaults to `'auto'`, probing up to 64 KiB after decompression, independently of the delimiter. */
-  readonly encoding?: CsvFileEncoding;
+interface CsvCompressionOptions {
   /** Compression format or ZIP entry selection. Defaults to `'auto'`; `'none'` skips detection. */
   readonly compression?: CsvCompression;
+}
+
+/** File operations support encoding detection and streamed decompression. */
+interface CsvFileOperationOptions extends CsvOperationOptions, CsvCompressionOptions {
+  /** Defaults to `'auto'`, probing up to 64 KiB after decompression, independently of the delimiter. */
+  readonly encoding?: CsvFileEncoding;
 }
 
 interface CsvNonStrictOperationOptions {
@@ -500,15 +518,21 @@ interface CsvNonStrictOperationOptions {
 interface CsvStrictOperationOptions {
   /** Validate physical records before filtering or projection. */
   readonly strict: true;
+  /** Strict validation requires double quotes to be interpreted as CSV quoting. */
   readonly quote?: true;
+  /** Strict validation uses the default record delimiters CRLF, LF, and CR. */
   readonly recordDelimiter?: undefined;
 }
 
-/** Mapping the shared properties once gives both validation modes the same documented editor symbols. */
-type CsvValidationOptions<TOptions> = Readonly<TOptions> & (CsvNonStrictOperationOptions | CsvStrictOperationOptions);
+/** Dialect choices as constrained by strict validation. */
+export type CsvOperationDialect = (CsvNonStrictOperationOptions & CsvDialectOptions) | CsvStrictOperationOptions;
+
+// Direct readonly property declarations retain their docs in both TypeScript language servers.
+type CsvValidationOptions<TOptions> = TOptions & CsvOperationDialect;
 
 type CsvParseBaseOptions =
-  & Omit<CsvOperationOptions<undefined>, 'columns'>
+  & CsvOperationOptions
+  & CsvIndexedFilterOptions
   & CsvTransformOptions
   & {
     /** Input field encoding used when decoding bytes into JavaScript strings. Defaults to `'utf8'`. */
@@ -517,35 +541,40 @@ type CsvParseBaseOptions =
 
 /** Options for parsing an in-memory buffer into materialized rows. */
 export type CsvParseOptions<TColumns extends CsvColumns | undefined = undefined> = CsvValidationOptions<
-  CsvParseBaseOptions & CsvColumnSelection<TColumns>
+  CsvParseBaseOptions & CsvIndexedProjection<TColumns>
 >;
 
 /** Buffer options that guarantee the specified projection for every returned record. */
 export type CsvProjectedParseOptions<TColumns extends CsvColumns> = CsvValidationOptions<
-  CsvParseBaseOptions & Required<CsvColumnSelection<TColumns>>
+  CsvParseBaseOptions & CsvRequiredIndexedProjection<TColumns>
 >;
 
-type CsvRowsBaseOptions =
-  & Omit<CsvFileOperationOptions<undefined>, 'columns'>
+interface CsvIndexedHeaderOptions {
+  /** Set `headers` to `true` to read the input header, or supply names to address columns by name. */
+  readonly headers?: undefined;
+}
+
+/** Indexed row options shared by the projected and unprojected overloads. */
+export type CsvIndexedRowsBaseOptions =
+  & CsvFileOperationOptions
   & CsvTransformOptions
+  & CsvIndexedFilterOptions
+  & CsvIndexedHeaderOptions
   & {
+    /** Emit array rows. Object rows require `headers` and `mapped: true`. */
+    readonly mapped?: false;
     /** Refill the batch and its row arrays across iterations. Copy any row you want to keep. Defaults to false. */
     readonly reuseArrays?: boolean;
   };
 
-type CsvIndexedRowsBaseOptions = CsvRowsBaseOptions & {
-  readonly headers?: undefined;
-  readonly mapped?: false;
-};
-
 /** Options for streaming materialized rows in file order. */
 export type CsvRowsOptions<TColumns extends CsvColumns | undefined = undefined> = CsvValidationOptions<
-  CsvIndexedRowsBaseOptions & CsvColumnSelection<TColumns>
+  CsvIndexedRowsBaseOptions & CsvIndexedProjection<TColumns>
 >;
 
 /** Row options that guarantee the specified projection for every emitted record. */
 export type CsvProjectedRowsOptions<TColumns extends CsvColumns> = CsvValidationOptions<
-  CsvIndexedRowsBaseOptions & Required<CsvColumnSelection<TColumns>>
+  CsvIndexedRowsBaseOptions & CsvRequiredIndexedProjection<TColumns>
 >;
 
 /** Resolve a header name to a builder for filters and transforms on its physical column. */
@@ -554,65 +583,129 @@ export type CsvHeaderColumn<TName extends string = string> = (name: TName) => Cs
 /** Read column names from the input header or supply names in physical input order. */
 export type CsvHeaderSource = true | readonly string[];
 
+/** Names known at compile time, or any string when the names come from the input. */
 export type CsvHeaderName<THeaders extends CsvHeaderSource> = THeaders extends readonly string[] ? THeaders[number] : string;
 
-interface CsvNamedFilterOptions<THeaders extends CsvHeaderSource> {
-  /** Read and consume the first record with `true`. An array assigns unique names in physical input order. */
+type CsvNamedFilterOptions<THeaders extends CsvHeaderSource> = {
+  /**
+   * Read and consume the first record with `true`, or the first nonempty record with `skipEmptyLines`.
+   * Supply an array of unique names in physical input order to assign names without consuming a record.
+   */
   readonly headers: THeaders;
   /** A filter or a callback that builds a filter using input header names. */
   readonly where?: CsvFilter | ((column: CsvHeaderColumn<NoInfer<CsvHeaderName<THeaders>>>) => CsvFilter) | undefined;
-}
+};
+
+type CsvNamedRowsCoreOptions<THeaders extends CsvHeaderSource, TMapped extends boolean | undefined> =
+  & CsvFileOperationOptions
+  & CsvNamedFilterOptions<THeaders>
+  & {
+    /** Transform chains or a callback that builds chains using input header names. */
+    readonly transform?:
+      | readonly CsvTransform[]
+      | ((column: CsvHeaderColumn<NoInfer<CsvHeaderName<THeaders>>>) => readonly CsvTransform[])
+      | undefined;
+    /** Refill batches and rows in array mode. Copy rows that need to outlive the current batch. Defaults to false. */
+    readonly reuseArrays?: TMapped extends true ? false : boolean;
+  };
+
+type CsvNamedColumns<TColumns> = {
+  /** Unique header names to emit, in the requested output order. Defaults to all columns. */
+  readonly columns?: TColumns;
+};
+
+type CsvRequiredNamedColumns<TColumns> = {
+  /** Unique header names to emit, in the requested output order. */
+  readonly columns: TColumns;
+};
+
+type CsvMappedOutput<TMapped> = {
+  /** Emit fresh objects keyed by the selected header names. Defaults to array rows. */
+  readonly mapped?: TMapped;
+};
+
+type CsvRequiredMappedOutput<TMapped> = {
+  /** Emit fresh objects keyed by the selected header names when true. */
+  readonly mapped: TMapped;
+};
+
+/** Named row options shared by the array and object output overloads. */
+export type CsvNamedRowsBaseOptions<
+  THeaders extends CsvHeaderSource,
+  TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined,
+  TMapped extends boolean | undefined,
+> = CsvNamedRowsCoreOptions<THeaders, TMapped> & CsvNamedColumns<TColumns> & CsvMappedOutput<TMapped>;
 
 /** Stream rows with names from the file header or from the caller. */
 export type CsvNamedRowsOptions<
   THeaders extends CsvHeaderSource = readonly string[],
   TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined = readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined,
   TMapped extends boolean | undefined = boolean | undefined,
+> = CsvValidationOptions<CsvNamedRowsBaseOptions<THeaders, TColumns, TMapped>>;
+
+/** Named row options with an explicit projection, output shape, or both. */
+export type CsvRequiredNamedRowsOptions<
+  THeaders extends CsvHeaderSource,
+  TColumns extends readonly NoInfer<CsvHeaderName<THeaders>>[] | undefined,
+  TMapped extends boolean | undefined,
+  TRequired extends 'columns' | 'mapped',
 > = CsvValidationOptions<
-  & Omit<CsvRowsBaseOptions, 'where' | 'transform' | 'reuseArrays'>
-  & CsvNamedFilterOptions<THeaders>
-  & {
-    /** Header names to emit, in projection order. */
-    readonly columns?: TColumns;
-    /** Emit fresh objects keyed by header name. Defaults to array rows. */
-    readonly mapped?: TMapped;
-    /** Transform chains or a callback that builds chains using input header names. */
-    readonly transform?:
-      | readonly CsvTransform[]
-      | ((column: CsvHeaderColumn<NoInfer<CsvHeaderName<THeaders>>>) => readonly CsvTransform[])
-      | undefined;
-    /** Refill batches and rows in array mode. Copy rows that need to outlive the current batch. */
-    readonly reuseArrays?: TMapped extends true ? false : boolean;
-  }
+  & CsvNamedRowsCoreOptions<THeaders, TMapped>
+  & ('columns' extends TRequired ? CsvRequiredNamedColumns<TColumns> : CsvNamedColumns<TColumns>)
+  & ('mapped' extends TRequired ? CsvRequiredMappedOutput<TMapped> : CsvMappedOutput<TMapped>)
 >;
 
 /** Batches of parsed fields, optionally projected after validation of the source row. */
 export type CsvBatchesOptions =
   & CsvTransformOptions
-  & { readonly output?: 'fields'; }
-  & CsvValidationOptions<CsvFileOperationOptions<CsvColumns | undefined>>;
+  & {
+    /** Return parsed field batches. This is the default output. */
+    readonly output?: 'fields';
+  }
+  & CsvValidationOptions<CsvFileOperationOptions & CsvIndexedProjection<CsvColumns | undefined> & CsvIndexedFilterOptions>;
 
 /** Batches of original decompressed records using the literal LF dialect. */
 export type CsvRawRecordBatchesOptions =
-  & Omit<CsvFileOperationOptions<undefined>, 'encoding'>
+  & CsvOperationOptions
+  & CsvCompressionOptions
+  & CsvIndexedFilterOptions
   & CsvNonStrictOperationOptions
   & {
+    /** Return original decompressed record bytes. Requires `quote: false` and `recordDelimiter: '\n'`. */
     readonly output: 'raw-records';
+    /** Interpret double quotes as ordinary bytes for raw-record output. */
     readonly quote: false;
+    /** Terminate raw records at LF and retain any CR as data. */
     readonly recordDelimiter: '\n';
+    /** Raw-record batches contain complete records. Use parsed field output to select columns. */
+    readonly columns?: undefined;
     /** Encoding for filter comparisons. Defaults to UTF-8. Output bytes are unchanged. */
     readonly encoding?: CsvNativeEncoding;
+    /** For field transforms, use parsed field output instead. */
     readonly transform?: undefined;
   };
 
+/** Indexed count options before dialect validation. */
+export type CsvCountBaseOptions = CsvCountOperationOptions & CsvIndexedFilterOptions & CsvIndexedHeaderOptions;
+
+type CsvCountOperationOptions =
+  & CsvFileOperationOptions
+  & {
+    /** Optional input column indexes to validate. Counting always uses the original records. */
+    readonly columns?: CsvColumns | undefined;
+  };
+
 /** Options for counting with zero-based column indexes. */
-export type CsvCountOptions = CsvValidationOptions<
-  CsvFileOperationOptions<CsvColumns | undefined> & { readonly headers?: undefined; }
->;
+export type CsvCountOptions = CsvValidationOptions<CsvCountBaseOptions>;
+
+/** Options shared by counts with caller-supplied names or a header read from input. */
+export type CsvNamedCountBaseOptions<THeaders extends CsvHeaderSource> =
+  & CsvCountOperationOptions
+  & CsvNamedFilterOptions<THeaders>;
 
 /** Count records using optional predicates addressed by header name. */
 export type CsvNamedCountOptions<THeaders extends CsvHeaderSource = CsvHeaderSource> = CsvValidationOptions<
-  Omit<CsvFileOperationOptions<CsvColumns | undefined>, 'where'> & CsvNamedFilterOptions<THeaders>
+  CsvNamedCountBaseOptions<THeaders>
 >;
 
 /**

@@ -190,6 +190,13 @@ void defineRowsOptions(conditionalNamedOptions);
 void csv.count(path, { headers, where: (column) => column('stat').equals('SP') });
 // @ts-expect-error Count helpers check the supplied header names, too.
 void defineCountOptions({ headers, where: (column) => column('stat').equals('SP') });
+// @ts-expect-error Strict row options require CSV quoting.
+void defineRowsOptions({ headers: true, strict: true, quote: false });
+// @ts-expect-error Strict count options require the default record delimiters.
+void defineCountOptions({ headers, strict: true, recordDelimiter: '\n' });
+declare const conditionalDialect: { headers: true; strict: false; } | { headers: true; strict: true; quote: false; };
+// @ts-expect-error Every option branch must use a valid dialect.
+void defineRowsOptions(conditionalDialect);
 
 const strictSchema = {
   strict: true,
