@@ -798,6 +798,7 @@ public:
     mode_ = output_mode::batch;
     batch_ = batch.get();
     direct_projection_ = prepared_direct_projection_;
+    const auto first_physical_row = physical_rows_;
     parse_projected_batch(data, len, final, prepared_quoted_records_);
     if (!batch->quoted_rows.empty()) {
       batch->quoted_rows.resize(batch->row_offsets.size() - 1, 0);
@@ -807,6 +808,12 @@ public:
       filtered_batch_data_size_ = batch->data.size();
       filtered_batch_field_count_ = batch->field_offsets.size() - 1;
       filtered_batch_row_count_ = batch->row_offsets.size() - 1;
+      const auto physical_rows = physical_rows_ - first_physical_row;
+      // Decoding buffered masks costs extra on accepted rows. Use them on wide
+      // records with few predicates when the previous batch rejected most rows.
+      defer_quoted_offsets_ = prepared_quoted_records_ && fixed_columns_ >= 16 && fixed_columns_ <= max_quoted_fields &&
+                              filters_.size() <= 3 && physical_rows != 0 &&
+                              filtered_batch_row_count_ <= physical_rows / 2;
     }
     batch_ = nullptr;
     return parse_failed_ ? nullptr : batch.release();
@@ -1020,6 +1027,7 @@ public:
     filtered_batch_data_size_ = 0;
     filtered_batch_field_count_ = 0;
     filtered_batch_row_count_ = 0;
+    defer_quoted_offsets_ = false;
     field_in_arena_ = false;
     complete_quoted_field_has_escape_ = false;
   }
@@ -1739,8 +1747,50 @@ private:
     return lf != nullptr && lf != data && (lf[-1] == '"' || (lf[-1] == '\r' && lf - data >= 2 && lf[-2] == '"'));
   }
 
-  HWY_ATTR size_t scan_quoted_fields(const uint8_t* data, size_t len, quoted_field_ends& ends,
-                                     size_t& field_count) const {
+  static void append_quoted_field_ends(quoted_field_ends& ends, size_t& field_count, size_t offset, uint64_t closes) {
+    while (closes != 0) {
+      ends[field_count++] = static_cast<uint16_t>(offset + std::countr_zero(closes));
+      closes &= closes - 1;
+    }
+  }
+
+  struct quoted_field_masks {
+    struct block {
+      uint64_t closes;
+      uint16_t offset;
+      uint8_t fields_through;
+    };
+
+    // Each stored mask contains at least one field end.
+    std::array<block, max_quoted_fields> blocks;
+    size_t size = 0;
+
+    size_t end_at(size_t column, const quoted_field_ends& scalar_ends) const {
+      if (size == 0 || column >= blocks[size - 1].fields_through)
+        return scalar_ends[column];
+      size_t index = 0;
+      size_t first_column = 0;
+      while (column >= blocks[index].fields_through) {
+        first_column = blocks[index++].fields_through;
+      }
+      uint64_t closes = blocks[index].closes;
+      for (size_t skip = first_column; skip < column; ++skip) {
+        closes &= closes - 1;
+      }
+      return blocks[index].offset + std::countr_zero(closes);
+    }
+
+    void expand(quoted_field_ends& ends) const {
+      size_t column = 0;
+      for (size_t index = 0; index < size; ++index) {
+        append_quoted_field_ends(ends, column, blocks[index].offset, blocks[index].closes);
+      }
+    }
+  };
+
+  template <bool defer_offsets = false>
+  HWY_ATTR size_t scan_quoted_fields(const uint8_t* data, size_t len, quoted_field_ends& ends, size_t& field_count,
+                                     quoted_field_masks* masks = nullptr) const {
 #if defined(__aarch64__)
     constexpr size_t lanes = 64;
     auto matches = [](uint8x16x4_t bytes, uint8_t value) {
@@ -1789,11 +1839,16 @@ private:
       // Only boundaries before the first exception belong to the verified prefix.
       if (unmatched != 0)
         closes &= (unmatched & -unmatched) - 1;
-      if (field_count + std::popcount(closes) > ends.size())
+      const size_t end_count = std::popcount(closes);
+      if (field_count + end_count > ends.size())
         return 0;
-      while (closes != 0) {
-        ends[field_count++] = static_cast<uint16_t>(block + std::countr_zero(closes));
-        closes &= closes - 1;
+      if constexpr (defer_offsets) {
+        if (closes != 0) {
+          field_count += end_count;
+          masks->blocks[masks->size++] = {closes, static_cast<uint16_t>(block), static_cast<uint8_t>(field_count)};
+        }
+      } else {
+        append_quoted_field_ends(ends, field_count, block, closes);
       }
       if (unmatched != 0) {
         const size_t end = block + std::countr_zero(unmatched);
@@ -1807,7 +1862,11 @@ private:
       }
     }
     // Finish a short tail or disambiguate a delimiter at the start of a quoted payload.
-    size_t cursor = field_count == 0 ? 0 : ends[field_count - 1] + 2;
+    size_t cursor = 0;
+    if (field_count != 0) {
+      const size_t last = defer_offsets ? masks->end_at(field_count - 1, ends) : ends[field_count - 1];
+      cursor = last + 2;
+    }
     while (cursor < len && data[cursor] == '"' && field_count < ends.size()) {
       const auto* close = static_cast<const uint8_t*>(std::memchr(data + cursor + 1, '"', len - cursor - 1));
       if (close == nullptr || static_cast<size_t>(close - data) + 1 >= len)
@@ -1827,12 +1886,14 @@ private:
     if (capturing_header())
       return 0;
     quoted_field_ends ends;
+    quoted_field_masks masks;
     size_t field_count = 0;
-    const size_t consumed = scan_quoted_fields(data, std::min(available, max_quoted_record_bytes), ends, field_count);
+    const size_t len = std::min(available, max_quoted_record_bytes);
+    const bool defer_offsets = defer_quoted_offsets_;
+    const size_t consumed = defer_offsets ? scan_quoted_fields<true>(data, len, ends, field_count, &masks)
+                                          : scan_quoted_fields(data, len, ends, field_count);
     if (consumed == 0)
       return 0;
-    const size_t cursor = ends[field_count - 1] + 2;
-
     // Let finish_row report the physical width mismatch, even if a filter would reject this record.
     if (fixed_columns_ != 0 && field_count != fixed_columns_) {
       return 0;
@@ -1850,10 +1911,11 @@ private:
       return consumed;
     }
 
-    const auto field_at = [&](size_t column) {
+    const auto field_at = [&](size_t column, const quoted_field_masks* index = nullptr) {
       // A closing quote, delimiter and opening quote separate consecutive payloads.
-      const size_t start = column == 0 ? 1 : ends[column - 1] + 3;
-      return std::string_view(reinterpret_cast<const char*>(data + start), ends[column] - start);
+      const auto end_at = [&](size_t i) { return index == nullptr ? ends[i] : index->end_at(i, ends); };
+      const size_t start = column == 0 ? 1 : end_at(column - 1) + 3;
+      return std::string_view(reinterpret_cast<const char*>(data + start), end_at(column) - start);
     };
     for (const auto& filter : filters_) {
       if (filter.kind == row_filter_kind::all_of) {
@@ -1864,7 +1926,8 @@ private:
         ++physical_rows_;
         return consumed;
       }
-      const bool equal = field_equals_filter(field_at(filter.column), filter.value, filter.value_len);
+      const bool equal = field_equals_filter(field_at(filter.column, defer_offsets ? &masks : nullptr), filter.value,
+                                             filter.value_len);
       if (equal != (filter.kind == row_filter_kind::equals)) {
         ++physical_rows_;
         return consumed;
@@ -1876,7 +1939,10 @@ private:
       ++physical_rows_;
       return consumed;
     }
+    if (defer_offsets)
+      masks.expand(ends);
 
+    const size_t cursor = ends[field_count - 1] + 2;
     const size_t row_start = batch_->data.size();
     if constexpr (output_fields == quoted_record_output::projection) {
       const bool transcode = layout_ == batch_layout::utf8 && encoding_ == csv_encoding::latin1;
@@ -3374,6 +3440,7 @@ private:
   size_t filtered_batch_data_size_ = 0;
   size_t filtered_batch_field_count_ = 0;
   size_t filtered_batch_row_count_ = 0;
+  bool defer_quoted_offsets_ = false;
   std::vector<uint32_t> owned_selected_columns_;
   std::vector<uint8_t> owned_filter_values_;
   std::vector<uint32_t> owned_filter_offsets_;

@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -1378,6 +1379,63 @@ TEST_CASE("fixed Latin-1 rows reject bad physical widths after early filter reje
                                : "fixed row column count mismatch at record 1, field 4"));
     csv_parser_destroy(parser);
   }
+}
+
+TEST_CASE("filtered quoted batches keep field boundaries after a rejected batch") {
+  void* parser = csv_parser_create_latin1_quoted_rows(';', 30);
+  REQUIRE(parser != nullptr);
+  const uint8_t values[] = "02EX";
+  const uint32_t offsets[] = {0, 2, 4};
+  const uint32_t filters[] = {1, 5, 0, 1, 5, 19, 1, 1, 7, 2, 0, 0}; // Status equals 02 and state differs from EX.
+  REQUIRE(csv_parser_prepare(parser, false, nullptr, 0, filters, 3, values, 4, offsets, 2));
+
+  std::vector<std::string> matching;
+  for (size_t column = 0; column < 30; ++column)
+    matching.push_back("field " + std::to_string(column));
+  matching[5] = "02";
+  matching[14] = "embedded;separator\nand newline";
+  matching[19] = "SP";
+  matching[29].clear();
+
+  const auto encode = [](const auto& fields, std::string_view terminator) {
+    std::string record;
+    for (const auto& field : fields) {
+      if (!record.empty())
+        record += ';';
+      record += '"' + field + '"';
+    }
+    return record + std::string(terminator);
+  };
+  const auto write = [&](const std::string& input, bool final) {
+    return csv_parser_write_prepared_batch(parser, reinterpret_cast<const uint8_t*>(input.data()), input.size(), final);
+  };
+
+  auto rejected = matching;
+  rejected[5] = "03";
+  void* first = write(encode(rejected, "\n"), false);
+  REQUIRE(first != nullptr);
+  REQUIRE(csv_batch_row_count(first) == 0);
+  csv_batch_destroy(first);
+
+  SECTION("accepted rows expand both the SIMD blocks and the scalar tail") {
+    auto foreign = matching;
+    foreign[19] = "EX";
+    const std::string input = encode(matching, "\r\n") + encode(foreign, "\n") + encode(matching, "\n");
+    std::vector<std::vector<std::string>> rows;
+    std::vector<uint8_t> flags;
+    append_batch_rows(write(input, true), rows, &flags);
+    REQUIRE(rows == std::vector{matching, matching});
+  }
+
+  SECTION("rejected rows still validate their physical width") {
+    const size_t width = GENERATE(29, 31);
+    rejected.resize(width);
+    REQUIRE(write(encode(rejected, "\n"), true) == nullptr);
+    const auto expected = "fixed row column count mismatch at record 2, field " + std::to_string(width);
+    REQUIRE(std::string_view(csv_parser_last_error(parser)) == expected);
+  }
+
+  csv_parser_destroy(parser);
 }
 
 TEST_CASE("native C ABI stops after definitive Boolean rejection but keeps CSV structure") {
