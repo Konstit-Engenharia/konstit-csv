@@ -3,6 +3,7 @@
 #include "regex_replacement.hpp"
 #include <ankerl/unordered_dense.h>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -31,10 +32,14 @@ enum class transform_kind : uint32_t {
 };
 
 struct field_transform {
+  struct lookup_hash : ankerl::unordered_dense::hash<std::string_view> {
+    using is_transparent = void;
+  };
+
   transform_kind kind;
   std::string search;
   std::string replacement;
-  ankerl::unordered_dense::map<std::string, std::string> values;
+  ankerl::unordered_dense::map<std::string, std::string, lookup_hash, std::equal_to<>> values;
   std::optional<std::string> default_value;
   const regex_replacement* regex = nullptr;
 };
@@ -75,6 +80,7 @@ private:
     // On ASCII without diacritics, only trimming and the last case conversion affect the output.
     bool ascii_cleanup = true;
     bool trim_ascii = false;
+    bool lookup_only = true;
     std::optional<transform_kind> ascii_case;
     const latin1_cleanup_table* latin1_table = nullptr;
     bool latin1_trim_only = false;

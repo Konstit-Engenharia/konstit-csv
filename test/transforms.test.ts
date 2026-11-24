@@ -555,6 +555,18 @@ test('map uses the default only for present fields missing from the map', async 
   expect(() => csv.transform().map(values, '\ud800')).toThrow('well-formed');
 });
 
+test.each(['utf8', 'latin1'] as const)('map-only chains pass each result to the next lookup (%s)', (encoding) => {
+  const first = new Map([['ação', 'intermédio'], ['solo', 'unchanged'], ['', ''], ['a\0b', 'binary']]);
+  const second = new Map([['intermédio', 'final'], ['', 'blank'], ['binary', 'a\0z'], ['fallback', 'default']]);
+  const transform = [csv.column(0).map(first, 'fallback').map(second)];
+  const input = Buffer.from('ação\nsolo\n"a\0b"\n""\nunknown', encoding);
+
+  for (const strict of [false, true]) {
+    using parser = new NativeCsvParser({ encoding, strict, transform });
+    expect(parser.write(input, true)).toEqual([['final'], ['unchanged'], ['a\0z'], ['blank'], ['default']]);
+  }
+});
+
 test('map snapshots own enumerable entries from plain objects', async () => {
   const states = { SP: 'São Paulo', ['__proto__']: 'literal key', get: 'read', entries: '' };
   Object.defineProperty(states, 'hidden', { value: 'hidden entry' });

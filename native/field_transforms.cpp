@@ -192,6 +192,7 @@ bool field_transforms::add(uint32_t column, uint32_t kind, std::optional<std::st
     columns_.resize(static_cast<size_t>(column) + 1);
   auto& chain = columns_[column];
   const auto operation = static_cast<transform_kind>(kind);
+  chain.lookup_only = chain.lookup_only && operation == transform_kind::lookup;
   switch (operation) {
   case transform_kind::trim:
     chain.trim_ascii = true;
@@ -373,6 +374,14 @@ void field_transforms::append_ascii(std::string& destination, size_t column, std
   });
 }
 
+namespace {
+const std::string* lookup_replacement(const field_transform& step, std::string_view field) {
+  if (const auto entry = step.values.find(field); entry != step.values.end())
+    return &entry->second;
+  return step.default_value ? &*step.default_value : nullptr;
+}
+} // namespace
+
 bool field_transforms::append(std::string& destination, size_t column, std::string_view field,
                               bool known_ascii_without_diacritics) const {
   if (!has_steps(column)) {
@@ -384,6 +393,15 @@ bool field_transforms::append(std::string& destination, size_t column, std::stri
     append_ascii(destination, column, field);
     return true;
   }
+  if (chain.lookup_only) {
+    for (const auto& step : chain.steps) {
+      if (const auto* replacement = lookup_replacement(step, field))
+        field = *replacement;
+    }
+    destination.append(field);
+    return true;
+  }
+
   std::string value{field};
   for (const auto& step : chain.steps) {
     switch (step.kind) {
@@ -401,10 +419,8 @@ bool field_transforms::append(std::string& destination, size_t column, std::stri
         value = remove_diacritics(value);
       break;
     case transform_kind::lookup:
-      if (auto it = step.values.find(value); it != step.values.end())
-        value = it->second;
-      else if (step.default_value.has_value())
-        value = *step.default_value;
+      if (const auto* replacement = lookup_replacement(step, value))
+        value = *replacement;
       break;
     case transform_kind::date_ymd:
     case transform_kind::date_dmy:
