@@ -192,7 +192,7 @@ bool field_transforms::add(uint32_t column, uint32_t kind, std::optional<std::st
     columns_.resize(static_cast<size_t>(column) + 1);
   auto& chain = columns_[column];
   const auto operation = static_cast<transform_kind>(kind);
-  chain.lookup_only = chain.lookup_only && operation == transform_kind::lookup;
+  chain.view_only = chain.view_only && (operation == transform_kind::trim || operation == transform_kind::lookup);
   switch (operation) {
   case transform_kind::trim:
     chain.trim_ascii = true;
@@ -393,9 +393,11 @@ bool field_transforms::append(std::string& destination, size_t column, std::stri
     append_ascii(destination, column, field);
     return true;
   }
-  if (chain.lookup_only) {
+  if (chain.view_only) {
     for (const auto& step : chain.steps) {
-      if (const auto* replacement = lookup_replacement(step, field))
+      if (step.kind == transform_kind::trim)
+        field = trim(field);
+      else if (const auto* replacement = lookup_replacement(step, field))
         field = *replacement;
     }
     destination.append(field);

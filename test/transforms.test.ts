@@ -567,6 +567,24 @@ test.each(['utf8', 'latin1'] as const)('map-only chains pass each result to the 
   }
 });
 
+test.each(['utf8', 'latin1'] as const)('trim and map chains apply each step in order (%s)', (encoding) => {
+  const whitespace = encoding === 'utf8' ? '\u2003' : '\u0085';
+  const first = new Map([['ação', '  mapped  '], ['', 'empty']]);
+  const second = new Map([['mapped', 'matched'], ['fallback', 'default']]);
+  const transform = [
+    csv.column(0).trim().map(first),
+    csv.column(1).trim().map(first, ' fallback ').trim().map(second),
+  ];
+  const input = Buffer.from(
+    `${whitespace}ação\u00a0;${whitespace}ação\u00a0\n" \t ";${whitespace}\u00a0\n${whitespace}miss\u00a0;missing`,
+    encoding,
+  );
+  for (const strict of [false, true]) {
+    using parser = new NativeCsvParser({ delimiter: ';', encoding, strict, transform });
+    expect(parser.write(input, true)).toEqual([['  mapped  ', 'matched'], ['empty', 'empty'], ['miss', 'default']]);
+  }
+});
+
 test('map snapshots own enumerable entries from plain objects', async () => {
   const states = { SP: 'São Paulo', ['__proto__']: 'literal key', get: 'read', entries: '' };
   Object.defineProperty(states, 'hidden', { value: 'hidden entry' });

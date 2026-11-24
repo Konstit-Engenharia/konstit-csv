@@ -80,7 +80,7 @@ private:
     // On ASCII without diacritics, only trimming and the last case conversion affect the output.
     bool ascii_cleanup = true;
     bool trim_ascii = false;
-    bool lookup_only = true;
+    bool view_only = true;
     std::optional<transform_kind> ascii_case;
     const latin1_cleanup_table* latin1_table = nullptr;
     bool latin1_trim_only = false;
