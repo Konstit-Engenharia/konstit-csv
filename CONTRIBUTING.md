@@ -129,9 +129,9 @@ The native library must provide all symbols required by the TypeScript bindings.
 Imports fail immediately when a symbol is missing. Rebuild the library from the
 matching source revision when using `CSV_NATIVE_LIBRARY_PATH`.
 
-The supported native targets are Clang C++20 builds for macOS ARM64/x64 and
-Linux x64. ARM64 requires NEON, and x64 requires AVX2; CPUs without those
-instruction sets are not supported.
+The native library uses C++23 and builds with Clang for macOS ARM64/x64 and
+Linux x64. Use a C++ standard library that provides `std::string::resize_and_overwrite`.
+ARM64 requires NEON, and x64 requires AVX2.
 
 On macOS, build and stage the Linux x64 prebuild with Docker Desktop:
 

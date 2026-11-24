@@ -543,8 +543,11 @@ HWY_ATTR void append_latin1(std::string& out, const uint8_t* data, size_t len) {
         const auto leading = hn::Or(hn::ShiftRight<6>(bytes), leading_bits);
         const auto trailing = hn::Or(hn::And(bytes, trailing_mask), trailing_bits);
         const size_t offset = out.size();
-        out.resize(offset + lanes * 2);
-        hn::StoreInterleaved2(leading, trailing, du8, reinterpret_cast<uint8_t*>(out.data() + offset));
+        const size_t end = offset + lanes * 2;
+        out.resize_and_overwrite(end, [&](char* output, size_t) HWY_ATTR noexcept {
+          hn::StoreInterleaved2(leading, trailing, du8, reinterpret_cast<uint8_t*>(output + offset));
+          return end;
+        });
         i += lanes;
         continue;
       }
@@ -1865,7 +1868,7 @@ private:
       return consumed;
     }
 
-    size_t output = batch_->data.size();
+    const size_t row_start = batch_->data.size();
     if constexpr (output_fields == quoted_record_output::projection) {
       const bool transcode = layout_ == batch_layout::utf8 && encoding_ == csv_encoding::latin1;
       for (size_t index = 0; index < selected_columns_len_; ++index) {
@@ -1889,7 +1892,7 @@ private:
       }
     } else if (layout_ == batch_layout::latin1_quoted_spans && prepared_configuration_) {
       batch_->data.append(reinterpret_cast<const char*>(data), cursor);
-      finish_quoted_spans(output, ends, field_count);
+      finish_quoted_spans(row_start, ends, field_count);
     } else if (encoding_ == csv_encoding::latin1 && !is_ascii(data, cursor)) {
       for (size_t column = 0; column < field_count; ++column) {
         const auto field = field_at(column);
@@ -1898,18 +1901,22 @@ private:
       }
     } else {
       const size_t payload_size = cursor - 3 * field_count;
-      batch_->data.resize(output + payload_size);
       const size_t first = batch_->field_offsets.size();
       batch_->field_offsets.resize(first + field_count);
-      for (size_t column = 0; column < field_count; ++column) {
-        const auto field = field_at(column);
-        const size_t size = field.size();
-        if (size != 0) {
-          copy_field_bytes(batch_->data.data() + output, field.data(), size);
+      uint64_t* const offsets = batch_->field_offsets.data() + first;
+      batch_->data.resize_and_overwrite(row_start + payload_size, [&](char* data_out, size_t) noexcept {
+        size_t output = row_start;
+        for (size_t column = 0; column < field_count; ++column) {
+          const auto field = field_at(column);
+          const size_t size = field.size();
+          if (size != 0) {
+            copy_field_bytes(data_out + output, field.data(), size);
+          }
+          output += size;
+          offsets[column] = output;
         }
-        output += size;
-        batch_->field_offsets[first + column] = output;
-      }
+        return output;
+      });
     }
     finish_batch_row();
     if (!parse_failed_) {
@@ -1935,34 +1942,34 @@ private:
                                     std::optional<transform_kind> casing) {
     // Reserve for the untrimmed payload. The fields' two quotes and terminators are omitted.
     const size_t start = batch_->data.size();
-    batch_->data.resize(start + (len - 3 * field_count));
     const size_t first = batch_->field_offsets.size();
     batch_->field_offsets.resize(first + field_count);
-    char* const data_out = batch_->data.data();
     uint64_t* const offsets = batch_->field_offsets.data() + first;
-    size_t output = start;
-    for (size_t column = 0; column < field_count; ++column) {
-      auto field = field_at(column);
-      if (trim) {
-        while (!field.empty() && ascii_whitespace(field.front()))
-          field.remove_prefix(1);
-        while (!field.empty() && ascii_whitespace(field.back()))
-          field.remove_suffix(1);
+    batch_->data.resize_and_overwrite(start + (len - 3 * field_count), [&](char* data_out, size_t) noexcept {
+      size_t output = start;
+      for (size_t column = 0; column < field_count; ++column) {
+        auto field = field_at(column);
+        if (trim) {
+          while (!field.empty() && ascii_whitespace(field.front()))
+            field.remove_prefix(1);
+          while (!field.empty() && ascii_whitespace(field.back()))
+            field.remove_suffix(1);
+        }
+        if (!field.empty())
+          copy_field_bytes(data_out + output, field.data(), field.size());
+        output += field.size();
+        offsets[column] = output;
       }
-      if (!field.empty())
-        copy_field_bytes(data_out + output, field.data(), field.size());
-      output += field.size();
-      offsets[column] = output;
-    }
-    if (casing.has_value()) {
-      const char first_letter = *casing == transform_kind::upper ? 'a' : 'A';
-      const char last_letter = first_letter + ('z' - 'a');
-      for (size_t i = start; i < output; ++i) {
-        const char byte = data_out[i];
-        data_out[i] = byte >= first_letter && byte <= last_letter ? byte ^ ('a' ^ 'A') : byte;
+      if (casing.has_value()) {
+        const char first_letter = *casing == transform_kind::upper ? 'a' : 'A';
+        const char last_letter = first_letter + ('z' - 'a');
+        for (size_t i = start; i < output; ++i) {
+          const char byte = data_out[i];
+          data_out[i] = byte >= first_letter && byte <= last_letter ? byte ^ ('a' ^ 'A') : byte;
+        }
       }
-    }
-    batch_->data.resize(output);
+      return output;
+    });
   }
 
   bool append_transformed_quoted_record(const uint8_t* data, size_t len, size_t field_count,
@@ -1994,11 +2001,13 @@ private:
       if (uniform->casing.has_value()) {
         const uint8_t first = *uniform->casing == transform_kind::upper ? 'a' : 'A';
         const uint8_t last = first + ('z' - 'a');
-        batch_->data.resize(output + len);
-        char* copied = batch_->data.data() + output;
-        for (size_t i = 0; i < len; ++i) {
-          copied[i] = data[i] >= first && data[i] <= last ? data[i] ^ ('a' ^ 'A') : data[i];
-        }
+        batch_->data.resize_and_overwrite(output + len, [&](char* data_out, size_t) noexcept {
+          char* const copied = data_out + output;
+          for (size_t i = 0; i < len; ++i) {
+            copied[i] = data[i] >= first && data[i] <= last ? data[i] ^ ('a' ^ 'A') : data[i];
+          }
+          return output + len;
+        });
       } else {
         batch_->data.append(reinterpret_cast<const char*>(data), len);
       }
@@ -2014,20 +2023,21 @@ private:
     }
     if (plain_ascii && transforms_.only_ascii_cleanup()) {
       // Each field has two quotes and a terminator. Trim and ASCII casing fit in the original payload.
-      size_t output = batch_->data.size();
-      batch_->data.resize(output + (len - 3 * field_count));
+      const size_t start = batch_->data.size();
       const size_t first = batch_->field_offsets.size();
       batch_->field_offsets.resize(first + field_count);
-      char* const data_out = batch_->data.data();
       uint64_t* const offsets = batch_->field_offsets.data() + first;
-      for (size_t column = 0; column < field_count; ++column) {
-        const auto field = field_at(column);
-        if (!field.empty()) {
-          output += transforms_.write_ascii(data_out + output, column, field);
+      batch_->data.resize_and_overwrite(start + (len - 3 * field_count), [&](char* data_out, size_t) noexcept {
+        size_t output = start;
+        for (size_t column = 0; column < field_count; ++column) {
+          const auto field = field_at(column);
+          if (!field.empty()) {
+            output += transforms_.write_ascii(data_out + output, column, field);
+          }
+          offsets[column] = output;
         }
-        offsets[column] = output;
-      }
-      batch_->data.resize(output);
+        return output;
+      });
       return true;
     }
     const size_t row_start = batch_->data.size();

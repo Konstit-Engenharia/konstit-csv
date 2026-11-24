@@ -319,16 +319,17 @@ void field_transforms::append_latin1_cleanup(std::string& destination, size_t co
 
   const auto& entries = chain.latin1_table->entries;
   const size_t start = destination.size();
-  destination.resize(start + field.size() * 2);
-  char* const output = destination.data() + start;
-  size_t written = 0;
-  for (unsigned char byte : field) {
-    const auto& entry = entries[byte];
-    output[written] = entry.first;
-    output[written + 1] = entry.second;
-    written += entry.size;
-  }
-  destination.resize(start + written);
+  destination.resize_and_overwrite(start + field.size() * 2, [&](char* data, size_t) noexcept {
+    char* const output = data + start;
+    size_t written = 0;
+    for (unsigned char byte : field) {
+      const auto& entry = entries[byte];
+      output[written] = entry.first;
+      output[written + 1] = entry.second;
+      written += entry.size;
+    }
+    return start + written;
+  });
 }
 
 bool field_transforms::can_keep_latin1_span(size_t column, std::string_view field) const {
@@ -367,9 +368,9 @@ size_t field_transforms::write_ascii(char* out, size_t column, std::string_view 
 
 void field_transforms::append_ascii(std::string& destination, size_t column, std::string_view field) const {
   const size_t start = destination.size();
-  destination.resize(start + field.size());
-  const size_t written = write_ascii(destination.data() + start, column, field);
-  destination.resize(start + written);
+  destination.resize_and_overwrite(start + field.size(), [&](char* data, size_t) noexcept {
+    return start + write_ascii(data + start, column, field);
+  });
 }
 
 bool field_transforms::append(std::string& destination, size_t column, std::string_view field,

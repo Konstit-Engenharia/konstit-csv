@@ -183,7 +183,7 @@ add_library(
     native/runtime.cpp
     native/zip_reader.cpp)
 
-target_compile_features(csv_native PRIVATE cxx_std_20)
+target_compile_features(csv_native PRIVATE cxx_std_23)
 
 set(CSV_NATIVE_OPTIMIZED_FLAGS -O3 -DNDEBUG -fomit-frame-pointer -funroll-loops)
 set(CSV_NATIVE_SANITIZER_FLAGS -O1 -g -fno-omit-frame-pointer
