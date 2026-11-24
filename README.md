@@ -172,7 +172,7 @@ for await (
 // Grace, Rio de Janeiro
 ```
 
-Run `bun run examples/api-rows-transforms.ts` from the repository to try two more [streaming examples](https://github.com/Konstit-Engenharia/csv-parser/blob/main/examples/api-rows-transforms.ts) with sample orders. The first cleans names, cities, and amounts. The second formats order IDs using numbered and named captures.
+Run `bun run examples/api-rows-transforms.ts` from a checkout to clean customer names, cities, and amounts by column name and format order IDs using regex captures. [Order transforms](https://github.com/Konstit-Engenharia/csv-parser/blob/main/examples/api-rows-transforms.ts)
 
 See [field transforms](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md#field-transforms) for Unicode rules, replacement, value mapping, and date formatting.
 
@@ -260,6 +260,7 @@ From a checkout, use `bun run csv --help` to try the local CLI.
 
 ## Documentation
 
+- [Runnable examples](https://github.com/Konstit-Engenharia/csv-parser/blob/main/CONTRIBUTING.md#run-examples) for the API, all using the bundled orders CSV.
 - [API guide](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md): filters, encoding, compression,
   validation, typed options, batches, views, advanced byte boundaries, and manual parsing.
 - [CLI guide](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/cli.md): commands, filters, output formats,

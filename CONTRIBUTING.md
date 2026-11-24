@@ -37,43 +37,21 @@ These commands use the CLI in your checkout and the included [sample orders](exa
 
 ## Run examples
 
-The API examples run against the checked-in `examples/orders.csv` by default.
+Every example reads the bundled [orders.csv](examples/orders.csv). Run these commands from the repository root.
 
-```sh
-bun run example:first-rows
-bun run example:api:rows
-bun run example:api:count
-bun run example:api:batches
-bun run example:api:typed-options
-bun run example:api:strict-options
-bun run example:api:shards
-```
-
-### Example environment variables
-
-The bundled sample uses commas. When you supply a different input file, the
-default delimiter is a semicolon. Example-specific variables take precedence
-over their benchmark counterparts.
-
-| Variable                    | Default or fallback                                                             | Purpose                                                                                           |
-| --------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `CSV_EXAMPLE_FILE`          | `CSV_BENCH_FILE`, then `examples/orders.csv`                                    | Input file for examples                                                                           |
-| `CSV_BENCH_FILE`            | unset                                                                           | Benchmark input; also supplies the example input when `CSV_EXAMPLE_FILE` is unset                 |
-| `CSV_EXAMPLE_DELIMITER`     | `CSV_BENCH_DELIMITER`, then `,` for the bundled sample or `;` for a custom file | Field delimiter for examples                                                                      |
-| `CSV_BENCH_DELIMITER`       | unset                                                                           | Benchmark delimiter; also supplies the example delimiter when `CSV_EXAMPLE_DELIMITER` is unset    |
-| `CSV_EXAMPLE_CHUNK_SIZE`    | `CSV_BENCH_CHUNK_SIZE`, then `8 MiB`                                            | Bytes read per example chunk                                                                      |
-| `CSV_BENCH_CHUNK_SIZE`      | unset                                                                           | Benchmark chunk size; also supplies the example chunk size when `CSV_EXAMPLE_CHUNK_SIZE` is unset |
-| `CSV_EXAMPLE_COLUMNS`       | `0,1,2`                                                                         | Comma-separated, zero-based columns selected by examples                                          |
-| `CSV_EXAMPLE_LIMIT`         | `CSV_PRINT_ROWS`, then `10`                                                     | Maximum number of rows printed; some examples may parse more rows                                 |
-| `CSV_PRINT_ROWS`            | unset                                                                           | Fallback print limit when `CSV_EXAMPLE_LIMIT` is unset                                            |
-| `CSV_EXAMPLE_FILTER_COLUMN` | First selected column, usually `0`                                              | Zero-based source column used by filter examples                                                  |
-| `CSV_EXAMPLE_FILTER_VALUE`  | unset                                                                           | Optional value for filter examples; unset disables the optional filter                            |
-
-To run an example with the large corpus, first follow the [dataset setup](docs/benchmarks.md#prepare-the-datasets).
-
-```sh
-CSV_EXAMPLE_FILE=corpus/large/example.csv bun run example:api:rows
-```
+| Task                                                          | Source                                                    | Command                                   |
+| ------------------------------------------------------------- | --------------------------------------------------------- | ----------------------------------------- |
+| Stream the first data row                                     | [print-first-rows.ts](examples/print-first-rows.ts)       | `bun run example:first-rows`              |
+| Parse bytes already in memory                                 | [api-parse.ts](examples/api-parse.ts)                     | `bun run examples/api-parse.ts`           |
+| Filter by column name and return selected fields as objects   | [api-rows.ts](examples/api-rows.ts)                       | `bun run example:api:rows`                |
+| Count all orders and orders matching a filter                 | [api-count.ts](examples/api-count.ts)                     | `bun run example:api:count`               |
+| Clean text and format amounts and order IDs                   | [api-rows-transforms.ts](examples/api-rows-transforms.ts) | `bun run examples/api-rows-transforms.ts` |
+| Read a byte stream, skip empty lines, and bound record size   | [api-stream.ts](examples/api-stream.ts)                   | `bun run examples/api-stream.ts`          |
+| Detect gzip and the CSV delimiter                             | [api-compressed.ts](examples/api-compressed.ts)           | `bun run examples/api-compressed.ts`      |
+| Validate the header and data rows                             | [api-strict-options.ts](examples/api-strict-options.ts)   | `bun run example:api:strict-options`      |
+| Store typed options with a known schema                       | [api-typed-options.ts](examples/api-typed-options.ts)     | `bun run example:api:typed-options`       |
+| Read selected fields from disposable native batches           | [api-batches.ts](examples/api-batches.ts)                 | `bun run example:api:batches`             |
+| Parse independent file ranges that start on record boundaries | [api-shards.ts](examples/api-shards.ts)                   | `bun run example:api:shards`              |
 
 ## Validate changes
 

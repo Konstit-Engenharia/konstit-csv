@@ -17,11 +17,11 @@ export default defineConfig({
     '**/data/**',
     '**/db/**',
     '**/docs/**',
+    '**/profiles/**',
     '**/node_modules/**',
     '**/sample/**',
     '**/*-lock.json',
     '**/*.input.ts',
     'dprint.json',
-    'data/market.js',
   ],
 });
