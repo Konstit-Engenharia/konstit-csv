@@ -21,7 +21,7 @@ A high-performance streaming CSV parsing library for Bun using a native C++ pars
 
 ## Installation
 
-Requires **Bun `^1.4.0`**. Published packages include native libraries for these targets:
+Requires **Bun `^1.4.5`**. Published packages include native libraries for these targets:
 
 | Operating system | Architecture | CPU requirement |
 | ---------------- | ------------ | --------------- |

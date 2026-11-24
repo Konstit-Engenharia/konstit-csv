@@ -573,7 +573,7 @@ export class NativeCsvBatch {
     if (!Number.isInteger(rowIndex) || rowIndex < 0) {
       throw new RangeError(`row ${rowIndex} offset index out of range: ${rowIndex}`);
     }
-    // The first lookup can read both boundaries without allocating views. Bun 1.4.0 takes signed 32-bit byte offsets.
+    // The first lookup can read both boundaries without allocating views. Bun 1.4.5 takes signed 32-bit byte offsets.
     if (
       firstLookupWithoutView && rowIndex < MAX_DIRECT_ROW_INDEX_EXCLUSIVE
       && rowIndex < native.symbols.csv_batch_row_count(this.#requireHandle())

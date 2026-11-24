@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [CLI usage](../README.md#cli)
 
-`@konstit/csv` requires Bun `^1.4.0`. The package parses CSV bytes with a native parser and exposes a high-level
+`@konstit/csv` requires Bun `^1.4.5`. The package parses CSV bytes with a native parser and exposes a high-level
 streaming API plus lower-level batch and parser surfaces.
 
 The examples in this guide use the same UTF-8 input:

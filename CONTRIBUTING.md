@@ -8,9 +8,9 @@ in [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ## Development prerequisites
 
-Use Bun 1.4.4 or later in the 1.x series for development. CI uses 1.4.4, which
+Use Bun 1.4.5 or later in the 1.x series for development. CI uses 1.4.4, which
 supports the type checker used by `bun run lint`. The published package targets
-Bun `^1.4.0`. A fresh clone includes the tracked native prebuilds, so the
+Bun `^1.4.5`. A fresh clone includes the tracked native prebuilds, so the
 TypeScript API, examples, and tests can run without compiling native code first.
 
 Native development additionally requires:

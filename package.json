@@ -115,24 +115,24 @@
     "csv": "bun --silent src/cli.ts"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.5",
-    "@types/bun": "1.4.4",
+    "@biomejs/biome": "2.6.8",
+    "@types/bun": "1.4.5",
     "@types/papaparse": "5.5.2",
     "csv-parse": "7.0.3",
     "csv-parser": "3.2.1",
     "csv-spectrum": "2.0.0",
-    "dprint": "0.64.3",
+    "dprint": "0.65.0",
     "fast-csv": "5.0.8",
     "iconv-lite": "0.7.3",
     "mitata": "1.0.34",
-    "oxlint": "1.91.0",
-    "oxlint-tsgolint": "7.0.2006",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2008",
     "papaparse": "5.7.1",
     "turbocsv": "0.3.4",
     "typescript": "^5.9.3"
   },
   "engines": {
-    "bun": "^1.4.0"
+    "bun": "^1.4.5"
   },
   "dependencies": {
     "@konstit/cli": "0.0.6"
