@@ -36,6 +36,19 @@ constexpr interval diacritics[] = {
 
 constexpr bool is_ascii_diacritic(char32_t cp) { return cp == '^' || cp == '`'; }
 
+std::string_view trim_ascii_whitespace(std::string_view field) {
+  while (!field.empty() && ascii_whitespace(field.front()))
+    field.remove_prefix(1);
+  while (!field.empty() && ascii_whitespace(field.back()))
+    field.remove_suffix(1);
+  return field;
+}
+
+void write_ascii_upper(char* out, std::string_view field) noexcept {
+  for (size_t i = 0; i < field.size(); ++i)
+    out[i] = field[i] >= 'a' && field[i] <= 'z' ? field[i] - ('a' - 'A') : field[i];
+}
+
 bool is_diacritic(char32_t cp) {
   if (cp < 0x80)
     return is_ascii_diacritic(cp);
@@ -208,6 +221,8 @@ bool field_transforms::add(uint32_t column, uint32_t kind, std::optional<std::st
     only_ascii_cleanup_ = false;
   }
   chain.steps.push_back({operation, {}, {}, {}, std::optional<std::string>{default_value}});
+  chain.trim_upper_lookup = operation == transform_kind::lookup && chain.steps.size() == 3 &&
+                            chain.steps[0].kind == transform_kind::trim && chain.steps[1].kind == transform_kind::upper;
   return true;
 }
 
@@ -346,15 +361,10 @@ size_t field_transforms::write_ascii(char* out, size_t column, std::string_view 
     return 0;
   if (column < columns_.size()) {
     const auto& chain = columns_[column];
-    if (chain.trim_ascii) {
-      while (!field.empty() && ascii_whitespace(field.front()))
-        field.remove_prefix(1);
-      while (!field.empty() && ascii_whitespace(field.back()))
-        field.remove_suffix(1);
-    }
+    if (chain.trim_ascii)
+      field = trim_ascii_whitespace(field);
     if (chain.ascii_case == transform_kind::upper) {
-      for (size_t i = 0; i < field.size(); ++i)
-        out[i] = field[i] >= 'a' && field[i] <= 'z' ? field[i] - ('a' - 'A') : field[i];
+      write_ascii_upper(out, field);
       return field.size();
     }
     if (chain.ascii_case == transform_kind::lower) {
@@ -380,6 +390,26 @@ const std::string* lookup_replacement(const field_transform& step, std::string_v
     return &entry->second;
   return step.default_value ? &*step.default_value : nullptr;
 }
+
+void append_ascii_trim_upper_lookup(std::string& destination, const field_transform& step, std::string_view field) {
+  field = trim_ascii_whitespace(field);
+  std::array<char, 256> short_key;
+  std::string long_key;
+  std::string_view key;
+  if (field.size() <= short_key.size()) {
+    write_ascii_upper(short_key.data(), field);
+    key = {short_key.data(), field.size()};
+  } else {
+    long_key.resize_and_overwrite(field.size(), [&](char* out, size_t) noexcept {
+      write_ascii_upper(out, field);
+      return field.size();
+    });
+    key = long_key;
+  }
+  if (const auto* replacement = lookup_replacement(step, key))
+    key = *replacement;
+  destination.append(key);
+}
 } // namespace
 
 bool field_transforms::append(std::string& destination, size_t column, std::string_view field,
@@ -401,6 +431,11 @@ bool field_transforms::append(std::string& destination, size_t column, std::stri
         field = *replacement;
     }
     destination.append(field);
+    return true;
+  }
+  if (chain.trim_upper_lookup &&
+      (known_ascii_without_diacritics || is_ascii(reinterpret_cast<const uint8_t*>(field.data()), field.size()))) {
+    append_ascii_trim_upper_lookup(destination, chain.steps.back(), field);
     return true;
   }
 

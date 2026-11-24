@@ -474,14 +474,6 @@ std::unique_ptr<csv_split_offsets_batch> find_csv_safe_split_offsets(const char*
   return batch;
 }
 
-bool is_ascii(const uint8_t* data, size_t len) {
-  uint8_t combined = 0;
-  for (size_t i = 0; i < len; ++i) {
-    combined |= data[i];
-  }
-  return combined < 0x80;
-}
-
 bool quoted_record_may_need_trim(const uint8_t* data, size_t len) {
   // A space or control byte beside a quote may require per-field trimming.
   // The first opening quote and the final LF are syntax.

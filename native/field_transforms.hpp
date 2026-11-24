@@ -13,6 +13,14 @@
 #include <vector>
 
 namespace csv_native {
+inline bool is_ascii(const uint8_t* data, size_t len) {
+  uint8_t combined = 0;
+  for (size_t i = 0; i < len; ++i) {
+    combined |= data[i];
+  }
+  return combined < 0x80;
+}
+
 bool is_ascii_without_diacritics(std::string_view text);
 constexpr bool ascii_whitespace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 void append_latin1(std::string& out, const uint8_t* data, size_t len);
@@ -81,6 +89,7 @@ private:
     bool ascii_cleanup = true;
     bool trim_ascii = false;
     bool view_only = true;
+    bool trim_upper_lookup = false;
     std::optional<transform_kind> ascii_case;
     const latin1_cleanup_table* latin1_table = nullptr;
     bool latin1_trim_only = false;

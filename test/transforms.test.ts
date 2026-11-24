@@ -585,6 +585,36 @@ test.each(['utf8', 'latin1'] as const)('trim and map chains apply each step in o
   }
 });
 
+test.each(['utf8', 'latin1'] as const)('trim and uppercase before map handle ASCII and Unicode fields (%s)', (encoding) => {
+  const longHit = 'a'.repeat(512);
+  const longMiss = 'b'.repeat(512);
+  const entries = new Map([
+    ['SP', 'São Paulo'],
+    ['sp', 'lowercase'],
+    ['', 'empty'],
+    ['^`A\0B', 'binary'],
+    ['STRASSE', 'street'],
+    [longHit.toUpperCase(), 'long match'],
+  ]);
+  const fixtures = [
+    [' \tsP ', 'São Paulo', 'São Paulo'],
+    [' \txY ', 'XY', 'fallback'],
+    [' \t ', 'empty', 'empty'],
+    [' ^`a\0b ', 'binary', 'binary'],
+    [` ${longHit} `, 'long match', 'long match'],
+    [` ${longMiss} `, longMiss.toUpperCase(), 'fallback'],
+    ['\u00a0Straße\u00a0', 'street', 'street'],
+  ] as const;
+  const input = Buffer.from(fixtures.map(([field,]) => `"${field}";"${field}"`).join('\n'), encoding);
+  const expected = fixtures.map(([, hitOrInput, hitOrDefault,]) => [hitOrInput, hitOrDefault]);
+  const chain = csv.transform().trim().upper();
+  const transform = [chain.map(entries).on(0), chain.map(entries, 'fallback').on(1)];
+  for (const strict of [false, true]) {
+    using parser = new NativeCsvParser({ delimiter: ';', encoding, strict, transform });
+    expect(parser.write(input, true)).toEqual(expected);
+  }
+});
+
 test('map snapshots own enumerable entries from plain objects', async () => {
   const states = { SP: 'São Paulo', ['__proto__']: 'literal key', get: 'read', entries: '' };
   Object.defineProperty(states, 'hidden', { value: 'hidden entry' });
