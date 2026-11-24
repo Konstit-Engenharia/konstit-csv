@@ -119,10 +119,11 @@ bun run stage:native
 
 The build writes architecture-specific outputs under
 `build/<platform>-<arch>/`. On macOS, `bun run build:native` builds both
-`darwin-arm64` and `darwin-x64`. The FFI loader uses the tracked library under
-`prebuilds/<platform>-<arch>/` by default. Set `CSV_NATIVE_LIBRARY_PATH` to an
-absolute library path when testing a specific local build. Target-specific and
-legacy build paths remain development fallbacks when no tracked prebuild exists.
+`darwin-arm64` and `darwin-x64`. In a source checkout, the FFI loader uses the
+tracked library under `prebuilds/<platform>-<arch>/` by default. Set
+`CSV_NATIVE_LIBRARY_PATH` to an absolute library path when testing a specific
+local build. Target-specific and legacy build paths are fallbacks when no
+tracked prebuild exists. The compiled package always loads its bundled prebuild.
 
 The native library must provide all symbols required by the TypeScript bindings.
 Imports fail immediately when a symbol is missing. Rebuild the library from the

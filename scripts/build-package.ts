@@ -30,19 +30,24 @@ await verifyPackageOutput();
 await chmod(join(distDirectory, 'cli.js'), 0o755);
 
 async function transpileJavaScript(): Promise<void> {
-  const transpiler = new Bun.Transpiler({
-    deadCodeElimination: false,
+  const transpilerOptions = {
     loader: 'ts',
     target: 'bun',
     treeShaking: false,
     trimUnusedImports: false,
+  } as const;
+  const transpiler = new Bun.Transpiler({ ...transpilerOptions, deadCodeElimination: false });
+  const nativeTranspiler = new Bun.Transpiler({
+    ...transpilerOptions,
+    deadCodeElimination: true,
+    define: { __CSV_PACKAGED__: 'true' },
   });
   const sourceFiles = (await Array.fromAsync(new Glob('**/*.ts').scan({ cwd: sourceDirectory, onlyFiles: true })))
     .filter((file) => !file.endsWith('.d.ts'));
   for (const sourceFile of sourceFiles) {
     const source = await Bun.file(join(sourceDirectory, sourceFile)).text();
     const outputFile = join(distDirectory, sourceFile.replace(/\.ts$/, '.js'));
-    const output = transpiler.transformSync(source);
+    const output = (sourceFile === 'native.ts' ? nativeTranspiler : transpiler).transformSync(source);
     await mkdir(dirname(outputFile), { recursive: true });
     await Bun.write(outputFile, sourceFile === 'cli.ts' ? `#!/usr/bin/env bun\n${output}` : output);
   }

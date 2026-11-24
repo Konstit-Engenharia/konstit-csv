@@ -1,10 +1,21 @@
-import { ptr } from 'bun:ffi';
+import {
+  ptr,
+  suffix,
+} from 'bun:ffi';
 import {
   expect,
   spyOn,
   test,
 } from 'bun:test';
 import assert from 'node:assert/strict';
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { csv } from '../src/api.ts';
 import { NativeCsvRowView } from '../src/batches.ts';
 import { findCsvSafeShards } from '../src/files.ts';
@@ -45,6 +56,26 @@ test('resolves both packaged and explicitly configured native library paths', ()
   expect(packaged).toContain('libcsv_native.');
   expect(resolveNativeLibraryPath(packaged)).toBe(packaged);
   expect(() => resolveNativeLibraryPath('')).toThrow('must not be empty');
+});
+
+test('a packaged loader requires the bundled library for the host target', () => {
+  const root = mkdtempSync(join(tmpdir(), 'csv-native-path-'));
+  const target = `${process.platform}-${process.arch}`;
+  const fallback = join(root, 'build', target);
+  const bundled = join(root, 'prebuilds', target);
+  const library = `libcsv_native.${suffix}`;
+  try {
+    mkdirSync(fallback, { recursive: true });
+    writeFileSync(join(fallback, library), '');
+    expect(resolveNativeLibraryPath(undefined, root)).toBe(join(fallback, library));
+    expect(() => resolveNativeLibraryPath(null, root)).toThrow(`bundled native library not found for ${target}`);
+
+    mkdirSync(bundled, { recursive: true });
+    writeFileSync(join(bundled, library), '');
+    expect(resolveNativeLibraryPath(null, root)).toBe(join(bundled, library));
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
 });
 
 test('empty final writes emit the pending matching row in every filtered count mode', () => {

@@ -27,11 +27,16 @@ try {
   await Bun.write(join(directory, 'package.json'), '{"private":true,"type":"module"}\n');
   run(['bun', 'add', resolve(tarball)], directory);
   await verifyInstalledPackage(directory);
-  run([
-    'bun',
-    '-e',
-    'import { csv } from \'@konstit/csv\'; const name = csv.column(1); const where = csv.all(csv.any(name.equals(\'Ada\'), name.equals(\'Bob\')), csv.not(name.startsWith(\'B\'))); const rows = await csv.parse(Buffer.from(\'id,name\\n1,Ada\\n2,Bob\\n\'), { where }); if (rows.length !== 1 || rows[0]?.[1] !== \'Ada\') throw new Error(\'package Boolean filter smoke test failed\');',
-  ], directory);
+  const nativeOverrideEnv = { ...process.env, CSV_NATIVE_LIBRARY_PATH: join(directory, 'missing-native-library') };
+  run(
+    [
+      'bun',
+      '-e',
+      'import { csv } from \'@konstit/csv\'; const name = csv.column(1); const where = csv.all(csv.any(name.equals(\'Ada\'), name.equals(\'Bob\')), csv.not(name.startsWith(\'B\'))); const rows = await csv.parse(Buffer.from(\'id,name\\n1,Ada\\n2,Bob\\n\'), { where }); if (rows.length !== 1 || rows[0]?.[1] !== \'Ada\') throw new Error(\'package Boolean filter smoke test failed\');',
+    ],
+    directory,
+    nativeOverrideEnv,
+  );
   console.log('package import and filter smoke passed');
 
   const csvPath = join(directory, 'input.csv');
@@ -50,10 +55,10 @@ try {
   ], directory);
   console.log('package byte-boundary helpers smoke passed');
 
+  const csvCli = join(directory, 'node_modules', '.bin', 'csv');
   const cliResult = Bun.spawnSync({
     cmd: [
-      'bunx',
-      '@konstit/csv',
+      csvCli,
       'count',
       csvPath,
       '--chunk-size',
@@ -64,6 +69,7 @@ try {
       '1=A',
     ],
     cwd: directory,
+    env: nativeOverrideEnv,
     stderr: 'inherit',
     stdout: 'pipe',
   });
@@ -98,7 +104,7 @@ try {
   console.log('package CLI lines smoke passed');
 
   const completion = Bun.spawnSync({
-    cmd: [join(directory, 'node_modules', '.bin', 'csv'), 'completion', 'bash'],
+    cmd: [csvCli, 'completion', 'bash'],
     cwd: directory,
     stderr: 'inherit',
     stdout: 'pipe',
@@ -191,10 +197,11 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function run(command: string[], cwd: string): void {
+function run(command: string[], cwd: string, env?: NodeJS.ProcessEnv): void {
   const result = Bun.spawnSync({
     cmd: command,
     cwd,
+    env,
     stderr: 'inherit',
     stdout: 'inherit',
   });

@@ -374,18 +374,31 @@ const CSV_SYMBOLS = {
   },
 } as const;
 
-export const native = dlopen(resolveNativeLibraryPath(process.env['CSV_NATIVE_LIBRARY_PATH']), CSV_SYMBOLS);
+declare const __CSV_PACKAGED__: true;
+
+const nativeLibraryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const nativeTarget = `${process.platform}-${process.arch}`;
+const configuredNativeLibraryPath = typeof __CSV_PACKAGED__ === 'undefined' ? process.env['CSV_NATIVE_LIBRARY_PATH'] : null;
+
+export const native = dlopen(resolveNativeLibraryPath(configuredNativeLibraryPath), CSV_SYMBOLS);
 
 export function latin1RowsParser(fixedColumns: number | undefined, cleanup = false): (delimiter: number) => NativePointer | null {
   const create = cleanup ? native.symbols.csv_parser_create_latin1_cleanup_rows : native.symbols.csv_parser_create_latin1_quoted_rows;
   return (delimiter) => create(delimiter, fixedColumns ?? 0);
 }
 
-export function resolveNativeLibraryPath(configuredPath: string | undefined): string {
-  const root = dirname(dirname(fileURLToPath(import.meta.url)));
-  const target = `${process.platform}-${process.arch}`;
+/** A null configuration requires the prebuild shipped in the package. */
+export function resolveNativeLibraryPath(configuredPath: string | null | undefined, root = nativeLibraryRoot): string {
+  if (configuredPath === null) {
+    const libraryPath = bundledNativeLibraryPath(root, nativeTarget, suffix);
+    if (!statSync(libraryPath, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`bundled native library not found for ${nativeTarget}`);
+    }
+    return resolve(libraryPath);
+  }
+
   const libraryPath = configuredPath === undefined
-    ? requireNativeLibraryPath(nativeLibraryCandidates(root, target, suffix))
+    ? requireNativeLibraryPath(nativeLibraryCandidates(root, nativeTarget, suffix))
     : requireConfiguredNativeLibraryPath(configuredPath);
 
   return resolve(libraryPath);
@@ -412,13 +425,17 @@ export function requireConfiguredNativeLibraryPath(configuredPath: string): stri
 
 export function nativeLibraryCandidates(root: string, target: string, librarySuffix: string): readonly string[] {
   return [
-    join(root, 'prebuilds', target, `libcsv_native.${librarySuffix}`),
+    bundledNativeLibraryPath(root, target, librarySuffix),
     join(root, 'build', target, `libcsv_native.${librarySuffix}`),
     join(root, 'build', target, 'Release', `libcsv_native.${librarySuffix}`),
     join(root, 'build', `libcsv_native.${librarySuffix}`),
     join(root, 'build', 'Release', `libcsv_native.${librarySuffix}`),
     join(root, `libcsv_native.${librarySuffix}`),
   ];
+}
+
+function bundledNativeLibraryPath(root: string, target: string, librarySuffix: string): string {
+  return join(root, 'prebuilds', target, `libcsv_native.${librarySuffix}`);
 }
 
 export function findNativeLibraryPath(candidates: readonly string[]): string | undefined {

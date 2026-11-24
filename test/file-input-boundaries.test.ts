@@ -273,6 +273,26 @@ test('a read-ahead failure is delivered after the preceding chunk', async () => 
   await assert.rejects(iterator.next(), (error) => error === failure);
 });
 
+test('a small-file close failure is reported when the consumer stops after the chunk', async () => {
+  const path = join(directory, 'close-failure.csv');
+  const bytes = Buffer.from('a,b\n');
+  await Bun.write(path, bytes);
+  await using file = await open(path, 'r');
+  using openFile = spyOn(fsPromises, 'open');
+  openFile.mockResolvedValueOnce(file);
+  const failure = new Error('close failed');
+  using close = spyOn(file, 'close');
+  close.mockRejectedValueOnce(failure);
+
+  await assert.rejects(async () => {
+    for await (const chunk of readCsvFileChunks(path, { compression: 'none', chunkSize: bytes.length }, 'read-ahead')) {
+      expect(chunk).toEqual(bytes);
+      expect(close).toHaveBeenCalledTimes(1);
+      break;
+    }
+  }, (error) => error === failure);
+});
+
 test('the .tab extension breaks a delimiter tie and unexpected inflation errors propagate', async () => {
   const path = join(directory, 'mixed.tab');
   await Bun.write(path, 'a,b\tc\n1,2\t3\n');
