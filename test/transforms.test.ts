@@ -416,6 +416,71 @@ test('replace treats string operands literally and expands JavaScript captures f
   expect(pattern.lastIndex).toBe(10);
 });
 
+test('digit removal respects Unicode, regex flags, and replacement text', () => {
+  const values = ['012 S/Nº 34', '0002\n003', '000', '', 'ç0x004'];
+  const input = Buffer.from(values.map((value) => `"${value}";"${value}";"${value}";"${value}"`).join('\n'));
+  const transform = [
+    csv.column(0).replace(/[^0-9]+/, ''),
+    csv.column(1).replace(/^0+/, ''),
+    csv.column(2).replace(/^0+/m, ''),
+    csv.column(3).replace(/[^0-9]+/, '_'),
+  ];
+  using parser = new NativeCsvParser({ delimiter: ';', encoding: 'utf8', transform });
+  expect(parser.write(input, true)).toEqual(values.map((value) => [
+    value.replace(/[^0-9]+/g, ''),
+    value.replace(/^0+/, ''),
+    value.replace(/^0+/gm, ''),
+    value.replace(/[^0-9]+/g, '_'),
+  ]));
+
+  parser.reset();
+  const invalid = Buffer.from([0x30, 0x30, 0xff, 0x31, 0x32]);
+  const malformed = Buffer.concat([invalid, Buffer.from(';'), invalid]);
+  using batch = parser.writeBatch(malformed, true);
+  expect(batch.fieldBuffer(0, 0)).toEqual(invalid);
+  expect(batch.fieldBuffer(0, 1)).toEqual(invalid.subarray(2));
+});
+
+test('filtered Latin-1 rows preserve field boundaries when numeric transforms change widths', async () => {
+  const missing = 'S/N;"';
+  const input = Buffer.from(
+    '"123";"keep";"aBc";"11";"41"\r\n'
+      + '"S/Nº";"keep";"dEf";"0011";"000"\r\n'
+      + '"1a2";"keep";"GHi";"00é";"001"\n'
+      + '"";"keep";"µ ";"0";"0002"\n'
+      + '"S/N";"drop";"hidden";"00";"0"\n'
+      + '"5";"keep";"hidden";"01";"0000"\n'
+      + '"4";"keep";"say ""yes""";"02";"3"',
+    'latin1',
+  );
+  const path = join(directory, 'latin1-digit-spans.csv');
+  await Bun.write(path, input);
+  const options = {
+    delimiter: ';',
+    encoding: 'latin1',
+    fixedColumns: 5,
+    where: csv.all(csv.column(1).doesNotEqual('drop'), csv.column(4).doesNotEqual('0000')),
+    transform: [
+      csv.column(0).replace(/[^0-9]+/, '').map({ '': missing }),
+      csv.column(2).trim().upper(),
+      csv.transform().replace(/^0+/, '').on(3, 4),
+    ],
+  } as const;
+  for (const chunkSize of [1, 45, 128, input.length]) {
+    const rows = [];
+    for await (const batch of csv.rows(path, { ...options, chunkSize })) {
+      rows.push(...batch);
+    }
+    expect(rows).toEqual([
+      ['123', 'keep', 'ABC', '11', '41'],
+      [missing, 'keep', 'DEF', '11', ''],
+      ['12', 'keep', 'GHI', 'é', '1'],
+      [missing, 'keep', 'Μ', '', '2'],
+      ['4', 'keep', 'SAY "YES"', '2', '3'],
+    ]);
+  }
+});
+
 test('regex capture templates agree with JavaScript for each match', () => {
   const cases = [
     [/(a)(b)?/g, 'ab a', '$&|$2|$1|$0|$01|$02|$00|$10|$20|$30|$99|$$|$$$1|\\1\\'],

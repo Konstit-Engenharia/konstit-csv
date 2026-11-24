@@ -6,6 +6,13 @@
 
 namespace csv_native {
 regex_replacement::regex_replacement(const re2::RE2& pattern, std::string_view replacement) : pattern_(pattern) {
+  if (replacement.empty()) {
+    if (pattern.pattern() == "^0+")
+      deletion_ = deletion::leading_zeros;
+    else if (pattern.pattern() == "[^0-9]+")
+      deletion_ = deletion::non_digits;
+    return;
+  }
   const int group_count = pattern.NumberOfCapturingGroups();
   const auto& names = pattern.CapturingGroupNames();
   const auto last_close = replacement.rfind('>');
@@ -75,6 +82,18 @@ static size_t next_character(std::string_view text, size_t offset) {
 }
 
 void regex_replacement::apply(std::string& field) const {
+  if (deletion_ == deletion::leading_zeros) {
+    if (field.starts_with('0'))
+      field.erase(0, field.find_first_not_of('0'));
+    return;
+  }
+  // RE2's negated class does not match malformed UTF-8 bytes.
+  if (deletion_ == deletion::non_digits &&
+      std::all_of(field.begin(), field.end(), [](unsigned char byte) { return byte < 0x80; })) {
+    std::erase_if(field, [](char byte) { return byte < '0' || byte > '9'; });
+    return;
+  }
+
   absl::FixedArray<absl::string_view> matches(submatch_count_);
   std::string output;
   size_t search = 0;

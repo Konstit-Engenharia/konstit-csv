@@ -35,6 +35,7 @@ constexpr interval diacritics[] = {
 };
 
 constexpr bool is_ascii_diacritic(char32_t cp) { return cp == '^' || cp == '`'; }
+constexpr bool is_ascii_digit(char byte) { return byte >= '0' && byte <= '9'; }
 
 std::string_view trim_ascii_whitespace(std::string_view field) {
   while (!field.empty() && ascii_whitespace(field.front()))
@@ -275,9 +276,30 @@ void field_transforms::prepare_ascii_cleanup() {
 }
 
 void field_transforms::prepare_latin1_cleanup() {
+  using deletion = regex_replacement::deletion;
+  only_latin1_span_transforms_ = true;
   for (auto& chain : columns_) {
-    if (!chain.ascii_cleanup || chain.steps.empty())
+    if (chain.steps.empty())
       continue;
+    if (!chain.ascii_cleanup) {
+      const auto* regex = chain.steps.front().regex;
+      const auto kind = regex ? regex->deletion_kind() : deletion::none;
+      if (chain.steps.size() == 1) {
+        chain.latin1_deletion = kind;
+      } else if (chain.steps.size() == 2 && kind == deletion::non_digits) {
+        const auto& map = chain.steps.back();
+        if (map.kind == transform_kind::lookup && !map.default_value && map.values.size() == 1) {
+          const auto replacement = map.values.find(std::string_view{});
+          if (replacement != map.values.end() &&
+              is_ascii(reinterpret_cast<const uint8_t*>(replacement->second.data()), replacement->second.size())) {
+            chain.latin1_deletion = kind;
+            chain.empty_digit_replacement = replacement->second;
+          }
+        }
+      }
+      only_latin1_span_transforms_ = only_latin1_span_transforms_ && chain.latin1_deletion != deletion::none;
+      continue;
+    }
     auto casing = latin1_case::unchanged;
     auto unaccent = latin1_unaccent::unchanged;
     bool eligible = true;
@@ -354,6 +376,38 @@ bool field_transforms::can_keep_latin1_span(size_t column, std::string_view fiel
   if (columns_[column].trim_ascii && (ascii_whitespace(field.front()) || ascii_whitespace(field.back())))
     return false;
   return is_ascii_without_diacritics(field);
+}
+
+bool field_transforms::can_keep_latin1_digit_span(size_t column, std::string_view field) const {
+  const auto& chain = columns_[column];
+  if (chain.latin1_deletion == regex_replacement::deletion::leading_zeros)
+    return !field.starts_with('0');
+  if (field.empty())
+    return chain.empty_digit_replacement.empty();
+  return std::all_of(field.begin(), field.end(), is_ascii_digit);
+}
+
+void field_transforms::append_latin1_digits(std::string& destination, size_t column, std::string_view field) const {
+  const auto& chain = columns_[column];
+  if (chain.latin1_deletion == regex_replacement::deletion::leading_zeros) {
+    field.remove_prefix(std::min(field.find_first_not_of('0'), field.size()));
+    destination.append(field);
+    return;
+  }
+  const auto fallback = chain.empty_digit_replacement;
+  const size_t start = destination.size();
+  destination.resize_and_overwrite(start + std::max(field.size(), fallback.size()), [&](char* data, size_t) noexcept {
+    char* const output = data + start;
+    size_t written = 0;
+    for (char byte : field) {
+      output[written] = byte;
+      written += is_ascii_digit(byte);
+    }
+    if (written != 0)
+      return start + written;
+    copy_field_bytes(output, fallback.data(), fallback.size());
+    return start + fallback.size();
+  });
 }
 
 size_t field_transforms::write_ascii(char* out, size_t column, std::string_view field) const {

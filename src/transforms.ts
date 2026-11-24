@@ -180,16 +180,37 @@ export function snapshotTransforms(transforms: readonly CsvTransform[] | undefin
 }
 
 const cleanupOps = new Set([Op.Trim, Op.Upper, Op.Lower, Op.Unaccent]);
+const leadingZeros = Buffer.from('^0+');
+const nonDigits = Buffer.from('[^0-9]+');
 
-export function hasOnlyCleanupTransforms(tokens: readonly CsvTransform[]): boolean {
+function deletesPattern(step: Step, pattern: Uint8Array): boolean {
+  return step.kind === Op.ReplaceRegex && step.replacement === '' && step.search.length === pattern.length
+    && step.search.every((byte, index) => byte === pattern[index]);
+}
+
+export function hasLatin1SpanTransforms(tokens: readonly CsvTransform[]): boolean {
   return tokens.every((token) => {
     const binding = bindings.get(token);
-    for (let node = binding?.chain; node; node = node.previous) {
+    if (binding === undefined) {
+      return false;
+    }
+    const { step, previous } = binding.chain;
+    if (previous === undefined && (deletesPattern(step, leadingZeros) || deletesPattern(step, nonDigits))) {
+      return true;
+    }
+    if (
+      step.kind === Op.Map && step.defaultValue === undefined && step.values.size === 1
+      && previous !== undefined && previous.previous === undefined && deletesPattern(previous.step, nonDigits)
+    ) {
+      const replacement = step.values.get('');
+      return replacement !== undefined && Buffer.byteLength(replacement) === replacement.length;
+    }
+    for (let node: Chain | undefined = binding.chain; node; node = node.previous) {
       if (!cleanupOps.has(node.step.kind)) {
         return false;
       }
     }
-    return binding !== undefined;
+    return true;
   });
 }
 

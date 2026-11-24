@@ -29,7 +29,7 @@ import {
   setRowSelection,
 } from './parser.js';
 import {
-  hasOnlyCleanupTransforms,
+  hasLatin1SpanTransforms,
   prepareTransforms,
 } from './transforms.js';
 import type {
@@ -53,7 +53,7 @@ export function canUseFilteredLatin1Cleanup(
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   transforms: readonly CsvTransform[],
 ): boolean {
-  return columns === undefined && filters !== undefined && hasOnlyCleanupTransforms(transforms) && filters.every((entry) => {
+  return columns === undefined && filters !== undefined && hasLatin1SpanTransforms(transforms) && filters.every((entry) => {
     if ('operator' in entry) {
       return entry.operator === 'all';
     }

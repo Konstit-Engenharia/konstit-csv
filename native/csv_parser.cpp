@@ -763,14 +763,19 @@ public:
     }
     prepared_configuration_ = true;
     prepared_direct_projection_ = direct_projection_;
+    if (encoding_ == csv_encoding::latin1 && !strict_quote_syntax_)
+      transforms_.prepare_latin1_cleanup();
     prepared_quoted_records_ = supports_quoted_records();
     if (prepared_quoted_records_ && transform_matched_rows_)
       transforms_.prepare_ascii_cleanup();
-    if (encoding_ == csv_encoding::latin1 && !strict_quote_syntax_)
-      transforms_.prepare_latin1_cleanup();
     prepare_raw_pair_filter();
     if (prepared_quoted_records_ && layout_ == batch_layout::latin1_cleanup) {
-      quoted_cleanup_columns_ = transforms_.bound_columns(max_quoted_fields);
+      quoted_cleanup_columns_.clear();
+      quoted_digit_columns_.clear();
+      for (const auto column : transforms_.bound_columns(max_quoted_fields)) {
+        auto& columns = transforms_.has_latin1_digit_removal(column) ? quoted_digit_columns_ : quoted_cleanup_columns_;
+        columns.push_back(column);
+      }
     }
     return true;
   }
@@ -1920,14 +1925,53 @@ private:
 
   void finish_quoted_spans(size_t output, const quoted_field_ends& ends, size_t field_count) {
     // Each span includes its opening quote, closing quote and one terminator.
-    batch_->data.back() = '\n'; // Store LF for both record endings.
     const size_t first = batch_->field_offsets.size();
     batch_->field_offsets.resize(first + field_count);
     for (size_t column = 0; column < field_count; ++column) {
       batch_->field_offsets[first + column] = output + ends[column] + 2;
     }
+    mark_quoted_spans();
+  }
+
+  void mark_quoted_spans() {
+    batch_->data.back() = '\n'; // Store LF for both record endings.
     batch_->quoted_rows.resize(batch_->row_offsets.size(), 0);
     batch_->quoted_rows.back() = row_storage::quoted_span;
+  }
+
+  void append_latin1_spans_with_digit_removal(const uint8_t* data, size_t field_count, const quoted_field_ends& ends,
+                                              const auto& field_at) {
+    const auto* input = reinterpret_cast<const char*>(data);
+    size_t next_column = 0;
+    size_t copied = 0;
+    // Copy each run of untouched spans once and translate their cumulative offsets.
+    const auto append_through = [&](size_t end_column) {
+      if (end_column == next_column)
+        return;
+      const size_t output = batch_->data.size();
+      const size_t through = ends[end_column - 1] + 2;
+      batch_->data.append(input + copied, through - copied);
+      while (next_column < end_column)
+        batch_->field_offsets.push_back(output + ends[next_column++] + 2 - copied);
+      copied = through;
+    };
+
+    for (const auto column : quoted_digit_columns_) {
+      if (column >= field_count)
+        break;
+      const auto field = field_at(column);
+      if (transforms_.can_keep_latin1_digit_span(column, field))
+        continue;
+      append_through(column);
+      batch_->data.push_back('"');
+      transforms_.append_latin1_digits(batch_->data, column, field);
+      batch_->data.append(input + ends[column], 2);
+      batch_->field_offsets.push_back(batch_->data.size());
+      copied = ends[column] + 2;
+      next_column = column + 1;
+    }
+    append_through(field_count);
+    mark_quoted_spans();
   }
 
   void append_uniform_ascii_cleanup(size_t len, size_t field_count, const auto& field_at, bool trim,
@@ -1971,16 +2015,23 @@ private:
       if (std::all_of(bound.begin(), bound.end(), [&](uint32_t column) {
             return column >= field_count || transforms_.can_keep_latin1_span(column, field_at(column));
           })) {
-        const size_t output = batch_->data.size();
-        batch_->data.append(reinterpret_cast<const char*>(data), len);
+        const size_t first = batch_->field_offsets.size() - 1;
+        if (std::any_of(quoted_digit_columns_.begin(), quoted_digit_columns_.end(), [&](uint32_t column) {
+              return column < field_count && !transforms_.can_keep_latin1_digit_span(column, field_at(column));
+            })) {
+          append_latin1_spans_with_digit_removal(data, field_count, ends, field_at);
+        } else {
+          const size_t output = batch_->data.size();
+          batch_->data.append(reinterpret_cast<const char*>(data), len);
+          finish_quoted_spans(output, ends, field_count);
+        }
         for (const auto column : bound) {
           if (column < field_count) {
             const auto field = field_at(column);
-            const size_t start = field.data() - reinterpret_cast<const char*>(data);
-            transforms_.write_ascii(batch_->data.data() + output + start, column, field);
+            const size_t start = batch_->field_offsets[first + column] + 1;
+            transforms_.write_ascii(batch_->data.data() + start, column, field);
           }
         }
-        finish_quoted_spans(output, ends, field_count);
         return true;
       }
     }
@@ -2073,7 +2124,7 @@ private:
   }
 
   bool supports_quoted_records() const {
-    if (layout_ == batch_layout::latin1_cleanup && (filters_.empty() || !transforms_.only_ascii_cleanup())) {
+    if (layout_ == batch_layout::latin1_cleanup && (filters_.empty() || !transforms_.only_latin1_span_transforms())) {
       return false;
     }
     constexpr size_t max_quoted_projection = 8;
@@ -3288,6 +3339,7 @@ private:
   bool prepared_configuration_ = false;
   field_transforms transforms_;
   std::vector<uint32_t> quoted_cleanup_columns_;
+  std::vector<uint32_t> quoted_digit_columns_;
   bool transform_matched_rows_ = false;
   bool prepared_direct_projection_ = false;
   bool prepared_quoted_records_ = false;
