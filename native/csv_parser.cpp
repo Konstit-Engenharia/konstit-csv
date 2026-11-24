@@ -1739,24 +1739,16 @@ private:
     return lf != nullptr && lf != data && (lf[-1] == '"' || (lf[-1] == '\r' && lf - data >= 2 && lf[-2] == '"'));
   }
 
-  // Return bytes consumed for a complete LF- or CRLF-terminated record of simple quoted fields.
-  // Zero leaves all parser and batch state at the record start for the general parser.
-  template <quoted_record_output output_fields = quoted_record_output::all_fields>
-  HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
-    if (capturing_header())
-      return 0;
-    const size_t len = std::min(available, max_quoted_record_bytes);
-    quoted_field_ends ends;
+  HWY_ATTR size_t scan_quoted_fields(const uint8_t* data, size_t len, quoted_field_ends& ends,
+                                     size_t& field_count) const {
 #if defined(__aarch64__)
     constexpr size_t lanes = 64;
-    auto quote_mask = [](const uint8_t* input) {
-      // The interleaved load groups four consecutive bytes at each lane index.
-      const auto bytes = vld4q_u8(input);
-      const auto quote = vdupq_n_u8('"');
-      const auto bit0 = vandq_u8(vceqq_u8(bytes.val[0], quote), vdupq_n_u8(1));
-      const auto bit1 = vandq_u8(vceqq_u8(bytes.val[1], quote), vdupq_n_u8(2));
-      const auto bit2 = vandq_u8(vceqq_u8(bytes.val[2], quote), vdupq_n_u8(4));
-      const auto bit3 = vandq_u8(vceqq_u8(bytes.val[3], quote), vdupq_n_u8(8));
+    auto matches = [](uint8x16x4_t bytes, uint8_t value) {
+      const auto needle = vdupq_n_u8(value);
+      const auto bit0 = vandq_u8(vceqq_u8(bytes.val[0], needle), vdupq_n_u8(1));
+      const auto bit1 = vandq_u8(vceqq_u8(bytes.val[1], needle), vdupq_n_u8(2));
+      const auto bit2 = vandq_u8(vceqq_u8(bytes.val[2], needle), vdupq_n_u8(4));
+      const auto bit3 = vandq_u8(vceqq_u8(bytes.val[3], needle), vdupq_n_u8(8));
       const auto nibbles = vreinterpretq_u16_u8(vorrq_u8(vorrq_u8(bit0, bit1), vorrq_u8(bit2, bit3)));
       // Pack adjacent nibbles into bytes in input order on little-endian ARM64.
       const auto packed = vmovn_u16(vorrq_u16(nibbles, vshrq_n_u16(nibbles, 4)));
@@ -1765,61 +1757,81 @@ private:
 #else
     const hn::CappedTag<uint8_t, 64> du8;
     const size_t lanes = hn::Lanes(du8);
-    auto quote_mask = [du8](const uint8_t* input) HWY_ATTR {
-      const auto quote = hn::Set(du8, static_cast<uint8_t>('"'));
-      return hn::BitsFromMask(du8, hn::Eq(hn::LoadU(du8, input), quote));
-    };
+    auto matches = [du8](auto bytes, uint8_t value)
+                       HWY_ATTR { return hn::BitsFromMask(du8, hn::Eq(bytes, hn::Set(du8, value))); };
 #endif
-    size_t block = 0;
-    size_t next_block = 0;
-    uint64_t bits = 0;
-    auto next_quote = [&]() -> size_t {
-      while (bits == 0) {
-        block = next_block;
-        if (len - block < lanes) {
-          while (next_block < len) {
-            const size_t index = next_block++;
-            if (data[index] == '"') {
-              return index;
-            }
-          }
-          return len;
-        }
-        bits = quote_mask(data + block);
-        next_block += lanes;
-      }
-      const size_t lane = hwy::Num0BitsBelowLS1Bit_Nonzero64(bits);
-      bits &= bits - 1;
-      return block + lane;
+    const uint64_t lane_mask = UINT64_MAX >> (64 - lanes);
+    const auto record_end = [&](size_t close) -> size_t {
+      const size_t after = close + 2;
+      if (data[close + 1] == '\n')
+        return after;
+      return data[close + 1] == '\r' && after < len && data[after] == '\n' ? after + 1 : 0;
     };
-
-    size_t field_count = 0;
-    size_t cursor = 0;
-    size_t crlf_extra = 0;
-    while (true) {
-      if (field_count == ends.size() || cursor >= len || next_quote() != cursor) {
+    uint64_t next_open = 1; // The record starts with an opening quote.
+    for (size_t block = 0; len - block > lanes; block += lanes) {
+#if defined(__aarch64__)
+      const auto bytes = vld4q_u8(data + block);
+#else
+      const auto bytes = hn::LoadU(du8, data + block);
+#endif
+      const uint64_t quotes = matches(bytes, '"');
+      if ((quotes | next_open) == 0)
+        continue;
+      const uint64_t delimiters = matches(bytes, delimiter_);
+      const uint64_t following_delimiter =
+          (delimiters >> 1) | (uint64_t{data[block + lanes] == delimiter_} << (lanes - 1));
+      uint64_t closes = quotes & following_delimiter;
+      // An interior closing quote must be followed by the delimiter and the next opening quote.
+      // XOR also catches a payload that starts with a delimiter, where the opening quote looks like a close.
+      const uint64_t opens = (closes << 2) | next_open;
+      const uint64_t unmatched = (quotes ^ opens ^ closes) & lane_mask;
+      next_open = closes >> (lanes - 2);
+      // Only boundaries before the first exception belong to the verified prefix.
+      if (unmatched != 0)
+        closes &= (unmatched & -unmatched) - 1;
+      if (field_count + std::popcount(closes) > ends.size())
         return 0;
+      while (closes != 0) {
+        ends[field_count++] = static_cast<uint16_t>(block + std::countr_zero(closes));
+        closes &= closes - 1;
       }
-      const size_t end = next_quote();
-      if (end + 1 >= len) {
-        return 0;
-      }
-      ends[field_count++] = static_cast<uint16_t>(end);
-      cursor = end + 2;
-      const uint8_t terminator = data[end + 1];
-      if (terminator == '\n') {
-        break;
-      }
-      if (terminator != delimiter_) {
-        if (terminator != '\r' || cursor >= len || data[cursor] != '\n') {
-          return 0;
+      if (unmatched != 0) {
+        const size_t end = block + std::countr_zero(unmatched);
+        if (data[end] == '"' && field_count < ends.size()) {
+          if (const size_t consumed = record_end(end)) {
+            ends[field_count++] = static_cast<uint16_t>(end);
+            return consumed;
+          }
         }
-        // Quoted spans store one terminator byte per field, including the last field.
-        crlf_extra = 1;
         break;
       }
     }
-    const size_t consumed = cursor + crlf_extra;
+    // Finish a short tail or disambiguate a delimiter at the start of a quoted payload.
+    size_t cursor = field_count == 0 ? 0 : ends[field_count - 1] + 2;
+    while (cursor < len && data[cursor] == '"' && field_count < ends.size()) {
+      const auto* close = static_cast<const uint8_t*>(std::memchr(data + cursor + 1, '"', len - cursor - 1));
+      if (close == nullptr || static_cast<size_t>(close - data) + 1 >= len)
+        return 0;
+      const size_t end = close - data;
+      ends[field_count++] = static_cast<uint16_t>(end);
+      cursor = end + 2;
+      if (data[end + 1] != delimiter_)
+        return record_end(end);
+    }
+    return 0;
+  }
+
+  // Zero leaves all parser and batch state at the record start for the general parser.
+  template <quoted_record_output output_fields = quoted_record_output::all_fields>
+  HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
+    if (capturing_header())
+      return 0;
+    quoted_field_ends ends;
+    size_t field_count = 0;
+    const size_t consumed = scan_quoted_fields(data, std::min(available, max_quoted_record_bytes), ends, field_count);
+    if (consumed == 0)
+      return 0;
+    const size_t cursor = ends[field_count - 1] + 2;
 
     // Let finish_row report the physical width mismatch, even if a filter would reject this record.
     if (fixed_columns_ != 0 && field_count != fixed_columns_) {
@@ -2008,33 +2020,47 @@ private:
     });
   }
 
-  bool append_transformed_quoted_record(const uint8_t* data, size_t len, size_t field_count,
-                                        const quoted_field_ends& ends, const auto& field_at) {
-    if (layout_ == batch_layout::latin1_cleanup) {
-      const auto& bound = quoted_cleanup_columns_;
-      if (std::all_of(bound.begin(), bound.end(), [&](uint32_t column) {
-            return column >= field_count || transforms_.can_keep_latin1_span(column, field_at(column));
-          })) {
-        const size_t first = batch_->field_offsets.size() - 1;
-        if (std::any_of(quoted_digit_columns_.begin(), quoted_digit_columns_.end(), [&](uint32_t column) {
-              return column < field_count && !transforms_.can_keep_latin1_digit_span(column, field_at(column));
-            })) {
-          append_latin1_spans_with_digit_removal(data, field_count, ends, field_at);
-        } else {
-          const size_t output = batch_->data.size();
-          batch_->data.append(reinterpret_cast<const char*>(data), len);
-          finish_quoted_spans(output, ends, field_count);
-        }
-        for (const auto column : bound) {
-          if (column < field_count) {
-            const auto field = field_at(column);
-            const size_t start = batch_->field_offsets[first + column] + 1;
-            transforms_.write_ascii(batch_->data.data() + start, column, field);
-          }
-        }
-        return true;
+  bool try_append_latin1_cleanup_spans(const uint8_t* data, size_t len, size_t field_count,
+                                       const quoted_field_ends& ends, const auto& field_at) {
+    static_assert(max_quoted_fields <= 64);
+    uint64_t change_case = 0;
+    for (const uint32_t column : quoted_cleanup_columns_) {
+      if (column >= field_count)
+        break;
+      switch (transforms_.classify_latin1_span(column, field_at(column))) {
+      case field_transforms::latin1_span::repack:
+        return false;
+      case field_transforms::latin1_span::change_case:
+        change_case |= uint64_t{1} << column;
+        break;
+      case field_transforms::latin1_span::unchanged:
+        break;
       }
     }
+    const size_t first = batch_->field_offsets.size() - 1;
+    if (std::any_of(quoted_digit_columns_.begin(), quoted_digit_columns_.end(), [&](uint32_t column) {
+          return column < field_count && !transforms_.can_keep_latin1_digit_span(column, field_at(column));
+        })) {
+      append_latin1_spans_with_digit_removal(data, field_count, ends, field_at);
+    } else {
+      const size_t output = batch_->data.size();
+      batch_->data.append(reinterpret_cast<const char*>(data), len);
+      finish_quoted_spans(output, ends, field_count);
+    }
+    while (change_case != 0) {
+      const size_t column = std::countr_zero(change_case);
+      const size_t start = batch_->field_offsets[first + column] + 1;
+      transforms_.write_ascii(batch_->data.data() + start, column, field_at(column));
+      change_case &= change_case - 1;
+    }
+    return true;
+  }
+
+  bool append_transformed_quoted_record(const uint8_t* data, size_t len, size_t field_count,
+                                        const quoted_field_ends& ends, const auto& field_at) {
+    if (layout_ == batch_layout::latin1_cleanup &&
+        try_append_latin1_cleanup_spans(data, len, field_count, ends, field_at))
+      return true;
     const auto* uniform = transforms_.uniform_ascii_cleanup(field_count);
     const bool plain_ascii = is_ascii_without_diacritics({reinterpret_cast<const char*>(data), len});
     if (plain_ascii && transformed_quoted_spans_ && uniform != nullptr &&

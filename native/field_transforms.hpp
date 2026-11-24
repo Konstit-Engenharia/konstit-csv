@@ -78,7 +78,8 @@ public:
   bool only_ascii_cleanup() const { return only_ascii_cleanup_; }
   bool only_latin1_span_transforms() const { return only_ascii_cleanup_ || only_latin1_span_transforms_; }
   std::vector<uint32_t> bound_columns(size_t limit) const;
-  bool can_keep_latin1_span(size_t column, std::string_view field) const;
+  enum class latin1_span { unchanged, change_case, repack };
+  latin1_span classify_latin1_span(size_t column, std::string_view field) const;
   bool has_latin1_digit_removal(size_t column) const {
     return columns_[column].latin1_deletion != regex_replacement::deletion::none;
   }

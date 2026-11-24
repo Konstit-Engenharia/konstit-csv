@@ -20,6 +20,7 @@ import { csv } from '../src/api.ts';
 import { NativeCsvRowView } from '../src/batches.ts';
 import { findCsvSafeShards } from '../src/files.ts';
 import {
+  canUseFilteredLatin1Cleanup,
   checkedOffset,
   latin1Rows,
 } from '../src/latin1-rows.ts';
@@ -128,6 +129,7 @@ test('prepared parsers distinguish native errors from empty results and reject u
 test('projection and Latin-1 parser preparation reject unbound transform chains', async () => {
   // @ts-expect-error An unbound chain is invalid input to either preparation path.
   const transforms: CsvTransform[] = [csv.transform().trim()];
+  expect(canUseFilteredLatin1Cleanup(undefined, [{ column: 0, value: 'ok' }], transforms)).toBe(false);
   expect(() => new NativeCsvParser({ columns: [0], transform: transforms })).toThrow('transform requires a bound chain');
   using destroy = spyOn(native.symbols, 'csv_parser_destroy');
   const rows = latin1Rows([], ',', undefined, undefined, latin1RowsParser(undefined, true), undefined, { transform: transforms });

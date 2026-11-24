@@ -51,9 +51,21 @@ for (const [name, options,] of [['plain', plain], ['cleanup', cleanup]] as const
   }]);
 }
 
-// Measure sparse address cleanup on the active domestic establishments, with the default owned row arrays.
+// Compare address and numeric cleanup on the same active domestic establishments, including owned row arrays.
 const where = csv.all(csv.column(5).equals('02'), csv.column(19).doesNotEqual('EX'));
-for (const [name, transform,] of [['plain', []], ['address cleanup', [chain.on(13, 14, 16, 17)]]] as const) {
+const addressCleanup = [chain.on(13, 14, 16, 17)];
+const establishmentCleanup = [
+  ...addressCleanup,
+  csv.column(19).upper().trim(),
+  csv.column(15).replace(/[^0-9]+/, '').map({ '': 'S/N' }),
+  csv.transform().replace(/^0+/, '').on(21, 23, 25),
+];
+const filteredCases = [
+  ['plain', []],
+  ['address cleanup', addressCleanup],
+  ['address, number and DDD', establishmentCleanup],
+] as const;
+for (const [name, transform,] of filteredCases) {
   cases.push([`filtered Latin-1 rows / ${name}`, async () => {
     let rows = 0;
     let characters = 0;
@@ -61,6 +73,8 @@ for (const [name, transform,] of [['plain', []], ['address cleanup', [chain.on(1
       rows += batch.length;
       for (const row of batch) {
         characters += (row[13]?.length ?? 0) + (row[14]?.length ?? 0) + (row[16]?.length ?? 0) + (row[17]?.length ?? 0);
+        characters += (row[15]?.length ?? 0) + (row[19]?.length ?? 0) + (row[21]?.length ?? 0) + (row[23]?.length ?? 0)
+          + (row[25]?.length ?? 0);
       }
     }
     if (characters === 0) {

@@ -1237,6 +1237,40 @@ TEST_CASE("materialized transformed spans mix raw ASCII and packed UTF-8 across 
   }
 }
 
+TEST_CASE("Latin-1 cleanup changes case independently in the first and last quoted fields") {
+  void* parser = csv_parser_create_latin1_cleanup_rows(';', 64);
+  REQUIRE(parser != nullptr);
+  REQUIRE(csv_parser_add_transform(parser, 0, 1));  // upper
+  REQUIRE(csv_parser_add_transform(parser, 63, 2)); // lower
+  const uint8_t value[] = "keep";
+  const uint32_t offsets[] = {0, 4};
+  const uint32_t filter[] = {1, 1, 0, 1};
+  REQUIRE(csv_parser_prepare(parser, false, nullptr, 0, filter, 1, value, 4, offsets, 1));
+
+  std::string input;
+  std::vector<std::vector<std::string>> expected;
+  for (const auto first : {"ABC", "aBc"}) {
+    for (const auto last : {"xyz", "XyZ"}) {
+      input += std::string("\"") + first + "\";\"keep\";";
+      for (size_t i = 2; i < 63; ++i)
+        input += "\"\";";
+      input += std::string("\"") + last + "\"\n";
+      auto& row = expected.emplace_back(64);
+      row.front() = "ABC";
+      row[1] = "keep";
+      row.back() = "xyz";
+    }
+  }
+  std::vector<std::vector<std::string>> rows;
+  std::vector<uint8_t> flags;
+  append_batch_rows(
+      csv_parser_write_prepared_batch(parser, reinterpret_cast<const uint8_t*>(input.data()), input.size(), true), rows,
+      &flags);
+  csv_parser_destroy(parser);
+  REQUIRE(rows == expected);
+  REQUIRE(flags == std::vector<uint8_t>(expected.size(), 1));
+}
+
 TEST_CASE("empty regex matches preserve raw field bytes and use each column's template") {
   void* parser = csv_parser_create(0, ',');
   REQUIRE(parser != nullptr);
@@ -1261,17 +1295,21 @@ TEST_CASE("empty regex matches preserve raw field bytes and use each column's te
 
 TEST_CASE("fixed-width Latin-1 quote masks preserve every lane across full blocks and tails") {
   const uint32_t offsets[] = {0};
-  const std::vector<uint8_t> expected_flags = {1, 0, 1};
+  const std::vector<uint8_t> expected_flags = {1, 1, 1, 0, 1};
   for (size_t lane = 0; lane < 64; ++lane) {
     CAPTURE(lane);
     // The first close lies at 64 + lane. The next open sweeps all lanes as well.
     const std::string first(63 + lane, 'a');
     const std::string second(129, 'b');
     const std::string simple = "\"" + first + "\";\"" + second + "\"\n";
+    // The opening quote is followed by a delimiter or a line break inside the field.
+    const std::string leading_delimiter = "\"" + first + "\";\";" + second + "\"\r\n";
+    const std::string leading_newline = "\"" + first + "\";\"\n" + second + "\"\n";
     const std::string escaped = "\"" + first + "\";\"" + second + "\"\"\"\n";
     // The last simple record also sweeps all 64 possible scalar-tail lengths.
-    const std::string input = simple + escaped + simple;
-    const std::vector<std::vector<std::string>> expected = {{first, second}, {first, second + "\""}, {first, second}};
+    const std::string input = simple + leading_delimiter + leading_newline + escaped + simple;
+    const std::vector<std::vector<std::string>> expected = {
+        {first, second}, {first, ";" + second}, {first, "\n" + second}, {first, second + "\""}, {first, second}};
 
     void* parser = csv_parser_create_latin1_quoted_rows(';', 2);
     REQUIRE(parser != nullptr);

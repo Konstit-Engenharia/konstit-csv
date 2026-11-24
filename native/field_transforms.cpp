@@ -370,12 +370,35 @@ void field_transforms::append_latin1_cleanup(std::string& destination, size_t co
   });
 }
 
-bool field_transforms::can_keep_latin1_span(size_t column, std::string_view field) const {
+field_transforms::latin1_span field_transforms::classify_latin1_span(size_t column, std::string_view field) const {
   if (field.empty())
-    return true;
-  if (columns_[column].trim_ascii && (ascii_whitespace(field.front()) || ascii_whitespace(field.back())))
-    return false;
-  return is_ascii_without_diacritics(field);
+    return latin1_span::unchanged;
+  const auto& chain = columns_[column];
+  if (chain.trim_ascii && (ascii_whitespace(field.front()) || ascii_whitespace(field.back())))
+    return latin1_span::repack;
+  // Classify the field once. Already-normalized bytes can stay in the bulk row copy.
+  constexpr uint8_t lowercase = 1, uppercase = 2, special = 4;
+  static constexpr auto byte_flags = [] {
+    std::array<uint8_t, 256> flags{};
+    for (size_t i = 0; i < flags.size(); ++i) {
+      if (i >= 128 || is_ascii_diacritic(i))
+        flags[i] = special;
+      else if (i >= 'a' && i <= 'z')
+        flags[i] = lowercase;
+      else if (i >= 'A' && i <= 'Z')
+        flags[i] = uppercase;
+    }
+    return flags;
+  }();
+  uint8_t present = 0;
+  for (unsigned char byte : field)
+    present |= byte_flags[byte];
+  if (present & special)
+    return latin1_span::repack;
+  if ((chain.ascii_case == transform_kind::upper && (present & lowercase)) ||
+      (chain.ascii_case == transform_kind::lower && (present & uppercase)))
+    return latin1_span::change_case;
+  return latin1_span::unchanged;
 }
 
 bool field_transforms::can_keep_latin1_digit_span(size_t column, std::string_view field) const {
