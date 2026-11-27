@@ -31,7 +31,7 @@ describe('strict schema validation', () => {
   test('rejects missing, malformed, and mismatched schemas', () => {
     expect(() => new CsvStrictSchemaValidator({ requireHeader: true }).finish(0)).toThrow('missing header');
     expect(() => new CsvStrictSchemaValidator({ minDataRows: 2 }).finish(2)).toThrow('at least');
-    expect(() => new CsvStrictSchemaValidator({ minDataRows: -1 })).toThrow('non-negative integer');
+    expect(() => new CsvStrictSchemaValidator({ minDataRows: -1 })).toThrow('non-negative safe integer');
   });
 
   test('validates native batch headers and data rows', () => {

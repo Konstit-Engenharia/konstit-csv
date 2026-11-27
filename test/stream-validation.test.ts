@@ -33,6 +33,20 @@ test('delimiters must fit the parser encoding', async () => {
   expect((await Array.fromAsync(csv.rows(bytes(input), { delimiter: '§', encoding: 'latin1' }))).flat()).toEqual([['left', 'right']]);
 });
 
+test('strict schema requires a non-negative safe integer for minDataRows', async () => {
+  const input = Buffer.from('id,name\n1,Ada\n');
+  const options = { ...format, strict: true } as const;
+  expect(await csv.count(bytes(input), { ...options, minDataRows: 0 })).toBe(2);
+  await assert.rejects(
+    csv.count(bytes(input), { ...options, minDataRows: Number.MAX_SAFE_INTEGER }),
+    /expected at least 9007199254740991 data row\(s\), got 1/,
+  );
+  await assert.rejects(csv.count(bytes(input), { ...options, minDataRows: Number.MAX_SAFE_INTEGER + 1 }), {
+    name: 'RangeError',
+    message: 'minDataRows must be a non-negative safe integer: 9007199254740992',
+  });
+});
+
 test('strict filters validate the physical header and every consumed row', async () => {
   const options = {
     ...format,

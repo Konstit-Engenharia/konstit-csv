@@ -85,8 +85,7 @@ const rowCount = parsers.range(0, Number.MAX_SAFE_INTEGER, { integer: true });
 const positiveByteSize = parsers.refine(parsers.byteSize, (bytes) => bytes > 0, 'expected at least 1 byte');
 const chunkSize = parsers.refine(positiveByteSize, (bytes) => bytes <= MAX_CHUNK_SIZE, 'expected at most 64 MiB');
 const sampleSize = parsers.refine(positiveByteSize, (bytes) => bytes <= MAX_INSPECTION_SAMPLE_SIZE, 'expected at most 1 MiB');
-const inputDelimiter = parsers.regex(/^(?:auto|[\p{ASCII}--["\r\n]])$/v);
-const linesDelimiter = parsers.regex(/^(?:auto|[[\p{ASCII}\u0080-\u00ff]--["\r\n]])$/v);
+const inputDelimiter = parsers.regex(/^(?:auto|[[\p{ASCII}\u0080-\u00ff]--["\r\n]])$/v);
 const outputDelimiter = parsers.regex(/^[\p{ASCII}--["\r\n]]$/v);
 const columns = parsers.custom('INDEXES', (value) => {
   const indexes = value.length === 0 ? [] : value.split(',').map((column) => parseColumnIndex(column, 'columns'));
@@ -101,7 +100,7 @@ const zipEntry = option('zip-entry', parsers.refine(parsers.string, (value) => v
 
 const delimiter = option('delimiter', inputDelimiter, {
   valueName: 'CHAR|auto',
-  describe: 'One safe ASCII character or auto (default: auto)',
+  describe: 'One single-byte input separator or auto (default: auto). Non-ASCII separators require native Latin-1',
 });
 const encoding = option('encoding', encodingParser, {
   valueName: 'ENCODING',
@@ -213,10 +212,7 @@ const lines = command('lines', {
   about: 'Stream matching records as normalized UTF-8 CSV or NDJSON',
   args: [
     filePath,
-    option('delimiter', linesDelimiter, {
-      valueName: 'CHAR|auto',
-      describe: 'One single-byte input separator or auto (default: auto)',
-    }),
+    delimiter,
     encoding,
     compression,
     ...fileArgs,

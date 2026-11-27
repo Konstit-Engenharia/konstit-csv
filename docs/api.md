@@ -182,7 +182,7 @@ Available condition methods are `equals`, `doesNotEqual`, `isOneOf`, `isNoneOf`,
 The `where` option accepts only filters created by this API; object-literal predicates are not accepted. A missing
 column does not match, including for `doesNotEqual` and `isNoneOf`.
 
-Compose filters with `csv.all()`, `csv.any()`, and `csv.not()`:
+Compose filters with `csv.all()`, `csv.any()`, and `csv.not()`. A branch can contain up to 128 nested Boolean operators.
 
 ```ts
 const where = csv.all(
@@ -395,7 +395,8 @@ for await (
 ```
 
 `expectedHeaders` compares the first row exactly. `requireHeader` rejects empty input when a header row is required.
-`minDataRows` counts records after the first row. By default the header is included in returned rows and in `csv.count()`.
+`minDataRows` accepts a non-negative safe integer and counts records after the first row. By default the header is
+included in returned rows and in `csv.count()`.
 
 Filters, projections, and transforms operate on records that pass strict validation. Schema checks use the original header and every physical record consumed up to the output limit. Syntax and width errors report one-based logical record and field positions, including for records with embedded newlines.
 
@@ -439,7 +440,7 @@ annotate options that read a header from the input.
 
 Projection and filter indexes are integers from `0` through `2024`. A
 projection may contain at most 2024 unique columns. A filter program may contain at most 2024 predicates and 4096 total
-predicates and Boolean operators. Invalid values fail before parsing starts.
+predicates and Boolean operators, with up to 128 nested Boolean operators per branch. Invalid values fail before parsing starts.
 
 File and in-memory operations snapshot their options when called, before asynchronous iteration begins. Projection arrays,
 expected headers, and nested ZIP settings are copied, so later mutation of the original options does not affect an active

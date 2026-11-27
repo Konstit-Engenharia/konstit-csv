@@ -382,7 +382,6 @@ Byte-size options accept a base-10 byte count or a decimal size immediately foll
 For example, `256KiB` equals `262144` bytes and `1.5MB` equals `1500000` bytes.
 Units are case-sensitive: `B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, and `TiB`.
 The result must be a whole number of bytes within the option's range.
-`lines` also accepts non-ASCII single-byte delimiters when parsing with native Latin-1 encoding.
 
 `csv count --help` and `csv lines --help` list the encoding and compression choices.
 Encoding aliases accepted by Bun also work, including `utf-8`, `cp1252`, and `sjis`.
@@ -455,7 +454,8 @@ bunx @konstit/csv lines korean-export.csv --encoding cp949
 `latin1`, `iso88591`, and `iso-8859-1` retain the parser's Latin-1 byte mapping. Use `windows-1252` when the source
 uses the Windows mapping for bytes such as `0x80`.
 
-Input delimiters must be one ASCII character. With a fallback encoding, decoding happens before parsing.
+UTF-8 and transcoded inputs use a single ASCII delimiter. With native Latin-1 encoding, `count`, `lines`, and `probe`
+also accept single-byte delimiters through U+00FF. With a fallback encoding, decoding happens before parsing.
 When given `--delimiter auto` and an explicit encoding, `count` and `lines` probe up to 64 KiB of the transcoded
 UTF-8 bytes. Bun's decoder replaces malformed byte sequences and removes an initial UTF-16 byte-order mark
 using its default streaming behavior.
@@ -546,21 +546,20 @@ Regex predicates use an object with `source` and optional `flags` strings:
 }
 ```
 
-JSON groups must be non-empty. Nested filters can be at most 128 levels deep.
-Friendly clauses still combine with AND when they are used alongside
-`--where`.
+JSON groups must be non-empty. A filter branch can contain up to 128 Boolean operators, including the outer AND
+when combining friendly clauses with `--where`.
 
 ## Validation and early stopping
 
 `--fixed-columns N` checks the field count in each input record read, with or without `--strict`.
 `--strict` enables RFC-style quote validation and is required for the header and minimum data row checks.
 
-| Option                      | Behavior                                                                               |
-| --------------------------- | -------------------------------------------------------------------------------------- |
-| `--fixed-columns <count>`   | Require a positive integer number of fields in every row.                              |
-| `--expected-header <value>` | Require an exact header value; repeat once per header column.                          |
-| `--require-header`          | Reject empty input when a header row is required.                                      |
-| `--min-data-rows <count>`   | Require at least this many data rows after the header; accepts a non-negative integer. |
+| Option                      | Behavior                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------- |
+| `--fixed-columns <count>`   | Require a positive integer number of fields in every row.                                   |
+| `--expected-header <value>` | Require an exact header value; repeat once per header column.                               |
+| `--require-header`          | Reject empty input when a header row is required.                                           |
+| `--min-data-rows <count>`   | Require at least this many data rows after the header. Accepts a non-negative safe integer. |
 
 A field-count mismatch is a processing error and exits with status 1.
 Filters can be combined with validation for both `lines` and `count`.

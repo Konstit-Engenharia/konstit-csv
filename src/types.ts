@@ -316,7 +316,7 @@ export interface CsvParserOptions<TEncoding extends CsvFileEncoding = CsvNativeE
   readonly expectedHeaders?: readonly string[];
   /** Require a first row when strict schema validation is enabled. */
   readonly requireHeader?: boolean;
-  /** Minimum number of data rows after the header, checked in strict mode. */
+  /** Minimum number of data rows after the header as a non-negative safe integer, checked in strict mode. */
   readonly minDataRows?: number;
 }
 
@@ -446,6 +446,7 @@ export interface CsvNativeFilterOperator {
  *
  * Place predicates before the operators that consume them. A complete program
  * must leave exactly one result on the stack and contain at most 4096 entries.
+ * A filter branch can contain up to 128 nested Boolean operators.
  * Most applications can use `csv.column()` and its boolean combinators instead.
  */
 export type CsvNativeFilterProgramEntry = CsvNativeFilter | CsvNativeFilterOperator;
@@ -492,7 +493,7 @@ interface CsvOperationOptions extends CsvRowSelectionOptions {
   readonly expectedHeaders?: readonly string[];
   /** Require a first row when strict schema validation is enabled. */
   readonly requireHeader?: boolean;
-  /** Minimum number of data rows after the header, checked in strict mode. */
+  /** Minimum number of data rows after the header as a non-negative safe integer, checked in strict mode. */
   readonly minDataRows?: number;
   /** Read-stream chunk size from 1 byte through 64 MiB for file and stream operations. Defaults to 1 MiB. */
   readonly chunkSize?: number;

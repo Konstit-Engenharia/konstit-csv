@@ -42,6 +42,7 @@ const NATIVE_FILTER_ANY = 8;
 const NATIVE_FILTER_NOT = 9;
 export const MAX_REGEX_FILTER_COUNT = 32;
 export const MAX_FILTER_PROGRAM_LENGTH = 4_096;
+export const MAX_FILTER_NESTING = 128;
 const MAX_REGEX_PATTERN_BYTES = 4_096;
 
 export function projectionFilterProgram(
@@ -485,7 +486,7 @@ export function normalizeNativeFilterProgram(program: readonly CsvNativeFilterPr
   }
 
   const predicates: CsvNativeFilter[] = [];
-  let stackDepth = 0;
+  const depths: number[] = [];
   for (let index = 0; index < program.length; ++index) {
     const entry = program[index];
     if (entry === undefined) {
@@ -496,7 +497,7 @@ export function normalizeNativeFilterProgram(program: readonly CsvNativeFilterPr
     }
     if (!isNativeFilterOperator(entry)) {
       predicates.push(entry);
-      ++stackDepth;
+      depths.push(0);
       continue;
     }
 
@@ -507,13 +508,22 @@ export function normalizeNativeFilterProgram(program: readonly CsvNativeFilterPr
     if (operator === 'not' && operandCount !== 1) {
       throw new RangeError(`filter not operand count must be 1: ${operandCount}`);
     }
-    if (operandCount > stackDepth) {
+    if (operandCount > depths.length) {
       throw new RangeError(`filter ${operator} does not have ${operandCount} operands`);
     }
-    stackDepth -= operandCount - 1;
+    const firstOperand = depths.length - operandCount;
+    let maxOperandDepth = 0;
+    for (let operand = firstOperand; operand < depths.length; ++operand) {
+      maxOperandDepth = Math.max(maxOperandDepth, depths[operand] ?? 0);
+    }
+    if (maxOperandDepth >= MAX_FILTER_NESTING) {
+      throw new RangeError(`filter nesting exceeds ${MAX_FILTER_NESTING}`);
+    }
+    depths.length = firstOperand;
+    depths.push(maxOperandDepth + 1);
   }
-  if (stackDepth !== 1) {
-    throw new Error(`filter program leaves ${stackDepth} results`);
+  if (depths.length !== 1) {
+    throw new Error(`filter program leaves ${depths.length} results`);
   }
 
   const normalized = normalizeNativeFilters(predicates);

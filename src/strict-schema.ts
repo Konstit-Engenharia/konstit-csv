@@ -10,8 +10,8 @@ export class CsvStrictSchemaValidator {
 
   constructor(options: StrictSchemaOptions) {
     const min = options.minDataRows;
-    if (min !== undefined && (!Number.isInteger(min) || min < 0)) {
-      throw new RangeError(`minDataRows must be a non-negative integer: ${String(min)}`);
+    if (min !== undefined && (!Number.isSafeInteger(min) || min < 0)) {
+      throw new RangeError(`minDataRows must be a non-negative safe integer: ${String(min)}`);
     }
     this.#minDataRows = min;
     this.#expectedHeaders = options.expectedHeaders?.slice();

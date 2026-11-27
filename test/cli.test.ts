@@ -213,7 +213,44 @@ describe('csv CLI', () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('["id","name\\r"]\n["1","\\"café\\"\\r"]\n');
     expect(result.stderr.toString()).toBe('');
-    expectCommandError(await runCli('lines', path, '--encoding', 'utf8', '--delimiter', '§'), 'delimiter must fit in one utf8 byte');
+    const options = [path, '--encoding', 'latin1', '--delimiter', '§'];
+    const count = await runCli('count', ...options, '--where-eq', '1=café');
+    expect(count.exitCode).toBe(0);
+    expect(count.stdout.toString()).toBe('1\n');
+    const probe = await runCli('probe', ...options, '--json');
+    expect(probe.exitCode).toBe(0);
+    expect(JSON.parse(probe.stdout.toString())).toMatchObject({
+      encoding: 'latin1',
+      delimiter: '§',
+      delimiterSource: 'explicit',
+      firstRecordColumns: 2,
+      sampledRecords: 2,
+    });
+    for (const command of ['count', 'lines', 'probe']) {
+      expectCommandError(await runCli(command, path, '--encoding', 'utf8', '--delimiter', '§'), 'delimiter must fit in one utf8 byte');
+    }
+  });
+
+  test('limits filter nesting to 128 operators, including the AND for friendly options', async () => {
+    const path = csvFixturePath('rfc4180/simple-lf.csv');
+    const filter = JSON.stringify(nestedNotFilter(128));
+    const result = await runCli('count', path, '--where', filter);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe('1\n');
+    expectUsageError(
+      await runCli('lines', path, '--headers', '--where', filter, '--where-eq', '0=id'),
+      '--where nesting exceeds 128',
+      'lines',
+    );
+  });
+
+  test('requires a safe integer for the minimum data row count', async () => {
+    const args = ['count', csvFixturePath('rfc4180/simple-lf.csv'), '--strict', '--min-data-rows'];
+    expectCommandError(await runCli(...args, '9007199254740991'), 'expected at least 9007199254740991 data row(s), got 1');
+    expectUsageError(
+      await runCli(...args, '9007199254740992'),
+      'invalid value \'9007199254740992\' for \'--min-data-rows\': integer is outside the safe range',
+    );
   });
 
   test('accepts hexadecimal byte operands for lines JSON filters', async () => {

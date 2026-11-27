@@ -4,6 +4,7 @@ import {
   test,
 } from 'bun:test';
 import {
+  csv,
   type CsvNativeFilter,
   type CsvNativeFilterProgramEntry,
   NativeCsvParser,
@@ -16,6 +17,22 @@ import {
 import { readCsvFixture } from './fixtures.ts';
 
 describe('NativeCsvParser multiple native filters', () => {
+  test('allows up to 128 Boolean operators on a filter branch', async () => {
+    const match = csv.column(0).equals('1');
+    let nested = match;
+    for (let depth = 0; depth < 127; ++depth) {
+      nested = csv.not(nested);
+    }
+    const input = Buffer.from('1,Ada\n2,Grace\n');
+    const deepest = csv.not(nested);
+    expect(await csv.parse(input, { where: deepest })).toEqual([['1', 'Ada']]);
+    expect(await csv.parse(input, { where: csv.any(match, nested) })).toEqual([['1', 'Ada'], ['2', 'Grace']]);
+
+    expect(() => csv.not(deepest)).toThrow('filter nesting exceeds 128');
+    expect(() => csv.all(deepest, match)).toThrow('filter nesting exceeds 128');
+    expect(() => csv.any(match, deepest)).toThrow('filter nesting exceeds 128');
+  });
+
   test('packs mixed filters into native descriptors and values', () => {
     const normalized = normalizeNativeFilters([
       { column: 2, value: 'SP' },

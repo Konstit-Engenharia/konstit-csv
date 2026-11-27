@@ -16,6 +16,7 @@ import {
 } from './inspect-file.js';
 import type { ZipTree } from './inspect-zip.js';
 import {
+  MAX_FILTER_NESTING,
   normalizeFilterColumn,
   validateRegex,
 } from './normalize.js';
@@ -40,7 +41,6 @@ import type {
 } from './types.js';
 import { AmbiguousZipGlobError } from './zip-entry.js';
 
-const MAX_FILTER_NESTING = 128;
 const OUTPUT_BUFFER_SIZE = 64 * 1024;
 
 export async function runProbe(args: ProbeArguments, { stdout, stderr }: HandlerContext): Promise<number> {
@@ -497,11 +497,7 @@ type FilterMode = 'count' | 'lines' | 'named';
 type FilterBuilder = (column: CsvHeaderColumn) => CsvFilter;
 
 function parseWhereOptions(values: CountArguments, mode: FilterMode): FilterBuilder | undefined {
-  const advanced = values.where === undefined ? undefined : parseWhereFilter(values.where, '--where', mode);
   const filters: CsvFilter[] = [];
-  if (advanced !== undefined && mode !== 'named') {
-    filters.push(advanced(indexedColumn));
-  }
 
   for (const { key, value } of values.whereEq) {
     const column = parseFilterColumn(key, '--where-eq');
@@ -549,8 +545,13 @@ function parseWhereOptions(values: CountArguments, mode: FilterMode): FilterBuil
     filters.push(parseRegexExpression(expression));
   }
 
-  if (advanced !== undefined && mode === 'named') {
-    return (column) => filters.length === 0 ? advanced(column) : csv.all(advanced(column), ...filters);
+  if (values.where !== undefined) {
+    // Friendly filters add an outer conjunction to the JSON expression.
+    const advanced = parseWhereFilter(values.where, '--where', mode, filters.length === 0 ? 0 : 1);
+    if (mode === 'named') {
+      return (column) => filters.length === 0 ? advanced(column) : csv.all(advanced(column), ...filters);
+    }
+    filters.unshift(advanced(indexedColumn));
   }
   const [first, ...rest] = filters;
   if (first !== undefined) {
