@@ -6,8 +6,16 @@ import {
   option,
   parsers,
   positional,
+  type RunParsedOptions,
 } from '@konstit/cli';
 import packageInfo from '../package.json';
+import {
+  formatUsageError,
+  parseColumnIndex,
+  runCount,
+  runLines,
+  runProbe,
+} from './cli-command.js';
 import { MAX_INSPECTION_SAMPLE_SIZE } from './inspect-file.js';
 import {
   normalizeColumns,
@@ -70,14 +78,9 @@ const encodingParser = {
   },
 };
 
-const compressionFormats = ['auto', 'none', 'gzip', 'deflate', 'deflate-raw', 'brotli', 'zstd', 'zip'] as const;
 const positiveUint32 = parsers.range(1, 0xffff_ffff, { integer: true });
 const rowCount = parsers.range(0, Number.MAX_SAFE_INTEGER, { integer: true });
-const byteSize = parsers.custom(parsers.byteSize.label, (input) => {
-  const bare = Number(input);
-  return parsers.byteSize.parse(Number.isNaN(bare) ? input : `${bare}B`);
-});
-const positiveByteSize = parsers.refine(byteSize, (bytes) => bytes > 0, 'expected at least 1 byte');
+const positiveByteSize = parsers.refine(parsers.byteSize, (bytes) => bytes > 0, 'expected at least 1 byte');
 const chunkSize = parsers.refine(positiveByteSize, (bytes) => bytes <= 64 * 1024 * 1024, 'expected at most 64 MiB');
 const sampleSize = parsers.refine(positiveByteSize, (bytes) => bytes <= MAX_INSPECTION_SAMPLE_SIZE, 'expected at most 1 MiB');
 const inputDelimiter = parsers.regex(/^(?:auto|[\p{ASCII}--["\r\n]])$/v);
@@ -101,9 +104,9 @@ const formatArgs = [
   }),
 ] as const;
 
-const compression = option('compression', parsers.enum(compressionFormats), {
+const compression = option('compression', parsers.enum(['auto', 'none', 'gzip', 'deflate', 'deflate-raw', 'brotli', 'zstd', 'zip']), {
   valueName: 'FORMAT',
-  describe: `Input compression (default: auto). Choices: ${compressionFormats.join(', ')}`,
+  describe: 'Input compression (default: auto)',
 });
 
 const fileArgs = [
@@ -123,7 +126,7 @@ const fileArgs = [
   option('max-decompressed-bytes', positiveByteSize, { describe: 'Maximum decompressed ZIP size (default: 64GiB)' }),
   option('max-record-bytes', positiveByteSize, { describe: 'Maximum logical record size, excluding its terminator' }),
   flag('strict', { describe: 'Enable strict RFC 4180 validation' }),
-  option('fixed-columns', positiveUint32, { valueName: 'COUNT', describe: 'Require this positive field count in strict mode' }),
+  option('fixed-columns', positiveUint32, { valueName: 'COUNT', describe: 'Require this many fields per input record' }),
   option('columns', columns, {
     describe: 'Zero-based column indexes in output order. The count command validates the indexes only',
   }),
@@ -160,7 +163,7 @@ const fileRelations = {
     },
     {
       name: 'schema',
-      members: ['fixed-columns', 'expected-header', 'require-header', 'min-data-rows'],
+      members: ['expected-header', 'require-header', 'min-data-rows'],
       multiple: true,
       requires: ['strict'],
     },
@@ -173,20 +176,22 @@ Use / or !/ to reach a nested entry, or a quoted glob to select a unique match.
 Filters use original input column indexes. Friendly filter clauses use AND.
 Strict mode validates consumed records, including those rejected by filters.
 
-Encodings: ${encodings.choices?.map(({ value, aliases }) => aliases ? `${value} (${aliases.join(', ')})` : value).join(', ')}
-Other Bun TextDecoder labels are also accepted.`;
+Other Bun TextDecoder labels are also accepted by --encoding.`;
 const count = command('count', {
   ...fileRelations,
   about: 'Count CSV records, including the header row',
   args: fileArgs,
-  afterHelp: `${fileHelp}
-
-Examples:
-  cat data.csv | csv count -
-  csv count data.csv --chunk-size 256KiB
-  csv count data.csv --where-eq 2=SP
-  csv count data.csv --where-regex '1=/^ana/i'`,
+  camelCaseArgs: true,
+  handler: (args, context): Promise<void> => runCount(args, context),
+  afterHelp: fileHelp,
+  examples: [
+    { command: 'cat data.csv | csv count -' },
+    { command: 'csv count data.csv --chunk-size 256KiB' },
+    { args: { 'path': 'data.csv', 'where-eq': ['2=SP'] } },
+    { args: { 'path': 'data.csv', 'where-regex': ['1=/^ana/i'] } },
+  ],
 });
+
 const lines = command('lines', {
   ...fileRelations,
   conflicts: [['json', 'output-delimiter']],
@@ -213,19 +218,19 @@ const lines = command('lines', {
       describe: 'Apply an array of column transform chains, including replace, map, and date',
     }),
   ],
+  camelCaseArgs: true,
+  handler: (args, context): Promise<void> => runLines(args, context),
   afterHelp: `${fileHelp}
 
 Strict validation includes skipped records and stops when the output limit is reached.
-Header and minimum data row checks apply to the consumed input prefix.
-
-Examples:
-  cat data.csv | csv lines - --json
-  csv lines data.csv --json --skip-rows 1 --limit 10
-  csv lines data.csv --columns 0,2 --where-eq 3=active
-  csv lines data.csv --skip-rows 1 --transform '1,2=trim,upper'`,
+Header and minimum data row checks apply to the consumed input prefix.`,
+  examples: [
+    { command: 'cat data.csv | csv lines - --json' },
+    { args: { 'path': 'data.csv', 'json': true, 'skip-rows': 1, 'limit': 10 } },
+    { args: { 'path': 'data.csv', 'columns': '0,2', 'where-eq': ['3=active'] } },
+    { args: { 'path': 'data.csv', 'skip-rows': 1, 'transform': ['1,2=trim,upper'] } },
+  ],
 });
-export type CountArguments = Infer<typeof count>;
-export type LinesArguments = Infer<typeof lines>;
 
 const probe = command('probe', {
   about: 'Inspect CSV format and sampled record widths',
@@ -239,11 +244,25 @@ const probe = command('probe', {
     flag('no-explain', { describe: 'Hide encoding and delimiter evidence' }),
     flag('json', { describe: 'Emit the inspection as one JSON object' }),
   ],
+  camelCaseArgs: true,
+  handler: (args, context): Promise<number> => runProbe(args, context),
   conflicts: [['explain', 'no-explain']],
   afterHelp:
     'Omit --zip-entry to see the ZIP tree. Select by exact path or Bun glob. For a nested ZIP, use nested.zip/path or nested.zip!/path.',
 });
-export type ProbeArguments = Infer<typeof probe>;
+
+type CamelCaseOptionName<Name extends string> = Name extends `${infer First}-${infer Rest}`
+  ? `${First}${Capitalize<CamelCaseOptionName<Rest>>}`
+  : Name;
+
+// Infer describes parsed values. CSV handlers receive camelCase keys for the declared kebab-case names.
+type HandlerArguments<Parsed> = {
+  [Name in keyof Parsed as Name extends string ? CamelCaseOptionName<Name> : Name]: Parsed[Name];
+};
+
+export type CountArguments = HandlerArguments<Infer<typeof count>>;
+export type LinesArguments = HandlerArguments<Infer<typeof lines>>;
+export type ProbeArguments = HandlerArguments<Infer<typeof probe>>;
 
 export const csvCommand = command('csv', {
   about: 'Inspect, count, and stream CSV records',
@@ -256,16 +275,23 @@ export const csvCommand = command('csv', {
     probe,
     command('completion', {
       about: 'Print a shell completion script for csv',
-      args: [positional('shell', parsers.enum(completionShells), { required: true, describe: completionShells.join(', ') })],
+      args: [positional('shell', parsers.enum(completionShells), { required: true })],
+      handler: async ({ shell }, { stdout }): Promise<void> => {
+        const { generateCompletion } = await import('@konstit/cli/completion');
+        await stdout(`${generateCompletion(csvCommand, shell).trimEnd()}\n`);
+      },
     }),
   ],
   afterHelp: 'Run without installing: bunx @konstit/csv <command> <path>',
 });
 
-export function parseColumnIndex(value: string, label: string): number {
-  const number = Number(value);
-  if (!Number.isSafeInteger(number) || number < 0) {
-    throw new Error(`${label} must be an integer greater than or equal to 0: ${value}`);
+export async function runCli(argv: readonly string[], options?: Pick<RunParsedOptions, 'stdin' | 'stdout' | 'stderr'>): Promise<number> {
+  const result = csvCommand.tryParse(argv);
+  if (result.type === 'error') {
+    const { commandPath, exitCode, message } = result.error;
+    const stderr = options?.stderr ?? ((chunk) => Bun.write(Bun.stderr, chunk));
+    await stderr(`${formatUsageError(message, commandPath)}\n`);
+    return exitCode;
   }
-  return number;
+  return csvCommand.runParsed(result, options);
 }

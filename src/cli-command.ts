@@ -1,14 +1,13 @@
-import type {
-  CompletionShell,
-  KeyValuePair,
+import {
+  CommandFailure,
+  type HandlerContext,
+  type KeyValuePair,
 } from '@konstit/cli';
 import { csv } from './api.js';
-import {
-  type CountArguments,
-  csvCommand,
-  type LinesArguments,
-  parseColumnIndex,
-  type ProbeArguments,
+import type {
+  CountArguments,
+  LinesArguments,
+  ProbeArguments,
 } from './cli-schema.js';
 import { formatBytes } from './format-bytes.js';
 import {
@@ -26,7 +25,6 @@ import type {
   CsvCompression,
   CsvCountOptions,
   CsvFilter,
-  CsvInput,
   CsvRowsOptions,
   CsvTransform,
   CsvTransformChain,
@@ -37,56 +35,18 @@ import { AmbiguousZipGlobError } from './zip-entry.js';
 const MAX_FILTER_NESTING = 128;
 const OUTPUT_BUFFER_SIZE = 64 * 1024;
 
-interface CliOutput {
-  log(message: string | number): void;
-  error(message: string): void;
-  write(chunk: string): Promise<number>;
-}
-
-export async function runCli(arguments_: readonly string[], customOutput?: CliOutput): Promise<number> {
-  const result = csvCommand.tryParse(arguments_);
-  if (result.type === 'display') {
-    return csvCommand.runParsed(result, customOutput && { stdout: (text) => customOutput.log(text.trimEnd()) });
-  }
-  const output: CliOutput = customOutput ?? {
-    log: console.log,
-    error: console.error,
-    write: (chunk) => Bun.write(Bun.stdout, chunk),
-  };
-  if (result.type === 'error') {
-    return usageError(output, result.error.message, `${result.error.commandPath.join(' ')} --help`);
-  }
-  const { subcommand } = result.value;
-  switch (subcommand.name) {
-    case 'count':
-      return runCount(subcommand.args, output);
-    case 'lines':
-      return runLines(subcommand.args, output);
-    case 'probe':
-      return runProbe(subcommand.args, output);
-    case 'completion':
-      return runCompletion(subcommand.args.shell, output);
-  }
-}
-
-async function runCompletion(shell: CompletionShell, output: CliOutput): Promise<number> {
-  const { generateCompletion } = await import('@konstit/cli/completion');
-  output.log(generateCompletion(csvCommand, shell).trimEnd());
-  return 0;
-}
-
-async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number> {
+export async function runProbe(args: ProbeArguments, { stdout, stderr }: HandlerContext): Promise<number> {
   try {
     const result = await inspectCsvFile(args.path, {
-      zipEntry: args['zip-entry'],
+      zipEntry: args.zipEntry,
       encoding: args.encoding,
       delimiter: args.delimiter,
       compression: args.compression,
-      sampleSize: args['sample-size'],
-      explain: !args['no-explain'],
+      sampleSize: args.sampleSize,
+      explain: !args.noExplain,
     });
     if (args.json) {
-      output.log(JSON.stringify(result));
+      await stdout(`${JSON.stringify(result)}\n`);
       return 0;
     }
     const lines = [
@@ -119,21 +79,22 @@ async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number
     if (result.zipEntries !== undefined) {
       lines.push(formatZipTree({ zipEntries: result.zipEntries, zipArchives: result.zipArchives }));
     }
-    output.log(lines.join('\n'));
+    await stdout(`${lines.join('\n')}\n`);
     return 0;
   } catch (error) {
-    reportReadError(error, output, args.json);
+    await stderr(`${formatReadError(error, args.json)}\n`);
     if (error instanceof AmbiguousZipGlobError && args.json) {
-      output.log(JSON.stringify({ compression: 'zip', error: error.message, candidates: error.candidates }));
+      await stdout(`${JSON.stringify({ compression: 'zip', error: error.message, candidates: error.candidates })}\n`);
     }
     if (error instanceof ZipProbeError) {
       if (args.json) {
-        output.log(JSON.stringify({
+        const report = {
           fileSizeBytes: error.fileSizeBytes,
           compression: 'zip',
           ...error.archive,
           error: error.message,
-        }));
+        };
+        await stdout(`${JSON.stringify(report)}\n`);
       } else {
         const listing = [formatZipTree(error.archive)];
         const nestedPaths = new Set(error.archive.zipArchives?.filter((archive) => 'zipEntries' in archive).map((archive) => archive.path));
@@ -143,7 +104,7 @@ async function runProbe(args: ProbeArguments, output: CliOutput): Promise<number
         if (nestedPaths.size > 0) {
           listing.push('Use --zip-entry <archive.zip>/<path> for a nested file. Use !/ to mark the ZIP boundary explicitly.');
         }
-        output.log(listing.join('\n'));
+        await stdout(`${listing.join('\n')}\n`);
       }
     }
     return 1;
@@ -209,102 +170,79 @@ function formatZipLabel(name: string): string {
     : name;
 }
 
-function reportReadError(error: unknown, output: CliOutput, zipCandidatesAsJson = false): void {
-  output.error(`csv: ${error instanceof Error ? error.message : String(error)}`);
+function formatReadError(error: unknown, zipCandidatesAsJson = false): string {
+  const message = `csv: ${error instanceof Error ? error.message : String(error)}`;
   if (error instanceof AmbiguousZipGlobError && !zipCandidatesAsJson) {
-    const candidates = error.candidates.map((entry) => `  ${formatZipLabel(entry)}`);
-    output.error(['Matching ZIP entries:', ...candidates].join('\n'));
+    return [message, 'Matching ZIP entries:', ...error.candidates.map((entry) => `  ${formatZipLabel(entry)}`)].join('\n');
   }
+  return message;
 }
 
-function reportProcessingError(error: unknown, output: CliOutput): void {
-  reportReadError(error, output);
+function processingFailure(error: unknown): CommandFailure {
+  let message = formatReadError(error);
   if (error instanceof Error && error.message === 'native ZIP reader failed: ZIP entry \'*\' requires exactly one file in the archive') {
-    output.error('Run \'csv probe <path>\' to list ZIP entries, then choose one with --zip-entry.');
+    message += `\nRun 'csv probe <path>' to list ZIP entries, then choose one with --zip-entry.`;
   }
+  return Object.assign(new CommandFailure(message), { cause: error });
 }
 
-function cliInput(path: string): CsvInput {
-  return path === '-' ? Bun.stdin.stream() : path;
-}
-
-async function runCount(args: CountArguments, output: CliOutput): Promise<number> {
+export async function runCount(args: CountArguments, context: HandlerContext): Promise<void> {
   let options: CsvCountOptions;
   try {
     options = parseCommonOptions(args);
   } catch (error) {
-    return usageError(output, error instanceof Error ? error.message : String(error), 'csv count --help');
+    throw usageFailure(error, context.commandPath);
   }
 
   try {
-    output.log(await csv.count(cliInput(args.path), options));
-    return 0;
+    const total = await csv.count(args.path === '-' ? context.stdin : args.path, options);
+    await context.stdout(`${total}\n`);
   } catch (error) {
-    reportProcessingError(error, output);
-    return 1;
+    throw processingFailure(error);
   }
 }
 
-async function runLines(args: LinesArguments, output: CliOutput): Promise<number> {
+export async function runLines(args: LinesArguments, context: HandlerContext): Promise<void> {
   let options: CsvRowsOptions<CsvColumns | undefined>;
   try {
     options = { ...parseCommonOptions(args), limit: args.limit, transform: parseTransformOptions(args) };
   } catch (error) {
-    return usageError(output, error instanceof Error ? error.message : String(error), 'csv lines --help');
+    throw usageFailure(error, context.commandPath);
   }
 
   try {
-    await streamLines(args, options, output);
-    return 0;
+    await streamLines(args, options, context);
   } catch (error) {
-    if (isBrokenPipe(error)) {
-      return 0;
+    if (!isBrokenPipe(error)) {
+      throw processingFailure(error);
     }
-    reportProcessingError(error, output);
-    return 1;
   }
 }
-
-type MutableCliOptions<TOptions> = { -readonly [Key in keyof TOptions]: TOptions[Key]; };
 
 function parseCommonOptions(values: CountArguments): CsvCountOptions {
-  const options: MutableCliOptions<CsvCountOptions> = { strict: values.strict, where: parseWhereOptions(values) };
-  options.maxRecordBytes = values['max-record-bytes'];
-  options.delimiter = values.delimiter ?? 'auto';
-  options.encoding = values.encoding ?? 'auto';
-  options.skipRows = values['skip-rows'];
-  options.skipEmptyLines = values['skip-empty-lines'];
-  if (values['chunk-size'] !== undefined) {
-    options.chunkSize = values['chunk-size'];
-  }
-  if (values['fixed-columns'] !== undefined) {
-    options.fixedColumns = values['fixed-columns'];
-  }
-  if (values.columns !== undefined) {
-    options.columns = values.columns;
-  }
-  if (values['expected-header'].length > 0) {
-    options.expectedHeaders = values['expected-header'];
-  }
-  if (values['require-header'] === true) {
-    options.requireHeader = true;
-  }
-  if (values['min-data-rows'] !== undefined) {
-    options.minDataRows = values['min-data-rows'];
-  }
-  options.compression = parseCompression(values) ?? 'auto';
-  return options;
+  return {
+    strict: values.strict,
+    where: parseWhereOptions(values),
+    maxRecordBytes: values.maxRecordBytes,
+    delimiter: values.delimiter ?? 'auto',
+    encoding: values.encoding ?? 'auto',
+    skipRows: values.skipRows,
+    skipEmptyLines: values.skipEmptyLines,
+    chunkSize: values.chunkSize,
+    fixedColumns: values.fixedColumns,
+    columns: values.columns,
+    expectedHeaders: values.expectedHeader.length > 0 ? values.expectedHeader : undefined,
+    requireHeader: values.requireHeader || undefined,
+    minDataRows: values.minDataRows,
+    compression: parseCompression(values),
+  };
 }
 
-function parseCompression(values: CountArguments): CsvCompression | undefined {
-  const compression = values['compression'];
-  const zipEntry = values['zip-entry'];
-  const maxCompressionRatio = values['max-compression-ratio'];
-  const maxDecompressedBytes = values['max-decompressed-bytes'];
+function parseCompression({ compression = 'auto', zipEntry, maxCompressionRatio, maxDecompressedBytes }: CountArguments): CsvCompression {
   if (zipEntry === undefined && compression !== 'zip') {
     return compression;
   }
-  if (compression !== undefined && compression !== 'auto' && compression !== 'zip') {
+  if (compression !== 'auto' && compression !== 'zip') {
     throw new Error('--zip-entry requires --compression auto or zip when a format is specified');
   }
   return {
@@ -315,24 +253,24 @@ function parseCompression(values: CountArguments): CsvCompression | undefined {
   };
 }
 
-async function streamLines(args: LinesArguments, options: CsvRowsOptions<CsvColumns | undefined>, output: CliOutput): Promise<void> {
-  for await (const rows of csv.rows(cliInput(args.path), options)) {
+async function streamLines(args: LinesArguments, options: CsvRowsOptions<CsvColumns | undefined>, context: HandlerContext): Promise<void> {
+  for await (const rows of csv.rows(args.path === '-' ? context.stdin : args.path, options)) {
     let chunks: string[] = [];
     let chunksLength = 0;
     for (const row of rows) {
-      const record = args.json ? `${JSON.stringify(row)}\n` : serializeCsvRecord(row, args['output-delimiter']);
+      const record = args.json ? `${JSON.stringify(row)}\n` : serializeCsvRecord(row, args.outputDelimiter);
       chunks.push(record);
       chunksLength += record.length;
 
       if (chunksLength >= OUTPUT_BUFFER_SIZE) {
-        await output.write(chunks.join(''));
+        await context.stdout(chunks.join(''));
         chunks = [];
         chunksLength = 0;
       }
     }
 
     if (chunksLength > 0) {
-      await output.write(chunks.join(''));
+      await context.stdout(chunks.join(''));
     }
   }
 }
@@ -378,7 +316,7 @@ function parseTransformOptions(args: LinesArguments): readonly CsvTransform[] | 
     transforms.push(parseTransformChain({ columns, steps }, label));
   }
 
-  const json = args['transform-json'];
+  const json = args.transformJson;
   if (json !== undefined) {
     if (!Array.isArray(json)) {
       throw new Error('--transform-json must be a JSON array of chains');
@@ -485,18 +423,18 @@ function parseWhereOptions(values: CountArguments): CsvFilter | undefined {
     filters.push(parseWhereFilter(values.where, '--where'));
   }
 
-  for (const { key, value } of values['where-eq']) {
+  for (const { key, value } of values.whereEq) {
     const column = parseFilterColumn(key, '--where-eq');
     filters.push(csv.column(column).equals(value));
   }
 
-  for (const { key, value } of values['where-neq']) {
+  for (const { key, value } of values.whereNeq) {
     const column = parseFilterColumn(key, '--where-neq');
     filters.push(csv.column(column).doesNotEqual(value));
   }
 
   const inValuesByColumn = new Map<number, string[]>();
-  for (const { key, value } of values['where-in']) {
+  for (const { key, value } of values.whereIn) {
     const column = parseFilterColumn(key, '--where-in');
     const columnValues = inValuesByColumn.get(column);
     if (columnValues === undefined) {
@@ -510,7 +448,7 @@ function parseWhereOptions(values: CountArguments): CsvFilter | undefined {
   }
 
   const notInValuesByColumn = new Map<number, string[]>();
-  for (const { key, value } of values['where-noin']) {
+  for (const { key, value } of values.whereNoin) {
     const column = parseFilterColumn(key, '--where-noin');
     const columnValues = notInValuesByColumn.get(column);
     if (columnValues === undefined) {
@@ -523,11 +461,11 @@ function parseWhereOptions(values: CountArguments): CsvFilter | undefined {
     filters.push(csv.column(column).isNoneOf(notInValues));
   }
 
-  for (const { key, value } of values['where-prefix']) {
+  for (const { key, value } of values.wherePrefix) {
     const column = parseFilterColumn(key, '--where-prefix');
     filters.push(csv.column(column).startsWith(value));
   }
-  for (const expression of values['where-regex']) {
+  for (const expression of values.whereRegex) {
     filters.push(parseRegexExpression(expression));
   }
 
@@ -675,7 +613,19 @@ function requireExactKeys(
   }
 }
 
-function usageError(output: CliOutput, message: string, helpCommand: string): number {
-  output.error(`csv: ${message}\nRun '${helpCommand}' for usage.`);
-  return 2;
+export function parseColumnIndex(value: string, label: string): number {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 0) {
+    throw new Error(`${label} must be an integer greater than or equal to 0: ${value}`);
+  }
+  return number;
+}
+
+export function formatUsageError(error: unknown, commandPath: readonly string[]): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return `csv: ${message}\nRun '${commandPath.join(' ')} --help' for usage.`;
+}
+
+function usageFailure(error: unknown, commandPath: readonly string[]): CommandFailure {
+  return Object.assign(new CommandFailure(formatUsageError(error, commandPath), 2), { cause: error });
 }

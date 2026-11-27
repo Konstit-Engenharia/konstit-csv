@@ -80,7 +80,7 @@ bunx @konstit/csv probe data.csv
 
 File size is the size of the regular file on disk. By default, the probe samples up to 64 KiB after decompression
 and reports whether the sample covers the whole payload. Use `--sample-size 1MiB` for a wider sample.
-`--sample-size` accepts byte counts and size suffixes from 1 byte through 1 MiB.
+`--sample-size` accepts a base-10 byte count or a decimal size with a unit, from 1 byte through 1 MiB.
 
 The probe recognizes the same stream compression signatures and filename hints as `--compression auto`,
 plus plain files and ZIP archives. It reads the only file in a ZIP automatically after
@@ -351,7 +351,7 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 `--skip-rows`, `--fixed-columns`, `--min-data-rows`, `--limit`, and `--max-compression-ratio` take base-10 integers.
 For example, write `--limit 100` for one hundred records and `--min-data-rows 0` for a zero minimum.
 
-`--chunk-size` and `--max-decompressed-bytes` accept a bare byte count or a size with a unit.
+Byte-size options accept a base-10 byte count or a decimal size immediately followed by a unit.
 For example, `256KiB` equals `262144` bytes and `1.5MB` equals `1500000` bytes.
 Units are case-sensitive: `B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, and `TiB`.
 The result must be a whole number of bytes within the option's range.
@@ -523,8 +523,8 @@ Friendly clauses still combine with AND when they are used alongside
 
 ## Validation and early stopping
 
-`--strict` enables RFC-style quote validation. Schema checks are available in
-strict mode:
+`--fixed-columns N` checks the field count in each input record read, with or without `--strict`.
+`--strict` enables RFC-style quote validation and is required for the header and minimum data row checks.
 
 | Option                      | Behavior                                                                               |
 | --------------------------- | -------------------------------------------------------------------------------------- |
@@ -533,10 +533,10 @@ strict mode:
 | `--require-header`          | Reject empty input when a header row is required.                                      |
 | `--min-data-rows <count>`   | Require at least this many data rows after the header; accepts a non-negative integer. |
 
-The CLI requires `--strict` for `--fixed-columns`, even though that option
-checks row field counts rather than header metadata. The header and data-row
-checks (`--expected-header`, `--require-header`, and `--min-data-rows`) are
-strict schema metadata and also require `--strict`. Filters can be combined with strict validation for both `lines` and `count`. Skipped and rejected records participate in validation. Use `--max-record-bytes SIZE` to cap a logical record, including embedded newlines and excluding its terminator.
+A field-count mismatch is a processing error and exits with status 1.
+Filters can be combined with validation for both `lines` and `count`.
+Skipped and rejected records participate in validation.
+Use `--max-record-bytes SIZE` to cap a logical record, including embedded newlines and excluding its terminator.
 
 `count` and `lines` apply `--skip-rows N` before filtering. A quoted field containing
 embedded newlines belongs to one input record. `lines --limit N` emits at most N matching

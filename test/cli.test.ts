@@ -1,3 +1,4 @@
+import { invoke } from '@konstit/cli/testing';
 import {
   afterAll,
   beforeAll,
@@ -12,7 +13,10 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runCli as runCommand } from '../src/cli-command.ts';
+import {
+  csvCommand,
+  runCli as runCommand,
+} from '../src/cli-schema.ts';
 import { csvFixturePath } from './fixtures.ts';
 import { createZip } from './zip-fixture.ts';
 
@@ -68,6 +72,16 @@ describe('csv CLI', () => {
     }
   });
 
+  test('the CLI sends usage errors to process stderr by default', async () => {
+    using write = spyOn(Bun, 'write');
+    write.mockResolvedValue(0);
+    const exitCode = await runCommand(['lines', equalsPath, '--limit=-1']);
+
+    expect(exitCode).toBe(2);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(Bun.stderr, expect.stringContaining('Run \'csv lines --help\' for usage.\n'));
+  });
+
   test('rejects abbreviated and unknown subcommand names', async () => {
     for (const name of ['c', 'cou', 'unknown']) {
       const result = await runCli(name);
@@ -80,17 +94,24 @@ describe('csv CLI', () => {
 
   test('stops writing when the output stream closes', async () => {
     const exitCode = await runCommand(['lines', join(temporaryDirectory, 'large.csv')], {
-      log: () => {
-        throw new Error('unexpected log');
-      },
-      error: () => {
+      stderr: () => {
         throw new Error('unexpected diagnostic');
       },
-      write: () => {
-        throw Object.assign(new Error('closed pipe'), { code: 'EPIPE' });
+      stdout: () => {
+        return Promise.reject(Object.assign(new Error('closed pipe'), { code: 'EPIPE' }));
       },
     });
     expect(exitCode).toBe(0);
+  });
+
+  test('count and lines read their injected stdin streams', async () => {
+    const input = new Blob(['id,name\n1,Ada\n']);
+    const [count, lines,] = await Promise.all([
+      invoke(csvCommand, ['count', '-'], { stdin: input.stream() }),
+      invoke(csvCommand, ['lines', '-', '--json'], { stdin: input.stream() }),
+    ]);
+    expect(count).toMatchObject({ exitCode: 0, stdout: '2\n', stderr: '' });
+    expect(lines).toMatchObject({ exitCode: 0, stdout: '["id","name"]\n["1","Ada"]\n', stderr: '' });
   });
 
   test('rejects incompatible ZIP flags and incomplete filter predicates', async () => {
@@ -224,8 +245,13 @@ describe('csv CLI', () => {
 
   test('accepts unitless, SI, and IEC chunk sizes and enforces the byte limit after conversion', async () => {
     const path = csvFixturePath('rfc4180/simple-lf.csv');
-    for (const size of ['1024', '0x400', '1.5KB', '1.5KiB']) {
-      const result = await runCli('count', path, '--chunk-size', size);
+    for (const [size, bytes,] of [['1024', 1024], ['1.5KB', 1500], ['1.5KiB', 1536]] as const) {
+      const argv = ['count', path, '--chunk-size', size];
+      expect(csvCommand.tryParse(argv)).toMatchObject({
+        type: 'value',
+        value: { subcommand: { name: 'count', args: { 'chunk-size': bytes } } },
+      });
+      const result = await runCli(...argv);
       expect(result.exitCode).toBe(0);
       expect(result.stdout.toString()).toBe('2\n');
     }
@@ -233,9 +259,9 @@ describe('csv CLI', () => {
       await runCli('count', path, '--chunk-size', '65MiB'),
       'invalid value \'65MiB\' for \'--chunk-size\': expected at most 64 MiB',
     );
-    expectUsageError(await runCli('count', path, '--chunk-size', '0.1B'), 'invalid value \'0.1B\' for \'--chunk-size\'');
-    expectUsageError(await runCli('count', path, '--chunk-size', '1.5'), 'invalid value \'1.5\' for \'--chunk-size\'');
-    expectUsageError(await runCli('count', path, '--chunk-size', '8PiB'), 'invalid value \'8PiB\' for \'--chunk-size\'');
+    for (const size of ['0x400', '1e3', ' 1024 ', '0.1B', '1.5', '8PiB']) {
+      expectUsageError(await runCli('count', path, '--chunk-size', size), `invalid value '${size}' for '--chunk-size'`);
+    }
   });
 
   test('detects the encoding with a fixed delimiter and detects both for filtered counts', async () => {
@@ -896,7 +922,7 @@ describe('csv CLI', () => {
     expectUsageError(await runCli('probe', 'one', '--strict'), 'unexpected argument \'--strict\'', 'probe');
     const help = await runCli('probe', '--help');
     expect(help.exitCode).toBe(0);
-    expect(help.stdout.toString()).toContain('Usage: csv probe [OPTIONS] <PATH>');
+    expect(help.stdout.toString()).toContain('Usage: csv probe [options] <path>');
     expectCommandError(await runCli('probe', join(temporaryDirectory, 'missing')), 'missing');
   });
 
@@ -1155,6 +1181,22 @@ describe('csv CLI', () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('2\n');
     expect(result.stderr.toString()).toBe('');
+  });
+
+  test.each(
+    [
+      ['count', '2\n'],
+      ['lines', 'id,name,total\n7,Ada,12\n'],
+    ] as const,
+  )('enforces a fixed column count without strict mode for %s', async (command, stdout) => {
+    const path = csvFixturePath('rfc4180/simple-lf.csv');
+    const result = await runCli(command, path, '--delimiter', ',', '--fixed-columns', '3');
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe(stdout);
+    expect(result.stderr.toString()).toBe('');
+
+    const mismatch = await runCli(command, path, '--delimiter', ',', '--fixed-columns', '2');
+    expectCommandError(mismatch, 'fixed row column count mismatch');
   });
 
   test('supports strict schema count options', async () => {
@@ -1911,10 +1953,10 @@ describe('csv CLI', () => {
     const stdout = result.stdout.toString();
 
     expect(result.exitCode).toBe(0);
-    expect(stdout).toContain('Usage: csv count [OPTIONS] <PATH>');
+    expect(stdout).toContain('Usage: csv count [options] <path>');
     expect(stdout).toContain('cat data.csv | csv count -');
-    expect(stdout).toContain('shift_jis (sjis)');
-    expect(stdout).toContain('windows-1252 (cp1252)');
+    expect(stdout).toContain('shift_jis: aliases: sjis');
+    expect(stdout).toContain('windows-1252: aliases: cp1252');
     expect(stdout).toContain('deflate-raw');
     expect(stdout).toContain('256KiB');
     for (
@@ -2127,7 +2169,7 @@ describe('csv CLI', () => {
       name: 'an excessive chunk size',
     },
     {
-      arguments: ['--strict', '--fixed-columns', '0'],
+      arguments: ['--fixed-columns', '0'],
       message: 'invalid value \'0\' for \'--fixed-columns\': expected an integer from 1 to 4294967295',
       name: 'a zero fixed column count',
     },
@@ -2301,31 +2343,13 @@ describe('csv CLI', () => {
     });
   }
 
-  const incompatibleOptionCases: readonly {
-    arguments: readonly string[];
-    message: string;
-    name: string;
-  }[] = [
-    {
-      arguments: ['--fixed-columns', '3'],
-      message: 'argument group \'schema\' requires \'--strict\'',
-      name: 'fixed columns without strict mode',
-    },
-    {
-      arguments: ['--expected-header', 'id'],
-      message: 'argument group \'schema\' requires \'--strict\'',
-      name: 'strict schema options without strict mode',
-    },
-  ];
-
-  for (const incompatibleCase of incompatibleOptionCases) {
-    test(`rejects ${incompatibleCase.name} for count and lines`, async () => {
-      for (const command of ['count', 'lines']) {
-        const result = await runCli(command, csvFixturePath('api/unquoted-people-sp-filter.csv'), ...incompatibleCase.arguments);
-        expectUsageError(result, incompatibleCase.message, command);
-      }
-    });
-  }
+  test.each(['count', 'lines'])('requires strict mode for header and data row checks in %s', async (command) => {
+    const path = csvFixturePath('api/unquoted-people-sp-filter.csv');
+    for (const args of [['--expected-header', 'id'], ['--require-header'], ['--min-data-rows', '1']]) {
+      const result = await runCli(command, path, ...args);
+      expectUsageError(result, 'argument group \'schema\' requires \'--strict\'', command);
+    }
+  });
 
   test('reports file errors without a stack trace', async () => {
     const missingPath = join(import.meta.dir, 'missing-cli-input.csv');
@@ -2360,12 +2384,8 @@ async function runCli(...arguments_: string[]): Promise<CliResult> {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const exitCode = await runCommand(arguments_, {
-    log: (message) => stdout.push(`${String(message)}\n`),
-    error: (message) => stderr.push(`${message}\n`),
-    write: (chunk) => {
-      stdout.push(chunk);
-      return Promise.resolve(Buffer.byteLength(chunk));
-    },
+    stdout: (chunk) => stdout.push(chunk),
+    stderr: (chunk) => stderr.push(chunk),
   });
   return { exitCode, stdout: Buffer.from(stdout.join('')), stderr: Buffer.from(stderr.join('')) };
 }

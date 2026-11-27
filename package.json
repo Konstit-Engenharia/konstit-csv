@@ -144,6 +144,6 @@
     "bun": "^1.4.5"
   },
   "dependencies": {
-    "@konstit/cli": "0.0.6"
+    "@konstit/cli": "0.1.0"
   }
 }
