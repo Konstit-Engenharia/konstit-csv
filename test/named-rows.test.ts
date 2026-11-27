@@ -34,6 +34,7 @@ describe('csv.rows with named columns', () => {
     expect(
       await collect(csv.rows(input('id,name\n1,Ana,extra\n2\n'), {
         headers: ['id', 'name'],
+        delimiter: ',',
       })),
     ).toEqual([['id', 'name'], ['1', 'Ana', 'extra'], ['2']]);
   });
@@ -136,6 +137,7 @@ describe('csv.rows with named columns', () => {
     expect(
       await collect(csv.rows(input('São,José,extra\nÉé\nBia,Lu\n', encoding), {
         headers: ['first', 'last'],
+        delimiter: ',',
         encoding,
         mapped: true,
       })),
@@ -201,6 +203,7 @@ describe('csv.rows with named columns', () => {
     await rejects(
       collect(csv.rows(input('id,name,state\n1,Ana,SP\n2,Bia\n'), {
         headers: ['id', 'name', 'state'],
+        delimiter: ',',
         expectedHeaders: ['id', 'name', 'state'],
         skipRows: 1,
         strict: true,
@@ -278,6 +281,7 @@ describe('reading column names from input', () => {
       headers: true,
       mapped: true,
       columns,
+      delimiter: ',',
       encoding: 'utf8',
       compression: 'none',
       strict: true,
@@ -341,6 +345,7 @@ describe('reading column names from input', () => {
       headers: true,
       skipEmptyLines: true,
       skipRows: 5,
+      delimiter: ',',
       encoding: 'utf8',
       compression: 'none',
       strict: true,

@@ -15,6 +15,7 @@ import {
   countCsvFile,
   csv,
   NativeCsvParser,
+  parseCsvBuffer,
   parseCsvFile,
   parseCsvFileProjected,
 } from '../src/index.ts';
@@ -99,6 +100,12 @@ describe('automatic delimiter detection', () => {
     expect(await csv.count(join(temporaryDirectory, 'large.tsv'), { chunkSize: 1024, delimiter: 'auto' })).toBe(10_001);
   });
 
+  test('rows detects the delimiter by default for indexed and named output', async () => {
+    expect((await Array.fromAsync(csv.rows(tabPath))).flat()).toEqual(tabRows);
+    expect((await Array.fromAsync(csv.rows(tabPath, { headers: true, columns: ['name'] }))).flat())
+      .toEqual([['Ana, Maria'], ['Bia\nSilva']]);
+  });
+
   test('probes decompressed data after removing the compression extension', async () => {
     expect(
       await csv.count(join(temporaryDirectory, 'input.tsv.gz'), {
@@ -120,27 +127,26 @@ describe('automatic delimiter detection', () => {
     expect(index).toBe(10_001);
   });
 
-  test('supports projected batches, filtered counts, and direct file helpers', async () => {
+  test('detects the delimiter by default in batches, counts, and direct file helpers', async () => {
     const batchRows: string[][] = [];
-    for await (using batch of csv.batches(semicolonPath, { delimiter: 'auto' })) {
+    for await (using batch of csv.batches(semicolonPath)) {
       batchRows.push(...batch.rows());
     }
 
     const projected: string[] = [];
-    for await (using batch of csv.batches(semicolonPath, { columns: [0, 2], delimiter: 'auto' })) {
+    for await (using batch of csv.batches(semicolonPath, { columns: [0, 2] })) {
       for (let rowIndex = 0; rowIndex < batch.rowCount; ++rowIndex) {
         projected.push(`${batch.fieldBuffer(rowIndex, 0)?.toString()}|${batch.fieldBuffer(rowIndex, 1)?.toString()}`);
       }
     }
 
     const directRows: string[][] = [];
-    for await (const batch of parseCsvFile(semicolonPath, { delimiter: 'auto' })) {
+    for await (const batch of parseCsvFile(semicolonPath)) {
       directRows.push(...batch);
     }
     const directProjected: string[][] = [];
     for await (
       const batch of parseCsvFileProjected(semicolonPath, {
-        delimiter: 'auto',
         columns: [0, 2],
       })
     ) {
@@ -159,8 +165,8 @@ describe('automatic delimiter detection', () => {
       ['1', 'br'],
       ['2', 'us'],
     ]);
-    expect(await countCsvFile(semicolonPath, { delimiter: 'auto' })).toBe(3);
-    expect(await csv.count(semicolonPath, { delimiter: 'auto', where: csv.column(2).equals('br') })).toBe(1);
+    expect(await countCsvFile(tabPath)).toBe(3);
+    expect(await csv.count(semicolonPath, { where: csv.column(2).equals('br') })).toBe(1);
     expect(await csv.count(semicolonPath, { delimiter: 'auto', where: csv.column(2).isOneOf(['br', 'us']) })).toBe(2);
     expect(await csv.count(semicolonPath, { delimiter: 'auto', where: csv.column(1).startsWith('A') })).toBe(1);
   });
@@ -210,19 +216,77 @@ describe('automatic delimiter detection', () => {
     expect((await rejectedError(csv.count(path, { delimiter: 'auto' }))).message).toContain('specify delimiter explicitly');
   });
 
-  test('rejects automatic detection for in-memory and byte-offset APIs', async () => {
-    expect((await rejectedError(csv.parse(tabSource, { delimiter: 'auto' }))).message).toContain(
-      'parse() does not support automatic delimiter detection',
-    );
-    expect(() => new NativeCsvParser({ delimiter: 'auto' })).toThrow(
-      'automatic delimiter detection is only supported by file APIs',
-    );
-    expect(() => csv.findCsvSafeSplitOffsets('unused.tsv', 2, { delimiter: 'auto' })).toThrow(
-      'CSV split offset scanning does not support automatic delimiter detection',
-    );
-    expect(() => csv.findCsvSafeShards('unused.tsv', 2, { delimiter: 'auto' })).toThrow(
-      'CSV shard scanning does not support automatic delimiter detection',
-    );
+  test('detects the delimiter in buffer views without including bytes outside the view', async () => {
+    const bytes = Buffer.concat([Buffer.from('unused'), tabSource, Buffer.from('unused')]);
+    const view = new DataView(bytes.buffer, bytes.byteOffset + 6, tabSource.length);
+
+    expect(await csv.parse(view)).toEqual(tabRows);
+    expect(parseCsvBuffer(view, { delimiter: 'auto' })).toEqual(tabRows);
+    expect(parseCsvBuffer(view)).toEqual(tabRows);
+    expect(await csv.parse(tabSource, { delimiter: '\t' })).toEqual(tabRows);
+    expect((await rejectedError(csv.parse(Buffer.from('a,b;c\n1,2;3\n')))).message)
+      .toContain('delimiter auto-detection is ambiguous');
+    expect(parseCsvBuffer(Buffer.from('a,b;c\n1,2;3\n'), { delimiter: ';' })).toEqual([['a,b', 'c'], ['1,2', '3']]);
+  });
+
+  test('detects delimiters for filtered raw record batches', async () => {
+    const rows: string[] = [];
+    for await (
+      using batch of csv.batches(semicolonPath, {
+        output: 'raw-records',
+        quote: false,
+        recordDelimiter: '\n',
+        where: csv.column(2).equals('us'),
+      })
+    ) {
+      for (let i = 0; i < batch.rowCount; ++i) {
+        rows.push(Buffer.from(batch.rowBytes(i)).toString());
+      }
+    }
+    expect(rows).toEqual(['2;Bia;us\n']);
+  });
+
+  test('buffers borrowed chunks and redetects the delimiter after a manual parser reset', () => {
+    using parser = new NativeCsvParser({ columns: [1] });
+    expect(parser.write(Buffer.from('discard;me\n'))).toEqual([]);
+    parser.reset();
+
+    const first = Buffer.from(tabSource.subarray(0, 18));
+    using pending = parser.writeBatch(first);
+    expect(pending.rowCount).toBe(0);
+    first.fill(0);
+    expect(() => parser.writeCount(Buffer.from('ignored'))).toThrow('materialized record is pending');
+    expect(parser.write(tabSource.subarray(18), true)).toEqual([['name'], ['Ana, Maria'], ['Bia\nSilva']]);
+    expect(pending.rowCount).toBe(0);
+
+    parser.reset();
+    expect(parser.writeCount(semicolonSource.subarray(0, 20))).toBe(0);
+    expect(parser.writeCount(semicolonSource.subarray(20), true)).toBe(3);
+  });
+
+  test('emits rows before EOF when the manual parser receives more than 64 KiB', () => {
+    using parser = new NativeCsvParser({ delimiter: 'auto', equalsFilter: { column: 1, value: 'bbbb' } });
+    const block = Buffer.from('aaa;bbbb\n'.repeat(8000));
+    expect(parser.writeCount(block.subarray(0, 64 * 1024))).toBe(0);
+    expect(parser.writeCount(block.subarray(64 * 1024))).toBe(8000);
+    expect(parser.writeCount(Buffer.from('aaa;bbbb\naaa;other\n'))).toBe(1);
+    expect(parser.endCount()).toBe(0);
+  });
+
+  test('detects delimiters before computing record-safe byte offsets', async () => {
+    const offsets = csv.findCsvSafeSplitOffsets(tabPath, 4);
+    expect(offsets).toEqual(csv.findCsvSafeSplitOffsets(tabPath, 4, { delimiter: '\t' }));
+    expect(offsets.length).toBeGreaterThan(2);
+
+    const rows: string[][] = [];
+    for (const { start, end } of csv.findCsvSafeShards(tabPath, 4, { delimiter: 'auto' })) {
+      rows.push(...await csv.parse(tabSource.subarray(start, end + 1), { delimiter: '\t' }));
+    }
+    expect(rows).toEqual(tabRows);
+
+    const large = join(temporaryDirectory, 'large.tsv');
+    expect(csv.findCsvSafeSplitOffsets(large, 4)).toEqual(csv.findCsvSafeSplitOffsets(large, 4, { delimiter: '\t' }));
+    expect(() => csv.findCsvSafeSplitOffsets(temporaryDirectory, 2)).toThrow('native CSV split offset scan failed');
   });
 });
 

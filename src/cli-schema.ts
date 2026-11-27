@@ -18,6 +18,7 @@ import {
 } from './cli-command.js';
 import { MAX_INSPECTION_SAMPLE_SIZE } from './inspect-file.js';
 import {
+  MAX_COLUMN_INDEX,
   normalizeColumns,
   resolveInputEncoding,
 } from './normalize.js';
@@ -84,6 +85,7 @@ const positiveByteSize = parsers.refine(parsers.byteSize, (bytes) => bytes > 0, 
 const chunkSize = parsers.refine(positiveByteSize, (bytes) => bytes <= 64 * 1024 * 1024, 'expected at most 64 MiB');
 const sampleSize = parsers.refine(positiveByteSize, (bytes) => bytes <= MAX_INSPECTION_SAMPLE_SIZE, 'expected at most 1 MiB');
 const inputDelimiter = parsers.regex(/^(?:auto|[\p{ASCII}--["\r\n]])$/v);
+const linesDelimiter = parsers.regex(/^(?:auto|[[\p{ASCII}\u0080-\u00ff]--["\r\n]])$/v);
 const outputDelimiter = parsers.regex(/^[\p{ASCII}--["\r\n]]$/v);
 const columns = parsers.custom('INDEXES', (value) => {
   const indexes = value.length === 0 ? [] : value.split(',').map((column) => parseColumnIndex(column, 'columns'));
@@ -96,26 +98,22 @@ const zipEntry = option('zip-entry', parsers.refine(parsers.string, (value) => v
   describe: 'Select a ZIP entry by exact path or glob, using !/ for nested archives',
 });
 
-const formatArgs = [
-  option('delimiter', inputDelimiter, { valueName: 'CHAR|auto', describe: 'One safe ASCII character or auto (default: auto)' }),
-  option('encoding', encodingParser, {
-    valueName: 'ENCODING',
-    describe: 'Input encoding or decoder alias (default: auto)',
-  }),
-] as const;
+const delimiter = option('delimiter', inputDelimiter, {
+  valueName: 'CHAR|auto',
+  describe: 'One safe ASCII character or auto (default: auto)',
+});
+const encoding = option('encoding', encodingParser, {
+  valueName: 'ENCODING',
+  describe: 'Input encoding or decoder alias (default: auto)',
+});
 
 const compression = option('compression', parsers.enum(['auto', 'none', 'gzip', 'deflate', 'deflate-raw', 'brotli', 'zstd', 'zip']), {
   valueName: 'FORMAT',
   describe: 'Input compression (default: auto)',
 });
 
+const filePath = positional('path', parsers.string, { required: true, valueHint: 'file', describe: 'Input file path, or - for stdin' });
 const fileArgs = [
-  positional('path', parsers.string, { required: true, valueHint: 'file', describe: 'Input file path, or - for stdin' }),
-  ...formatArgs,
-  compression,
-  option('chunk-size', chunkSize, {
-    describe: 'Read 1 B through 64 MiB per chunk (default: 1MiB). Example: 256KiB',
-  }),
   option('skip-rows', rowCount, { valueName: 'N', describe: 'Skip the first N input records before filtering, including any header' }),
   flag('skip-empty-lines', { describe: 'Ignore records with no bytes before their terminator' }),
   zipEntry,
@@ -180,7 +178,14 @@ Other Bun TextDecoder labels are also accepted by --encoding.`;
 const count = command('count', {
   ...fileRelations,
   about: 'Count CSV records, including the header row',
-  args: fileArgs,
+  args: [
+    filePath,
+    delimiter,
+    encoding,
+    compression,
+    option('chunk-size', chunkSize, { describe: 'Read 1 B through 64 MiB per chunk (default: 1MiB). Example: 256KiB' }),
+    ...fileArgs,
+  ],
   camelCaseArgs: true,
   handler: (args, context): Promise<void> => runCount(args, context),
   afterHelp: fileHelp,
@@ -193,12 +198,48 @@ const count = command('count', {
 });
 
 const lines = command('lines', {
-  ...fileRelations,
-  conflicts: [['json', 'output-delimiter']],
+  groups: [...fileRelations.groups, { name: 'header-source', members: ['headers', 'headers-json'] }],
+  requires: [['mapped', 'json']],
+  requiresGroup: [['mapped', 'header-source'], ['column-name', 'header-source']],
+  conflicts: [
+    ['json', 'output-delimiter'],
+    ['columns', 'column-name'],
+    ['columns', 'headers'],
+    ['columns', 'headers-json'],
+    ['strict', 'no-quote'],
+    ['strict', 'record-delimiter'],
+  ],
   about: 'Stream matching records as normalized UTF-8 CSV or NDJSON',
   args: [
+    filePath,
+    option('delimiter', linesDelimiter, {
+      valueName: 'CHAR|auto',
+      describe: 'One single-byte input separator or auto (default: auto)',
+    }),
+    encoding,
+    compression,
+    option('chunk-size', positiveByteSize, { describe: 'Input read size (default: 1MiB). Example: 256KiB' }),
     ...fileArgs,
-    flag('json', { describe: 'Emit one JSON string array per record (NDJSON)' }),
+    flag('headers', { describe: 'Read column names from the input header and omit that record' }),
+    option(
+      'headers-json',
+      parsers.refine(parsers.json(), (value): value is string[] =>
+        Array.isArray(value) && value.every((name) => typeof name === 'string')
+        && value.length <= MAX_COLUMN_INDEX + 1 && new Set(value).size === value.length, 'expected an array of unique column names'),
+      {
+        valueName: 'JSON',
+        describe: 'Assign a JSON array of unique column names without consuming a record',
+      },
+    ),
+    option('column-name', parsers.string, {
+      repeatable: true,
+      unique: true,
+      describe: 'Select a header name in output order. Repeat for more columns',
+    }),
+    flag('json', { describe: 'Emit one JSON array per record (NDJSON), or objects with --mapped' }),
+    flag('mapped', { describe: 'Emit NDJSON objects keyed by column name. Requires --json and a header source' }),
+    flag('no-quote', { describe: 'Treat double quotes in the input as literal data' }),
+    option('record-delimiter', parsers.enum(['lf']), { describe: 'End input records at LF and retain CR as data' }),
     option('output-delimiter', outputDelimiter, {
       valueName: 'CHAR',
       default: ',',
@@ -215,13 +256,14 @@ const lines = command('lines', {
     }),
     option('transform-json', parsers.json(), {
       valueName: 'JSON',
-      describe: 'Apply an array of column transform chains, including replace, map, and date',
+      describe: 'Apply transform chains by index or header name, including replace, map, and date',
     }),
   ],
   camelCaseArgs: true,
   handler: (args, context): Promise<void> => runLines(args, context),
   afterHelp: `${fileHelp}
 
+With a header source, --where and --transform-json also accept column names.
 Strict validation includes skipped records and stops when the output limit is reached.
 Header and minimum data row checks apply to the consumed input prefix.`,
   examples: [
@@ -236,7 +278,8 @@ const probe = command('probe', {
   about: 'Inspect CSV format and sampled record widths',
   args: [
     path,
-    ...formatArgs,
+    delimiter,
+    encoding,
     compression,
     zipEntry,
     option('sample-size', sampleSize, { describe: 'Sample 1 B through 1 MiB of decompressed CSV (default: 64KiB)' }),

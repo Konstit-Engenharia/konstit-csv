@@ -10,7 +10,7 @@ and byte streams in batches of string arrays or objects keyed by column name.
 - **Native filters and field transforms.** Filter source records before creating JavaScript rows, then trim, change
   case, replace text, map values, or format dates in the accepted rows.
 - **Compressed and legacy inputs.** Stream gzip, Brotli, Zstandard, deflate, and ZIP, including nested ZIP members selected
-  by path or glob. Detect compression and encoding automatically and opt in to delimiter detection. UTF-8 and Latin-1
+  by path or glob. Detect compression, encoding, and delimiters automatically. UTF-8 and Latin-1
   use native fast paths. Windows-1252, UTF-16, Shift_JIS, and CP949 are also supported.
 - **Validation and format diagnostics.** Skip empty records with `skipEmptyLines`, cap logical record size with
   `maxRecordBytes`, and validate quotes, field counts, and headers with strict mode. The CLI's `probe` command explains
@@ -226,8 +226,9 @@ const rows = await csv.parse(
 );
 ```
 
-File and buffer APIs default to comma. Buffers default to UTF-8. File readers detect encoding from the first 64 KiB
-after decompression and use the same sample for `delimiter: 'auto'`. See the
+The parsing and sharding APIs detect the delimiter by default. Pass a delimiter such as `','` to skip detection.
+Buffers default to UTF-8.
+File readers detect encoding from the first 64 KiB after decompression and use the same sample for `delimiter: 'auto'`. See the
 [API guide](https://github.com/Konstit-Engenharia/csv-parser/blob/main/docs/api.md) for options and resource lifetimes.
 
 ## CLI

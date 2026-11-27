@@ -67,9 +67,8 @@ export type CsvCompression = Bun.CompressionFormat | 'auto' | 'none' | CsvZipCom
 /**
  * Field delimiter used by the CSV parser.
  *
- * Omit the option to use comma. `'auto'` is supported by file parsing
- * operations and probes the input for a stable common delimiter. Other strings
- * are accepted by TypeScript. Runtime parsing requires a single byte in the parser encoding.
+ * The default, `'auto'`, probes the input for a stable common delimiter.
+ * An explicit delimiter must be a single byte in the parser encoding.
  */
 export type CsvDelimiter =
   | 'auto'
@@ -307,7 +306,7 @@ export interface CsvParserOptions<TEncoding extends CsvFileEncoding = CsvNativeE
   readonly maxRecordBytes?: number;
   /** Input field encoding used when decoding bytes into JavaScript strings. Defaults to `'utf8'`. */
   readonly encoding?: TEncoding;
-  /** Field separator. Defaults to comma. File parsing also accepts `'auto'`. */
+  /** Field separator. Defaults to `'auto'`. */
   readonly delimiter?: CsvDelimiter;
   /** Require exactly this many fields per row; malformed rows fail instead of being padded or truncated. */
   readonly fixedColumns?: number;
@@ -353,7 +352,7 @@ export type CsvShardingOptions =
   & {
     /** Compression is unsupported for byte-offset sharding. */
     readonly compression?: never;
-    /** Field separator for the boundary scan. Supply a fixed delimiter. Defaults to comma. */
+    /** Field separator for the boundary scan. Defaults to `'auto'`. */
     readonly delimiter?: CsvDelimiter;
     /** Sharding scans raw file bytes and supports native encodings only. */
     readonly encoding?: CsvNativeEncoding;
@@ -485,7 +484,7 @@ interface CsvIndexedFilterOptions {
 interface CsvOperationOptions extends CsvRowSelectionOptions {
   /** Maximum bytes in a logical record after transcoding, excluding its record terminator. */
   readonly maxRecordBytes?: number;
-  /** Field separator. Defaults to comma. File parsing also accepts `'auto'`. */
+  /** Field separator. Defaults to `'auto'`. */
   readonly delimiter?: CsvDelimiter;
   /** Require exactly this many fields per row; malformed rows fail instead of being padded or truncated. */
   readonly fixedColumns?: number;

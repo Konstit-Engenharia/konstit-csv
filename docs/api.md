@@ -28,8 +28,8 @@ for await (const batch of csv.rows('data.csv')) {
 }
 ```
 
-Rows are mutable arrays of decoded strings by default, and the input header is returned as the first row. The default
-delimiter is `,`, and file readers detect the encoding by default. Parsing options accept Bun's `TextDecoder` labels
+Rows are mutable arrays of decoded strings by default, and the input header is returned as the first row. The parser
+detects the delimiter by default, and file readers also detect the encoding. Parsing options accept Bun's `TextDecoder` labels
 and `cp949`, a case-insensitive alias for `windows-949`.
 
 By default, you can retain batches and individual rows. Set `reuseArrays: true` on a file stream to let the iterator refill
@@ -295,20 +295,20 @@ Encrypted entries and methods other than stored and DEFLATE are rejected. Output
 by default to 64 GiB and a declared compression ratio of 1000; use `maxDecompressedBytes` and `maxCompressionRatio`
 to apply stricter limits or to permit a larger trusted entry.
 
-`delimiter: 'auto'` is supported for file operations. With an explicit encoding it probes at most 64 KiB after decompression and any transcoding,
-considers comma, tab, semicolon, pipe, colon, caret, tilde, and the at sign (`@`).
+`delimiter: 'auto'` is the default for parsing and byte-boundary operations. With an explicit encoding, the detector
+probes at most 64 KiB after any decompression and transcoding. It considers comma, tab, semicolon, pipe, colon, caret,
+tilde, and the at sign (`@`).
 Each candidate uses its own field boundaries to identify quoted fields. Among candidates with stable positive separator counts,
 the probe prefers those that recognize more correctly quoted fields. The at sign is a fallback when other candidates have
 equal quoting evidence. File extensions such as `.csv`, `.tsv`, `.tab`, and `.psv` can resolve a choice among candidates with equal quoting evidence,
 including before a compression suffix such as `.gz`. A stable filename hint that conflicts with stronger quoting evidence is ambiguous.
 An empty payload or a complete payload with no separators uses comma. If the sample ends before the payload does, a
 separator-free sample requires an explicit delimiter. A single colon, caret, tilde, or at sign per record requires
-stronger quoting evidence for that separator. Specify a delimiter explicitly when the result is inconclusive.
-Omitted `delimiter` remains comma. In-memory parsing and the byte-boundary
-helpers use a fixed one-character delimiter, defaulting to comma.
+stronger quoting evidence for that separator. Pass an explicit delimiter for ambiguous or irregular input, or to keep
+interpreting input as comma-separated regardless of the sample.
 
-File readers default to `encoding: 'auto'`, which uses up to the first 64 KiB of decompressed input. It works with the default comma, an explicit delimiter
-(including single-column files), or `delimiter: 'auto'`. When both are automatic, the reader uses the same sample for both
+File readers default to `encoding: 'auto'`, which uses up to the first 64 KiB of decompressed input. It works with a fixed
+delimiter or `delimiter: 'auto'`. When both are automatic, the reader uses the same sample for both
 decisions. It replays buffered bytes into the parser, so the file is read once.
 
 The probe honors initial UTF-8 and UTF-16LE/BE byte-order marks. Parsed file, stream, and buffer APIs remove a leading UTF-8 BOM
@@ -327,8 +327,8 @@ Signature and extension mismatches and corrupt compressed streams still fail. Fu
 compressed stream. A `.deflate` file without a zlib wrapper
 requires explicit `compression: 'deflate-raw'`.
 
-Compressed input and automatic delimiter detection are supported by the file APIs. The byte-boundary helpers require an
-uncompressed file and a fixed one-character delimiter.
+The byte-boundary helpers require an uncompressed file. They detect the delimiter from the start of the file before
+scanning for record boundaries.
 
 Explicit `encoding: 'utf8'` skips encoding detection. UTF-8 and its aliases use the native UTF-8 parser. `latin1`, `iso88591`, and `iso-8859-1` use the
 native Latin-1 parser. With these three labels, byte `0x80` decodes to U+0080. Use `windows-1252` for an export
@@ -472,7 +472,7 @@ console.log(rows);
 // ]
 ```
 
-Use `columns` to project and reorder fields. For compression or automatic delimiter and encoding detection, use a file
+Use `columns` to project and reorder fields. For compression or automatic encoding detection, use a file
 path or byte stream with `csv.rows()`.
 
 ```ts
@@ -589,8 +589,9 @@ console.log(offsets);
 console.log(shards);
 ```
 
-These helpers scan source-file bytes and require uncompressed UTF-8 or Latin-1 input with a fixed one-character
-delimiter. A small file can produce fewer non-empty shards than requested.
+These helpers scan source-file bytes and require an uncompressed UTF-8 or Latin-1 file. A small file can produce
+fewer non-empty shards than requested. Keep the file unchanged while computing and consuming shard offsets. When
+reading shards independently, specify the source delimiter because a shard may contain too few records for a reliable probe.
 
 ## Manual parser
 
@@ -599,7 +600,7 @@ Use `NativeCsvParser` when your application already owns input chunking:
 ```ts
 import { NativeCsvParser } from '@konstit/csv';
 
-using parser = new NativeCsvParser();
+using parser = new NativeCsvParser({ delimiter: ',' });
 const rows: string[][] = [];
 
 using first = parser.writeBatch(
@@ -617,6 +618,10 @@ console.log(rows);
 `writeBatch()` may retain an incomplete final row until the next write. Pass `true` as the final argument on the last
 write, or call `endBatch()` to flush it. Returned batches own native memory and must be closed or disposed. The
 convenience `write()` and `end()` methods materialize rows and close their temporary batches automatically.
+
+With automatic delimiter detection, writes return empty batches or zero counts until the parser receives more than
+64 KiB or reaches the end of input. It then replays the buffered bytes. Supply a fixed delimiter to parse each chunk
+as it arrives. After `reset()`, an automatic parser probes the new input again.
 
 Pass `columns` and predicates to the constructor. Filters match physical input columns, and rows contain the selected
 fields in the requested order. Use `equalsFilter` for a single equality check, `filters` for predicates combined with
@@ -640,7 +645,7 @@ final flag to writes. The parser owns its configuration across writes, flushes, 
 `NativeCsvParser` accepts native UTF-8 and Latin-1 labels. It captures `encoding`, `delimiter`, `strict`,
 `fixedColumns`, `skipRows`, `skipEmptyLines`, and `limit` at construction. Record selection applies across writes and restarts on `reset()`.
 `NativeCsvParser` reads the supplied bytes directly. For BOM-marked UTF-8, remove the leading BOM before the first write.
-`writeCount()` validates and counts records directly. Schema options use the physical header and row count across writes. `maxRecordBytes` applies across writes and resets with the stream. Use a fixed delimiter and dispose the parser with `close()` or `using`. Its `closed` property reports whether the native handle has been released.
+`writeCount()` validates and counts records directly. Schema options use the physical header and row count across writes. `maxRecordBytes` applies across writes and resets with the stream. Dispose the parser with `close()` or `using`. Its `closed` property reports whether the native handle has been released.
 
-Switch between counting and materializing at a record boundary. A rejected switch consumes no input. Complete the record
+Switch between counting and materializing at a record boundary once any buffered probe bytes have been parsed. A rejected switch consumes no input. Complete the record
 with the current write mode or flush it with the matching end method. A strict schema error persists until `reset()`.

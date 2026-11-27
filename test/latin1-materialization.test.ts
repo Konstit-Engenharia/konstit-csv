@@ -61,7 +61,7 @@ describe('serial csv.rows array ownership', () => {
     const chunkSize = Buffer.byteLength('é,x,y\nß\n', encoding);
 
     test(`${encoding} reuses distinct row slots, resizes rows and batches, and includes the final record`, async () => {
-      const options = { chunkSize, encoding, reuseArrays: true };
+      const options = { chunkSize, delimiter: ',', encoding, reuseArrays: true };
       const stream = csv.rows(join(directory, `reuse-${encoding}.csv`), options);
       options.reuseArrays = false;
       let previousBatch: string[][] | undefined;
@@ -80,12 +80,19 @@ describe('serial csv.rows array ownership', () => {
     });
 
     test(`${encoding} retains independent batches and rows by default`, async () => {
-      const batches = await Array.fromAsync(csv.rows(join(directory, `reuse-${encoding}.csv`), { chunkSize, encoding }));
+      const batches = await Array.fromAsync(csv.rows(join(directory, `reuse-${encoding}.csv`), { chunkSize, delimiter: ',', encoding }));
       expect(batches).toEqual([[['é', 'x', 'y'], ['ß']], [['c'], ['d', 'e', 'f']], [['ñ']]]);
     });
 
     test(`${encoding} refills projected rows after chunks with no filter matches`, async () => {
-      const options = { chunkSize: 1, columns: [1, 0] as const, encoding, reuseArrays: true, where: csv.column(0).isOneOf(['é', 'ñ']) };
+      const options = {
+        chunkSize: 1,
+        columns: [1, 0] as const,
+        delimiter: ',',
+        encoding,
+        reuseArrays: true,
+        where: csv.column(0).isOneOf(['é', 'ñ']),
+      };
       const snapshots: string[][] = [];
       for await (const batch of csv.rows(join(directory, `reuse-${encoding}.csv`), options)) {
         for (const row of batch) {

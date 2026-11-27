@@ -25,7 +25,7 @@ test('rejected row tails preserve tolerant quotes, CRLF, and chunk boundaries', 
     for (const encoding of ['utf8', 'iso88591'] as const) {
       const input = Buffer.from(text + ending, encoding === 'utf8' ? 'utf8' : 'latin1');
       for (const chunkSize of [1, 2, 3, 15, 16, 17, 31, 32, 33, 64, input.length]) {
-        using counter = new NativeCsvParser({ encoding, filters });
+        using counter = new NativeCsvParser({ delimiter: ',', encoding, filters });
         let count = 0;
         for (let offset = 0; offset < input.length; offset += chunkSize) {
           count += counter.writeCount(input.subarray(offset, offset + chunkSize));
@@ -34,7 +34,7 @@ test('rejected row tails preserve tolerant quotes, CRLF, and chunk boundaries', 
         expect(count).toBe(expected.length);
 
         for (const columns of projections) {
-          using parser = new NativeCsvParser({ encoding, columns, filters });
+          using parser = new NativeCsvParser({ delimiter: ',', encoding, columns, filters });
           const rows: string[][] = [];
           for (let offset = 0; offset < input.length; offset += chunkSize) {
             using batch = parser.writeBatch(input.subarray(offset, offset + chunkSize));
@@ -70,8 +70,8 @@ test('only definitive Boolean rejection skips a row tail', () => {
   ] satisfies readonly { program: readonly CsvNativeFilterProgramEntry[]; expected: string[][]; }[];
   for (const { program, expected } of cases) {
     for (let split = 0; split <= input.length; ++split) {
-      using parser = new NativeCsvParser({ filterProgram: program });
-      using counter = new NativeCsvParser({ filterProgram: program });
+      using parser = new NativeCsvParser({ delimiter: ',', filterProgram: program });
+      using counter = new NativeCsvParser({ delimiter: ',', filterProgram: program });
       const rows: string[][] = [];
       let count = 0;
       for (const chunk of [input.subarray(0, split), input.subarray(split)]) {

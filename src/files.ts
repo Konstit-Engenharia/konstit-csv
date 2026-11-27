@@ -1,4 +1,15 @@
-import { prepareCsvFileInput } from './file-stream.js';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readSync,
+} from 'node:fs';
+import {
+  detectBufferDelimiter,
+  FILE_PROBE_SIZE,
+  prepareCsvFileInput,
+} from './file-stream.js';
 import {
   native,
   u64ToSafeNumber,
@@ -38,8 +49,7 @@ import type {
  * options are captured when the function is called; changing an options array
  * while parsing cannot change the operation.
  *
- * Automatic delimiter and encoding detection and compression are file-only features.
- * Use an explicit one-character delimiter for in-memory input.
+ * The delimiter is detected by default. Supply uncompressed bytes with a known encoding.
  *
  * @param buffer Complete CSV bytes to parse.
  * @param suppliedOptions Parser, projection, and strict-schema options.
@@ -60,7 +70,10 @@ export function parseCsvBuffer(
 ): CsvRow[] {
   const options = snapshotCsvOptions(suppliedOptions);
   const input = prepareCsvBufferInput(buffer, options.encoding, options.delimiter);
-  using parser = createPreparedParser({ ...options, encoding: input.parserEncoding });
+  const delimiter = options.delimiter === undefined || options.delimiter === 'auto'
+    ? detectBufferDelimiter(input.bytes, '', true, options)
+    : options.delimiter;
+  using parser = createPreparedParser({ ...options, encoding: input.parserEncoding, delimiter });
   const batch = parser.writeBatch(input.bytes, true);
   try {
     return batch.rowsInto([], options.columns);
@@ -98,18 +111,22 @@ export function countTrustedNewlineRows(buffer: NodeJS.TypedArray | DataView): n
  *
  * Returned offsets include `0` and the file byte length. Intermediate offsets
  * are chosen at record boundaries, including records containing quoted
- * newlines, and approximate the requested number of shards. The file is read
- * as raw bytes, so this low-level helper accepts only an explicit
- * one-character delimiter.
+ * newlines, and approximate the requested number of shards. The delimiter
+ * is detected from a prefix of the raw file bytes by default.
  *
  * @param path Path to the uncompressed CSV file.
  * @param shardCount Desired number of shards. It must be a positive safe integer.
- * @param delimiter One-byte CSV delimiter; defaults to `,`.
+ * @param delimiter One-byte CSV delimiter or `'auto'` (the default).
  * @returns Nondecreasing byte offsets suitable as half-open shard starts and ends.
  * @throws {RangeError} If `shardCount` is not a positive safe integer.
- * @throws If `delimiter` is not exactly one character or the native scan fails.
+ * @throws If the delimiter cannot be resolved or the native scan fails.
  */
-export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimiter = ',', encoding: 'utf8' | 'latin1' = 'utf8'): number[] {
+export function findCsvSafeSplitOffsets(
+  path: string,
+  shardCount: number,
+  delimiter = 'auto',
+  encoding: 'utf8' | 'latin1' = 'utf8',
+): number[] {
   if (!Number.isSafeInteger(shardCount) || shardCount <= 0) {
     throw new RangeError(`invalid shard count: ${shardCount}`);
   }
@@ -117,10 +134,13 @@ export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimi
     throw new TypeError('CSV path must not contain a null byte');
   }
 
+  const resolved = delimiter === 'auto'
+    ? detectBufferDelimiter(readShardingPrefix(path), path, true, undefined, encoding === 'utf8')
+    : delimiter;
   const batch = native.symbols.csv_parser_find_split_offsets_v2(
     Buffer.from(`${path}\0`),
     BigInt(shardCount),
-    delimiterByte(delimiter, encoding),
+    delimiterByte(resolved, encoding),
     encoding === 'utf8',
   );
   if (batch === null) {
@@ -137,6 +157,32 @@ export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimi
   }
 }
 
+function readShardingPrefix(path: string): Uint8Array {
+  try {
+    const file = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stats = fstatSync(file);
+      if (!stats.isFile()) {
+        throw new Error('CSV shard input must be a regular file');
+      }
+      const prefix = Buffer.allocUnsafe(FILE_PROBE_SIZE + 1);
+      let length = 0;
+      while (length < prefix.length) {
+        const bytesRead = readSync(file, prefix, length, prefix.length - length, length);
+        if (bytesRead === 0) {
+          break;
+        }
+        length += bytesRead;
+      }
+      return prefix.subarray(0, length);
+    } finally {
+      closeSync(file);
+    }
+  } catch (error) {
+    throw new Error(`native CSV split offset scan failed: ${path}`, { cause: error });
+  }
+}
+
 /**
  * Return inclusive byte ranges that can each be read as complete CSV records.
  *
@@ -147,12 +193,12 @@ export function findCsvSafeSplitOffsets(path: string, shardCount: number, delimi
  *
  * @param path Path to the uncompressed CSV file.
  * @param shardCount Desired number of shards. It must be a positive safe integer.
- * @param delimiter One-byte CSV delimiter; defaults to `,`.
+ * @param delimiter One-byte CSV delimiter or `'auto'` (the default).
  * @returns Non-empty, record-safe ranges in file order.
  * @throws {RangeError} If `shardCount` is not a positive safe integer.
- * @throws If `delimiter` is not exactly one character or the native scan fails.
+ * @throws If the delimiter cannot be resolved or the native scan fails.
  */
-export function findCsvSafeShards(path: string, shardCount: number, delimiter = ',', encoding: 'utf8' | 'latin1' = 'utf8'): CsvShard[] {
+export function findCsvSafeShards(path: string, shardCount: number, delimiter = 'auto', encoding: 'utf8' | 'latin1' = 'utf8'): CsvShard[] {
   const offsets = findCsvSafeSplitOffsets(path, shardCount, delimiter, encoding);
   const shards: CsvShard[] = [];
   for (let index = 0; index < offsets.length - 1; ++index) {

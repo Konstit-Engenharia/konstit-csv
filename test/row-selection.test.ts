@@ -57,7 +57,7 @@ test.each(['utf8', 'latin1'] as const)('skips input before filtering and limits 
 test('counts logical records across CRLF, empty rows, quotes, and an unterminated last record', () => {
   const bytes = Buffer.from('"skip\r\n""me"""\r\n\r\n"a\nb",c\r\ntail,end');
   for (let split = 0; split <= bytes.length; ++split) {
-    const options = { skipRows: 2, limit: 1 };
+    const options = { delimiter: ',', skipRows: 2, limit: 1 };
     using parser = new NativeCsvParser(options);
     const rows = parser.write(bytes.subarray(0, split));
     rows.push(...parser.write(bytes.subarray(split)), ...parser.end());
@@ -65,12 +65,12 @@ test('counts logical records across CRLF, empty rows, quotes, and an unterminate
     parser.reset();
     expect(parser.writeCount(bytes.subarray(0, split)) + parser.writeCount(bytes.subarray(split)) + parser.endCount()).toBe(1);
   }
-  expect(parseCsvBuffer(bytes, { skipRows: 3, limit: 1 })).toEqual([['tail', 'end']]);
-  expect(parseCsvBuffer(bytes, { skipRows: Number.MAX_SAFE_INTEGER })).toEqual([]);
+  expect(parseCsvBuffer(bytes, { delimiter: ',', skipRows: 3, limit: 1 })).toEqual([['tail', 'end']]);
+  expect(parseCsvBuffer(bytes, { delimiter: ',', skipRows: Number.MAX_SAFE_INTEGER })).toEqual([]);
 });
 
 test('shares one skip and limit across manual projected batches and count calls', () => {
-  using parser = new NativeCsvParser({ skipRows: 1, limit: 2, columns: [1], equalsFilter: { column: 0, value: 'yes' } });
+  using parser = new NativeCsvParser({ delimiter: ',', skipRows: 1, limit: 2, columns: [1], equalsFilter: { column: 0, value: 'yes' } });
   expect(parser.writeCount(Buffer.from('no\nyes\nno\n'))).toBe(1);
   using batch = parser.writeBatch(Buffer.from('no,0\nyes,1\nyes,2\n'));
   expect(batch.rows()).toEqual([['1']]);
@@ -80,7 +80,7 @@ test('shares one skip and limit across manual projected batches and count calls'
 
 test('manual parsers reject materialization until a pending count record is finished', () => {
   for (const options of [{}, { encoding: 'latin1' }, { columns: [0, 1] }, { fixedColumns: 2 }, { strict: true }] as const) {
-    using parser = new NativeCsvParser(options);
+    using parser = new NativeCsvParser({ ...options, delimiter: ',' });
     expect(parser.writeCount(Buffer.from('alpha,"be'))).toBe(0);
     expect(() => parser.write(Buffer.from('ta"\n'))).toThrow('count record is pending');
     expect(() => parser.endBatch()).toThrow('count record is pending');
@@ -91,7 +91,7 @@ test('manual parsers reject materialization until a pending count record is fini
     expect(parser.write(Buffer.from('clean,row'), true)).toEqual([['clean', 'row']]);
   }
 
-  using skipped = new NativeCsvParser({ skipRows: 1 });
+  using skipped = new NativeCsvParser({ delimiter: ',', skipRows: 1 });
   expect(skipped.writeCount(Buffer.from('skipped'))).toBe(0);
   expect(() => skipped.write(Buffer.from('\nkept\n'))).toThrow('count record is pending');
   expect(skipped.endCount()).toBe(0);
@@ -99,7 +99,7 @@ test('manual parsers reject materialization until a pending count record is fini
 });
 
 test('manual schema errors stay active across counting and materialization until reset', () => {
-  using parser = new NativeCsvParser({ strict: true, expectedHeaders: ['name'] });
+  using parser = new NativeCsvParser({ delimiter: ',', strict: true, expectedHeaders: ['name'] });
   expect(() => parser.writeCount(Buffer.from('wrong\n'))).toThrow('header mismatch');
   expect(() => parser.write(Buffer.from('value\n'))).toThrow('header mismatch');
   expect(() => parser.endCount()).toThrow('header mismatch');
@@ -109,7 +109,7 @@ test('manual schema errors stay active across counting and materialization until
 
 test('manual parsers reject count writes until a pending materialized record is finished', () => {
   for (const options of [{}, { encoding: 'latin1' }, { columns: [0, 1] }, { fixedColumns: 2 }, { strict: true }] as const) {
-    using parser = new NativeCsvParser(options);
+    using parser = new NativeCsvParser({ ...options, delimiter: ',' });
     expect(parser.write(Buffer.from('alpha,be'))).toEqual([]);
     expect(() => parser.writeCount(Buffer.from('ta\n'))).toThrow('materialized record is pending');
     expect(() => parser.endCount()).toThrow('materialized record is pending');
@@ -133,7 +133,15 @@ test('limited streams validate the consumed prefix before the last batch is visi
 
 test.each(['utf8', 'latin1'] as const)('strict %s validation includes the skipped prefix and stops at the limit', async (encoding) => {
   const bytes = Buffer.from('id,name\r\n1,one\r\n2,two\r\ninvalid"suffix', encoding);
-  const options = { encoding, strict: true, skipRows: 2, limit: 1, expectedHeaders: ['id', 'name'], minDataRows: 2 } as const;
+  const options = {
+    delimiter: ',',
+    encoding,
+    strict: true,
+    skipRows: 2,
+    limit: 1,
+    expectedHeaders: ['id', 'name'],
+    minDataRows: 2,
+  } as const;
   expect(await csv.parse(bytes, options)).toEqual([['2', 'two']]);
   expect(parseCsvBuffer(bytes, options)).toEqual([['2', 'two']]);
   await rejects(csv.parse(bytes, { ...options, expectedHeaders: ['wrong'] }), /header/);
@@ -148,7 +156,7 @@ test.each(['utf8', 'latin1'] as const)('strict %s validation includes the skippe
 });
 
 test.each(['utf8', 'latin1'] as const)('strict %s quoted batches capture the skipped header and validate widths', async (encoding) => {
-  const options = { encoding, strict: true, expectedHeaders: ['id', 'région'], skipRows: 1, limit: 1 } as const;
+  const options = { delimiter: ',', encoding, strict: true, expectedHeaders: ['id', 'région'], skipRows: 1, limit: 1 } as const;
   const input = Buffer.from('"id","région"\n"1","São Paulo"\n"wrong width"\n', encoding);
   for (const schema of [options, { ...options, fixedColumns: 2 }]) {
     expect(await csv.parse(input, schema)).toEqual([['1', 'São Paulo']]);
@@ -160,7 +168,7 @@ test.each(['utf8', 'latin1'] as const)('strict %s quoted batches capture the ski
 test('a large filtered write preserves long quoted fields, row limits, and width errors', () => {
   const payload = 'x,'.repeat(192 * 1024);
   const first = `keep,"a""b\n${payload}"\r\n`;
-  const options = { fixedColumns: 2, columns: [1], equalsFilter: { column: 0, value: 'keep' } };
+  const options = { delimiter: ',', fixedColumns: 2, columns: [1], equalsFilter: { column: 0, value: 'keep' } };
   using limited = new NativeCsvParser({ ...options, limit: 1 });
   using batch = limited.writeBatch(Buffer.from(`${first}wrong-width\n`), true);
   expect(batch.rows()).toEqual([[`a"b\n${payload}`]]);

@@ -8,8 +8,8 @@ import {
   closeCsvFileIterator,
   type CsvFileInput,
   type CsvFileProbe,
+  detectBufferDelimiter,
   prepareCsvFileInput,
-  rejectAutoDelimiterSharding,
   rejectCompressedSharding,
 } from './file-stream.js';
 import {
@@ -85,7 +85,7 @@ import type {
  *
  * @typeParam TColumns - Literal projected column indexes, when a projection is supplied.
  * @param buffer - CSV bytes in a typed array or `DataView`.
- * @param suppliedOptions - Parser options for uncompressed bytes with a fixed delimiter.
+ * @param suppliedOptions - Parser options for uncompressed bytes.
  * @returns A promise that resolves to the materialized rows in input order.
  * @throws {Error} If buffer options are invalid or a consumed record fails validation.
  */
@@ -95,7 +95,7 @@ export function parse<TColumns extends CsvColumns>(
 ): Promise<CsvProjectedRow<TColumns>[]>;
 /**
  * Parse an in-memory CSV buffer into materialized arrays in input order.
- * Supply uncompressed bytes and a fixed delimiter. Use {@link rows} to stream a file.
+ * Supply uncompressed bytes. The delimiter is detected by default. Use {@link rows} to stream a file.
  */
 export function parse<TColumns extends CsvColumns | undefined = undefined>(
   buffer: NodeJS.TypedArray | DataView,
@@ -109,15 +109,15 @@ export async function parse(
   if ('compression' in options && options.compression !== undefined) {
     throw new Error('parse() does not support compression; pass decompressed bytes or use a file API');
   }
-  if (options.delimiter === 'auto') {
-    throw new Error('parse() does not support automatic delimiter detection; specify delimiter or use a file API');
-  }
   const filters = toNativeFilters(options.where);
   const columns = options.columns;
   const projected = filters !== undefined || columns !== undefined;
   const input = prepareCsvBufferInput(buffer, options.encoding, options.delimiter);
+  const delimiter = options.delimiter === undefined || options.delimiter === 'auto'
+    ? detectBufferDelimiter(input.bytes, '', true, options)
+    : options.delimiter;
   using parser = createPreparedParser(
-    toParserOptions(options, input.parserEncoding),
+    toParserOptions(options, input.parserEncoding, delimiter),
     projected ? columns : undefined,
     filters,
     options.transform,
@@ -496,14 +496,14 @@ export async function count(path: CsvInput, suppliedOptions: CsvCountOptions | C
  *
  * The returned array contains shard start offsets followed by the terminal file boundary. Quoted
  * fields and embedded newlines are respected. The operation scans original UTF-8 or Latin-1
- * bytes in an uncompressed file with a fixed delimiter.
+ * bytes in an uncompressed file and detects the delimiter by default.
  *
  * @param path - Path to the uncompressed CSV file.
  * @param shardCount - Desired number of partitions; the result may contain fewer non-empty shards.
- * @param suppliedOptions - Explicit delimiter and file parser options. Compression is unavailable.
+ * @param suppliedOptions - File parser options, including an optional delimiter override.
  * @returns Monotonically increasing byte offsets, including `0` and the file-length boundary.
  * @throws {RangeError} If `shardCount` is not a positive safe integer.
- * @throws {Error} If the input is compressed, the encoding requires transcoding, or the delimiter is automatic or invalid.
+ * @throws {Error} If the scan fails, the encoding requires transcoding, or the delimiter cannot be resolved.
  */
 function findCsvSafeSplitOffsets(path: string, shardCount: number, suppliedOptions: CsvShardingOptions = {}): number[] {
   const options = snapshotCsvOptions(suppliedOptions);
@@ -516,14 +516,14 @@ function findCsvSafeSplitOffsets(path: string, shardCount: number, suppliedOptio
  *
  * Shards use inclusive `start` and `end` offsets and never split quoted fields or embedded
  * newlines. A small file can produce fewer non-empty shards than requested. The operation
- * requires original UTF-8 or Latin-1 bytes in an uncompressed file with a fixed delimiter.
+ * requires original UTF-8 or Latin-1 bytes in an uncompressed file and detects the delimiter by default.
  *
  * @param path - Path to the uncompressed CSV file.
  * @param shardCount - Desired number of partitions; the result may contain fewer shards.
- * @param suppliedOptions - Explicit delimiter and file parser options. Compression is unavailable.
+ * @param suppliedOptions - File parser options, including an optional delimiter override.
  * @returns Non-empty, ordered byte ranges with inclusive endpoints.
  * @throws {RangeError} If `shardCount` is not a positive safe integer.
- * @throws {Error} If the input is compressed, the encoding requires transcoding, or the delimiter is automatic or invalid.
+ * @throws {Error} If the scan fails, the encoding requires transcoding, or the delimiter cannot be resolved.
  */
 function findCsvSafeShards(path: string, shardCount: number, suppliedOptions: CsvShardingOptions = {}): CsvShard[] {
   const options = snapshotCsvOptions(suppliedOptions);
@@ -533,7 +533,6 @@ function findCsvSafeShards(path: string, shardCount: number, suppliedOptions: Cs
 
 function shardingEncoding(options: CsvShardingOptions, operation: string): 'utf8' | 'latin1' {
   rejectCompressedSharding(options, operation);
-  rejectAutoDelimiterSharding(options, operation);
   if (('quote' in options && options.quote === false) || ('recordDelimiter' in options && options.recordDelimiter !== undefined)) {
     throw new Error(`${operation} requires the default quote and record delimiter settings`);
   }
@@ -587,7 +586,7 @@ export const csv = {
   re,
   /**
    * Parse one in-memory buffer into materialized rows.
-   * Supply uncompressed bytes with a fixed delimiter.
+   * Supply uncompressed bytes. The delimiter is detected by default.
    * @param buffer - CSV bytes in a typed array or `DataView`.
    * @param suppliedOptions - In-memory parser and projection options.
    * @returns A promise containing materialized rows in input order.
@@ -644,10 +643,10 @@ export const csv = {
   count,
   /**
    * Find record-safe byte offsets, including the terminal file boundary.
-   * Compressed input and automatic delimiter detection are unsupported.
+   * The delimiter is detected from a prefix of the uncompressed file by default.
    * @param path - Path to an uncompressed CSV file.
    * @param shardCount - Desired number of partitions.
-   * @param suppliedOptions - Explicit delimiter and sharding options.
+   * @param suppliedOptions - Sharding options, including an optional delimiter override.
    * @returns Monotonically increasing byte offsets.
    */
   findCsvSafeSplitOffsets,
@@ -656,7 +655,7 @@ export const csv = {
    * Ranges use inclusive `start` and `end` offsets and may be fewer than requested.
    * @param path - Path to an uncompressed CSV file.
    * @param shardCount - Desired number of partitions.
-   * @param suppliedOptions - Explicit delimiter and sharding options.
+   * @param suppliedOptions - Sharding options, including an optional delimiter override.
    * @returns Ordered, non-empty CSV byte ranges.
    */
   findCsvSafeShards,

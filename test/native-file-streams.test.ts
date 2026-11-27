@@ -42,7 +42,7 @@ describe('NativeCsvParser file streams', () => {
     expect((await Promise.all(pieces.map((piece) => csv.parse(piece)))).flat()).toEqual(expected);
     expect(pieces.flatMap((piece) => parseCsvBuffer(new DataView(piece.buffer, piece.byteOffset, piece.byteLength)))).toEqual(expected);
     expect((await Array.fromAsync(csv.rows(path, { encoding: 'utf8', chunkSize: 1 }))).flat()).toEqual(expected);
-    expect(csv.findCsvSafeSplitOffsets(path, 4, { encoding: 'latin1' })).toEqual([0, 10, 20, 27]);
+    expect(csv.findCsvSafeSplitOffsets(path, 4, { delimiter: ',', encoding: 'latin1' })).toEqual([0, 10, 20, 27]);
     expect(() => csv.findCsvSafeSplitOffsets(path, Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError);
     expect(() => csv.findCsvSafeShards(`${path}\0suffix`, 4)).toThrow('null byte');
   });

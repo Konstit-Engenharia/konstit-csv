@@ -171,10 +171,15 @@ test('the UTF-8 probe reads past its limit only for a possibly incomplete sequen
     const bytes = Buffer.concat([Buffer.alloc(FILE_PROBE_SIZE - Buffer.byteLength(suffix), 0x61), Buffer.from(suffix)]);
     await Bun.write(path, bytes);
     let eof: boolean | undefined;
-    await using input = await prepareCsvFileInput(path, { chunkSize, compression: 'none' }, 'parse', (name, prefix, ended, delimiter) => {
-      eof = ended;
-      return probeCsvFileFormat(name, prefix, ended, delimiter);
-    });
+    await using input = await prepareCsvFileInput(
+      path,
+      { chunkSize, compression: 'none', delimiter: ',' },
+      'parse',
+      (name, prefix, ended, delimiter) => {
+        eof = ended;
+        return probeCsvFileFormat(name, prefix, ended, delimiter);
+      },
+    );
     expect(eof).toBe(needsEof);
     expect(input.parserEncoding).toBe('utf8');
   }

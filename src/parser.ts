@@ -4,6 +4,8 @@ import {
 } from './batches.js';
 import {
   type CsvFileInput,
+  detectBufferDelimiter,
+  FILE_PROBE_SIZE,
   replayCsvFileChunks,
 } from './file-stream.js';
 import {
@@ -34,6 +36,8 @@ import {
 } from './transforms.js';
 import type {
   CsvColumns,
+  CsvDelimiter,
+  CsvDialectOptions,
   CsvNativeFilterProgramEntry,
   CsvParserOptions,
   CsvRow,
@@ -160,7 +164,7 @@ export async function* parseRawRecordChunks(
   program: readonly CsvNativeFilterProgramEntry[] | undefined,
 ): AsyncGenerator<NativeCsvRawRecordBatch, void> {
   normalizeFixedColumnsCount(options.fixedColumns, 'fixed column count');
-  const handle = createNativeCsvParser(options, true);
+  const handle = createNativeCsvParser(options, input.delimiter, true);
   const parser = {
     writeBatch(chunk: Uint8Array, final = false): NativeCsvRawRecordBatch {
       const bytes = normalizeChunk(chunk);
@@ -256,38 +260,47 @@ export function prepareNativeParser(
   columns: CsvColumns | undefined,
   program: readonly CsvNativeFilterProgramEntry[] | undefined,
 ): PreparedNativeWriter {
+  return configureNativeWriter(columns, program)(handle);
+}
+
+function configureNativeWriter(
+  columns: CsvColumns | undefined,
+  program: readonly CsvNativeFilterProgramEntry[] | undefined,
+): (handle: NativePointer) => PreparedNativeWriter {
   const normalizedColumns = normalizeColumns(columns);
   const hasProjection = columns !== undefined;
   const columnCount = BigInt(normalizedColumns.length);
   const normalized = program === undefined ? normalizeNativeFilters(undefined) : normalizeNativeFilterProgram(program);
   const filterCount = BigInt(normalized.filterCount);
   const valueCount = BigInt(normalized.valueCount);
-  if (
-    !native.symbols.csv_parser_prepare(
-      handle,
-      hasProjection,
-      normalizedColumns,
-      columnCount,
-      normalized.descriptors,
-      filterCount,
-      normalized.valuesData,
-      normalized.valuesData,
-      normalized.valueOffsets,
-      valueCount,
-    )
-  ) {
-    throw new Error(`native CSV parser failed: ${native.symbols.csv_parser_last_error(handle) ?? 'native parser error unavailable'}`);
-  }
-  return {
-    writeBatch: (input, final) => native.symbols.csv_parser_write_prepared_batch(handle, input, input, final),
-    writeCount: (input, final) => {
-      const count = native.symbols.csv_parser_write_prepared_count(handle, input, input, final);
-      // The prepared ABI reserves UINT64_MAX so successful chunks need only one FFI call.
-      if (count === 0xffff_ffff_ffff_ffffn) {
-        throw new Error(`native CSV parser failed: ${native.symbols.csv_parser_last_error(handle) ?? 'native parser error unavailable'}`);
-      }
-      return count;
-    },
+  return (handle) => {
+    if (
+      !native.symbols.csv_parser_prepare(
+        handle,
+        hasProjection,
+        normalizedColumns,
+        columnCount,
+        normalized.descriptors,
+        filterCount,
+        normalized.valuesData,
+        normalized.valuesData,
+        normalized.valueOffsets,
+        valueCount,
+      )
+    ) {
+      throw new Error(`native CSV parser failed: ${native.symbols.csv_parser_last_error(handle) ?? 'native parser error unavailable'}`);
+    }
+    return {
+      writeBatch: (input, final) => native.symbols.csv_parser_write_prepared_batch(handle, input, input, final),
+      writeCount: (input, final) => {
+        const count = native.symbols.csv_parser_write_prepared_count(handle, input, input, final);
+        // The prepared ABI reserves UINT64_MAX so successful chunks need only one FFI call.
+        if (count === 0xffff_ffff_ffff_ffffn) {
+          throw new Error(`native CSV parser failed: ${native.symbols.csv_parser_last_error(handle) ?? 'native parser error unavailable'}`);
+        }
+        return count;
+      },
+    };
   };
 }
 
@@ -319,14 +332,10 @@ export function setRowSelection(handle: NativePointer, options: CsvParserOptions
   }
 }
 
-function createNativeCsvParser(options: CsvParserOptions, prepared = false): NativePointer {
+function createNativeCsvParser(options: CsvParserOptions, delimiter: CsvDelimiter, prepared: boolean): NativePointer {
   const { quote, recordDelimiter } = options;
   validateRowSelection(options);
   validateCsvDialect(options);
-  const delimiter = options.delimiter ?? ',';
-  if (delimiter === 'auto') {
-    throw new Error('automatic delimiter detection is only supported by file APIs');
-  }
   const encoding = encodingCode(options.encoding);
   const separator = delimiterByte(delimiter, encoding === 1 ? 'latin1' : 'utf8');
   const maxRecordBytes = options.maxRecordBytes;
@@ -362,6 +371,20 @@ function createNativeCsvParser(options: CsvParserOptions, prepared = false): Nat
 const createSchemaParser = Symbol('createSchemaParser');
 const physicalRows = Symbol('physicalRows');
 
+interface ConfiguredParser {
+  handle: NativePointer;
+  writer: PreparedNativeWriter | undefined;
+}
+
+interface DelimiterDetection {
+  readonly open: (delimiter: CsvDelimiter) => ConfiguredParser;
+  readonly dialect: CsvDialectOptions;
+  delimiter: CsvDelimiter;
+  selected: boolean;
+  prefix: Uint8Array | undefined;
+  length: number;
+}
+
 /**
  * Incrementally parses caller-owned CSV chunks through the native parser.
  *
@@ -370,6 +393,8 @@ const physicalRows = Symbol('physicalRows');
  * for the next write. Every returned batch owns native memory and must be
  * closed or disposed. `write()` and `end()` are convenience methods that
  * materialize rows and close their temporary batches automatically.
+ * With automatic delimiter detection, writes emit no rows until the input
+ * exceeds 64 KiB or ends. Supply a delimiter to parse each chunk as it arrives.
  *
  * The constructor captures the projection and filters for the lifetime of the parser.
  * Filters use physical column indexes. Batches emit fields in projection order.
@@ -388,7 +413,8 @@ export class NativeCsvParser {
   #writeMode: 'materialize' | 'count' | undefined;
   #schemaFailure: { error: unknown; } | undefined;
   readonly #fixedColumns: number | undefined;
-  readonly #writer: PreparedNativeWriter | undefined;
+  #writer: PreparedNativeWriter | undefined;
+  #detection: DelimiterDetection | undefined;
   readonly #validator: CsvStrictSchemaValidator | undefined;
 
   static [createSchemaParser](options: NativeCsvParserOptions, output: 'batches' | 'rows'): NativeCsvParser {
@@ -403,13 +429,15 @@ export class NativeCsvParser {
    * Creates an open parser.
    *
    * @param options Parser settings, output columns and predicates. The delimiter defaults
-   * to comma. Strict validation checks the physical records before projection and filtering.
+   * to automatic detection. Strict validation checks physical records before projection and filtering.
    * @throws {Error} If the delimiter is not one character or native parser
    * creation fails.
    * @throws {RangeError} If selected or fixed column settings are out of range.
    */
-  constructor(options: NativeCsvParserOptions = {}) {
-    rejectSelectedColumns(options);
+  constructor(supplied: NativeCsvParserOptions = {}) {
+    rejectSelectedColumns(supplied);
+    const automatic = supplied.delimiter === undefined || supplied.delimiter === 'auto';
+    const options = automatic ? { ...supplied } : supplied;
     const strict = options.strict === true;
     this.#validator = strictSchemaValidator(options);
     this.#fixedColumns = normalizeFixedColumnsCount(options.fixedColumns, 'fixed column count');
@@ -425,17 +453,34 @@ export class NativeCsvParser {
     }
     const prepared = strict || options.maxRecordBytes !== undefined || customDialect || columns !== undefined || program !== undefined
       || Boolean(transforms?.length);
-    const handle = createNativeCsvParser(options, prepared);
-    try {
-      if (transforms?.length) {
-        prepareTransforms(handle, transforms, columns);
+    const configure = prepared ? configureNativeWriter(columns, program) : undefined;
+    const transformColumns = automatic && columns !== undefined ? [...columns] : columns;
+    const open = (delimiter: CsvDelimiter): ConfiguredParser => {
+      const handle = createNativeCsvParser(options, delimiter, prepared);
+      try {
+        if (transforms?.length) {
+          prepareTransforms(handle, transforms, transformColumns);
+        }
+        return { handle, writer: configure?.(handle) };
+      } catch (error) {
+        destroyNativeCsvParser(handle);
+        throw error;
       }
-      this.#writer = prepared ? prepareNativeParser(handle, columns, program) : undefined;
-    } catch (error) {
-      destroyNativeCsvParser(handle);
-      throw error;
+    };
+    const delimiter = automatic ? ',' : supplied.delimiter;
+    const { handle, writer } = open(delimiter);
+    if (automatic) {
+      this.#detection = {
+        open,
+        dialect: options,
+        delimiter,
+        selected: false,
+        prefix: undefined,
+        length: 0,
+      };
     }
     this.#handle = handle;
+    this.#writer = writer;
     nativeCsvParserFinalizer.register(this, handle, this);
   }
 
@@ -472,7 +517,8 @@ export class NativeCsvParser {
    * Call `batch.close()` or use `using` for the returned batch. The parser may
    * retain an incomplete row between calls. `final: true` marks the input end
    * and flushes that row.
-   * Switch between count and materialized writes at record boundaries.
+   * Switch between count and materialized writes at record boundaries after any
+   * delimiter probe bytes have been parsed.
    *
    * @param chunk Input bytes.
    * @param final Whether this is the final input chunk.
@@ -480,14 +526,14 @@ export class NativeCsvParser {
    * @throws {Error} If the parser is closed or native parsing fails.
    */
   writeBatch(chunk: NodeJS.TypedArray | DataView, final = false): NativeCsvBatch {
-    const handle = this.#requireWritableHandle('materialize');
-    const batch = this.#writeBatch(handle, chunk, final);
+    this.#requireWritableHandle('materialize');
+    const input = this.#detectDelimiter(chunk, final);
+    const batch = this.#writeBatch(this.#requireHandle(), input, final);
     this.#writeMode = 'materialize';
     return batch;
   }
 
-  #writeBatch(handle: NativePointer, chunk: NodeJS.TypedArray | DataView, final: boolean): NativeCsvBatch {
-    const input = normalizeChunk(chunk);
+  #writeBatch(handle: NativePointer, input: NodeJS.TypedArray | DataView, final: boolean): NativeCsvBatch {
     const batch = this.#writer !== undefined
       ? this.#writer.writeBatch(input, final)
       : this.#fixedColumns !== undefined
@@ -546,14 +592,15 @@ export class NativeCsvParser {
    * @throws {Error} If the parser is closed or a consumed record fails validation.
    */
   writeCount(chunk: NodeJS.TypedArray | DataView, final = false): number {
-    const handle = this.#requireWritableHandle('count');
+    this.#requireWritableHandle('count');
+    const input = this.#detectDelimiter(chunk, final);
+    const handle = this.#requireHandle();
     if (this.#writer === undefined && this.#fixedColumns !== undefined) {
-      using batch = this.#writeBatch(handle, chunk, final);
+      using batch = this.#writeBatch(handle, input, final);
       this.#writeMode = 'count';
       return batch.rowCount;
     }
 
-    const input = normalizeChunk(chunk);
     const count = u64ToSafeNumber(
       this.#writer === undefined
         ? native.symbols.csv_parser_write_count(handle, input, input, final)
@@ -579,11 +626,16 @@ export class NativeCsvParser {
    * Discards buffered row state and parser errors while keeping this parser open.
    *
    * Row skipping and limiting restart with the constructor's values. Projection and filters stay active.
+   * Automatic delimiter detection runs again on the next input.
    *
    * @throws {Error} If the parser is already closed.
    */
   reset(): void {
     native.symbols.csv_parser_reset_stream(this.#requireHandle());
+    if (this.#detection !== undefined) {
+      this.#detection.selected = false;
+      this.#detection.length = 0;
+    }
     this.#writeMode = undefined;
     this.#schemaFailure = undefined;
   }
@@ -602,6 +654,7 @@ export class NativeCsvParser {
     }
 
     this.#handle = null;
+    this.#detection = undefined;
     nativeCsvParserFinalizer.unregister(this);
     destroyNativeCsvParser(handle);
   }
@@ -626,17 +679,52 @@ export class NativeCsvParser {
     return native.symbols.csv_parser_last_error(this.#requireHandle()) ?? 'native parser error unavailable';
   }
 
-  #requireWritableHandle(mode: 'materialize' | 'count'): NativePointer {
+  #requireWritableHandle(mode: 'materialize' | 'count'): void {
     const handle = this.#requireHandle();
     if (this.#schemaFailure !== undefined) {
       throw this.#schemaFailure.error;
     }
     const previous = this.#writeMode;
-    if (previous !== undefined && previous !== mode && native.symbols.csv_parser_has_pending_record(handle)) {
+    if (
+      previous !== undefined && previous !== mode
+      && ((this.#detection?.length ?? 0) > 0 || native.symbols.csv_parser_has_pending_record(handle))
+    ) {
       const pending = previous === 'count' ? 'count record' : 'materialized record';
       throw new Error(`cannot switch CSV write modes while a ${pending} is pending`);
     }
-    return handle;
+  }
+
+  #detectDelimiter(chunk: NodeJS.TypedArray | DataView, final: boolean): NodeJS.TypedArray | DataView {
+    const input = normalizeChunk(chunk);
+    const detection = this.#detection;
+    if (detection === undefined || detection.selected) {
+      return input;
+    }
+    const bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    if (!final && detection.length + bytes.length <= FILE_PROBE_SIZE) {
+      if (bytes.length > 0) {
+        detection.prefix ??= new Uint8Array(FILE_PROBE_SIZE);
+        detection.prefix.set(bytes, detection.length);
+        detection.length += bytes.length;
+      }
+      return EMPTY_BUFFER;
+    }
+    const buffered = detection.prefix === undefined ? bytes : Buffer.concat([detection.prefix.subarray(0, detection.length), bytes]);
+    const delimiter = detectBufferDelimiter(buffered, '', final, detection.dialect);
+    if (delimiter !== detection.delimiter) {
+      const previous = this.#requireHandle();
+      const { handle, writer } = detection.open(delimiter);
+      nativeCsvParserFinalizer.unregister(this);
+      this.#handle = handle;
+      this.#writer = writer;
+      nativeCsvParserFinalizer.register(this, handle, this);
+      destroyNativeCsvParser(previous);
+      detection.delimiter = delimiter;
+    }
+    detection.selected = true;
+    detection.length = 0;
+    detection.prefix = undefined;
+    return buffered;
   }
 
   #validateSchema(final: boolean): void {

@@ -13,7 +13,6 @@ import { deflateSync } from 'node:zlib';
 import {
   prepareCsvFileInput,
   readCsvFileChunks,
-  rejectAutoDelimiterSharding,
   rejectCompressedSharding,
   scanDelimiterScores,
 } from '../src/file-stream.ts';
@@ -246,7 +245,6 @@ describe('coverage input boundaries', () => {
       }
       expect(Buffer.from(zipChunks).toString()).toBe('x,y\n3,4\n');
       expect(() => rejectCompressedSharding({ compression: 'gzip' }, 'x')).toThrow();
-      expect(() => rejectAutoDelimiterSharding({ delimiter: 'auto' }, 'x')).toThrow();
       expect(() => csv.findCsvSafeSplitOffsets(join(dir, 'missing.csv'), 0)).toThrow();
       expect(() => csv.findCsvSafeSplitOffsets(path, 2, { delimiter: ',,' })).toThrow();
       expect(() => csv.findCsvSafeSplitOffsets(path, 2, { delimiter: '"' })).toThrow();

@@ -77,20 +77,20 @@ describe('API and native coverage contracts', () => {
   });
 
   test('finishes filtered count through explicit parser end operation', () => {
-    using parser = new NativeCsvParser({ equalsFilter: { column: 0, value: '1' } });
+    using parser = new NativeCsvParser({ delimiter: ',', equalsFilter: { column: 0, value: '1' } });
     expect(parser.writeCount(Buffer.from('id,name\n1,Ana\n'))).toBe(1);
     expect(parser.endCount()).toBe(0);
   });
 
   test('strict count carries width across native writes', () => {
-    using parser = new NativeCsvParser({ strict: true });
+    using parser = new NativeCsvParser({ delimiter: ',', strict: true });
     expect(parser.writeCount(Buffer.from('id,name\n'))).toBe(1);
     expect(() => parser.writeCount(Buffer.from('1\n'))).toThrow('record 2, field 1');
   });
 
   test('runs membership and prefix count filters after reset', () => {
     const input = Buffer.from('1,Ana\n2,Bob\n');
-    using parser = new NativeCsvParser({ filters: [{ column: 0, values: ['1'] }, { column: 1, prefix: 'A' }] });
+    using parser = new NativeCsvParser({ delimiter: ',', filters: [{ column: 0, values: ['1'] }, { column: 1, prefix: 'A' }] });
     expect(parser.writeCount(input)).toBe(1);
     expect(parser.endCount()).toBe(0);
     parser.reset();

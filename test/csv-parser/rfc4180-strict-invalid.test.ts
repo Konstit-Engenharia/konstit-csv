@@ -73,12 +73,12 @@ describe('strict RFC 4180 quote syntax validation', () => {
 
   for (const fixture of columnCountCases) {
     test(`strict RFC 4180 mode rejects ${fixture.name}`, () => {
-      expect(() => parseRows(fixture.csv, { strict: true })).toThrow('strict CSV row column count mismatch');
+      expect(() => parseRows(fixture.csv, { delimiter: ',', strict: true })).toThrow('strict CSV row column count mismatch');
     });
 
     for (const chunkSize of [1, 3, 64]) {
       test(`strict RFC 4180 mode rejects ${fixture.name} with ${chunkSize}-byte chunks`, () => {
-        expect(() => parseChunkedRows(fixture.csv, chunkSize, { strict: true })).toThrow(
+        expect(() => parseChunkedRows(fixture.csv, chunkSize, { delimiter: ',', strict: true })).toThrow(
           'strict CSV row column count mismatch',
         );
       });

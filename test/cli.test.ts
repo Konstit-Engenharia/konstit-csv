@@ -114,6 +114,153 @@ describe('csv CLI', () => {
     expect(lines).toMatchObject({ exitCode: 0, stdout: '["id","name"]\n["1","Ada"]\n', stderr: '' });
   });
 
+  test('streams header-based projections as arrays and opts into mapped NDJSON objects', async () => {
+    const path = join(temporaryDirectory, 'named-rows.csv');
+    await Bun.write(path, 'id;0;state\n1; Ana ;SP\n2;Bia;RJ\n3; Caio ;SP\n');
+    const args = [
+      'lines',
+      path,
+      '--headers',
+      '--chunk-size',
+      '1',
+      '--column-name',
+      '0',
+      '--column-name',
+      'id',
+      '--json',
+      '--where',
+      '{"all":[{"column":"state","regex":{"source":"^SP$"}},{"not":{"column":0,"equals":"0"}}]}',
+      '--where-neq',
+      '0=2',
+      '--transform-json',
+      '[{"columns":["0"],"steps":[{"op":"trim"},{"op":"upper"}]}]',
+    ];
+    const arrays = await runCli(...args);
+    expect(arrays.exitCode).toBe(0);
+    expect(arrays.stdout.toString()).toBe('["ANA","1"]\n["CAIO","3"]\n');
+    expect(arrays.stderr.toString()).toBe('');
+
+    const objects = await runCli(...args, '--mapped');
+    expect(objects.exitCode).toBe(0);
+    expect(objects.stdout.toString()).toBe('{"0":"ANA","id":"1"}\n{"0":"CAIO","id":"3"}\n');
+    expect(objects.stderr.toString()).toBe('');
+  });
+
+  test.each(
+    [
+      [[], ['["1","Ada"]\n', '["2","Grace"]\n']],
+      [['--mapped'], ['{"id":"1","name":"Ada"}\n', '{"id":"2","name":"Grace"}\n']],
+    ] as const,
+  )('writes NDJSON for flags %j before requesting more stdin data', async (flags, expected) => {
+    const chunks = ['id,name\n1,Ada\n', '2,Grace\n'];
+    let pulls = 0;
+    const stdin = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks[pulls++];
+        if (chunk === undefined) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(Buffer.from(chunk));
+      },
+    }, { highWaterMark: 0 });
+    const writes: { chunk: string; pulls: number; }[] = [];
+    const exitCode = await runCommand([
+      'lines',
+      '-',
+      '--headers',
+      '--json',
+      '--delimiter',
+      ',',
+      '--encoding',
+      'utf8',
+      '--compression',
+      'none',
+      ...flags,
+    ], { stdin, stdout: (chunk) => writes.push({ chunk, pulls }) });
+    expect(exitCode).toBe(0);
+    expect(writes).toEqual(expected.map((chunk, index) => ({ chunk, pulls: index + 1 })));
+  });
+
+  test('assigns supplied headers on compressed stdin and keeps the first input record', async () => {
+    const input = new Blob([Bun.gzipSync('1;Ada\n2;Grace\n')]);
+    const result = await invoke(csvCommand, [
+      'lines',
+      '-',
+      '--headers-json',
+      '["id","name"]',
+      '--column-name',
+      'name',
+    ], { stdin: input.stream() });
+    expect(result).toMatchObject({ exitCode: 0, stdout: 'Ada\nGrace\n', stderr: '' });
+  });
+
+  test('supports literal quote input, LF-only records, and native Latin-1 delimiters', async () => {
+    const path = join(temporaryDirectory, 'latin1-dialect.csv');
+    await Bun.write(path, Buffer.from('id§name\r\n1§"café"\r\n', 'latin1'));
+    const result = await runCli(
+      'lines',
+      path,
+      '--encoding',
+      'latin1',
+      '--delimiter',
+      '§',
+      '--no-quote',
+      '--record-delimiter',
+      'lf',
+      '--json',
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe('["id","name\\r"]\n["1","\\"café\\"\\r"]\n');
+    expect(result.stderr.toString()).toBe('');
+    expectCommandError(await runCli('lines', path, '--encoding', 'utf8', '--delimiter', '§'), 'delimiter must fit in one utf8 byte');
+  });
+
+  test('accepts hexadecimal byte operands for lines JSON filters', async () => {
+    const path = join(temporaryDirectory, 'binary-filter.csv');
+    await Bun.write(path, Buffer.from('1,café\n2,cafe\n', 'latin1'));
+    const args = ['lines', path, '--encoding', 'latin1', '--json'];
+    const result = await runCli(...args, '--where', '{"column":1,"in":[{"hex":"636166c3a9"}]}');
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe('["1","café"]\n');
+    expect(result.stderr.toString()).toBe('');
+    expectUsageError(
+      await runCli(...args, '--where', '{"column":1,"equals":{"hex":"a"}}'),
+      '--where.equals.hex must contain complete hexadecimal byte pairs',
+      'lines',
+    );
+  });
+
+  test('lines accepts chunk sizes above 64 MiB', async () => {
+    const path = csvFixturePath('rfc4180/simple-lf.csv');
+    const result = await runCli('lines', path, '--chunk-size', '65MiB', '--limit', '1');
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe('id,name,total\n');
+    expect(result.stderr.toString()).toBe('');
+  });
+
+  test('checks header, projection, output, and input dialect combinations', async () => {
+    const path = csvFixturePath('rfc4180/simple-lf.csv');
+    for (
+      const [args, message,] of [
+        [['--mapped', '--headers'], 'argument \'--mapped\' requires \'--json\''],
+        [['--mapped', '--json'], 'argument \'--mapped\' requires one of --headers, --headers-json'],
+        [['--column-name', 'name'], 'argument \'--column-name\' requires one of --headers, --headers-json'],
+        [['--headers', '--headers-json', '[]'], 'arguments in group \'header-source\' cannot be used together'],
+        [['--headers', '--columns', '0'], 'arguments \'--columns\' and \'--headers\' cannot be used together'],
+        [['--headers-json', '["id","id"]'], 'for \'--headers-json\''],
+        [['--strict', '--no-quote'], 'arguments \'--strict\' and \'--no-quote\' cannot be used together'],
+        [['--strict', '--record-delimiter', 'lf'], 'arguments \'--strict\' and \'--record-delimiter\' cannot be used together'],
+      ] as const
+    ) {
+      const result = await runCli('lines', path, ...args);
+      expect(result.exitCode).toBe(2);
+      expect(result.stdout.toString()).toBe('');
+      expect(result.stderr.toString()).toContain(message);
+    }
+    expectCommandError(await runCli('lines', path, '--headers', '--column-name', 'missing'), 'unknown header: "missing"');
+  });
+
   test('rejects incompatible ZIP flags and incomplete filter predicates', async () => {
     for (
       const [args, message,] of [

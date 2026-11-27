@@ -162,7 +162,7 @@ test('incremental parsers enforce delimiter and strict-mode restrictions', () =>
 });
 
 test('missing columns return null and invalid row intervals fail before iteration', () => {
-  using parser = new NativeCsvParser();
+  using parser = new NativeCsvParser({ delimiter: ',' });
   using batch = parser.writeBatch(Buffer.from('a\n'));
   expect(batch.fieldBuffer(0, 1)).toBeNull();
   expect(batch.fieldString(0, 1)).toBeNull();

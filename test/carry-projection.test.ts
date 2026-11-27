@@ -21,7 +21,7 @@ function completedRows(batch: NativeCsvBatch): string[][] {
 
 describe('projected rows carried across batches', () => {
   test('combines field offsets across three writes with empty fields on both sides of a split', () => {
-    using parser = new NativeCsvParser({ columns: [0, 1, 3, 4] });
+    using parser = new NativeCsvParser({ delimiter: ',', columns: [0, 1, 3, 4] });
     using first = parser.writeBatch(Buffer.from('prev,p,ignored,q,r\n,'));
     expect(completedRows(first)).toEqual([['prev', 'p', 'q', 'r']]);
 
@@ -39,7 +39,7 @@ describe('projected rows carried across batches', () => {
     for (const encoding of ['utf8', 'iso88591'] as const) {
       const input = Buffer.from(text, encoding === 'utf8' ? 'utf8' : 'latin1');
       for (const chunkSize of [1, 2, 3, 17, 64, input.byteLength]) {
-        using parser = new NativeCsvParser({ encoding, columns: [0, 2, 4] });
+        using parser = new NativeCsvParser({ delimiter: ',', encoding, columns: [0, 2, 4] });
         const rows: string[][] = [];
         for (let offset = 0; offset < input.byteLength; offset += chunkSize) {
           using batch = parser.writeBatch(input.subarray(offset, offset + chunkSize));
@@ -80,7 +80,7 @@ describe('projected rows carried across batches', () => {
   });
 
   test('rolls back a carried row rejected by a later field', () => {
-    using parser = new NativeCsvParser({ columns: [0, 1], equalsFilter: { column: 3, value: 'keep' } });
+    using parser = new NativeCsvParser({ delimiter: ',', columns: [0, 1], equalsFilter: { column: 3, value: 'keep' } });
     using first = parser.writeBatch(Buffer.from('first,"kept ""one""",pass,keep\r\nreject,"drop é",part'));
     expect(completedRows(first)).toEqual([['first', 'kept "one"']]);
 
@@ -100,7 +100,7 @@ describe('projected rows carried across batches', () => {
   });
 
   test('clears a carried row on reset and restores row selection', () => {
-    using parser = new NativeCsvParser({ columns: [0, 2], skipRows: 1, limit: 1 });
+    using parser = new NativeCsvParser({ delimiter: ',', columns: [0, 2], skipRows: 1, limit: 1 });
     using incomplete = parser.writeBatch(Buffer.from('header,ignored,value\r\nold,ignored,discarded,"unfinished'));
     expect(completedRows(incomplete)).toEqual([]);
     parser.reset();
@@ -114,7 +114,7 @@ describe('projected rows carried across batches', () => {
   });
 
   test('returned batch buffers remain owned independently of later writes and parser lifetime', () => {
-    using parser = new NativeCsvParser({ columns: [0, 2, 5] });
+    using parser = new NativeCsvParser({ delimiter: ',', columns: [0, 2, 5] });
     using first = parser.writeBatch(Buffer.from('one,unused,two,unused,unused,six\r\ncarry,unused,third,"'));
     const firstData = first.data();
     const firstRowOffsets = first.rowOffsets();

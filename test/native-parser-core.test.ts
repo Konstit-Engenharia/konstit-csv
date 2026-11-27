@@ -28,7 +28,7 @@ describe('NativeCsvParser core parsing', () => {
   });
 
   test('parses utf8 csv with quotes across chunks', () => {
-    using parser = new NativeCsvParser();
+    using parser = new NativeCsvParser({ delimiter: ',' });
     const input = readCsvFixture('native/utf8-quotes-across-chunks.csv');
     expect(parser.write(input.subarray(0, 14))).toEqual([['name', 'city']]);
     expect(parser.write(input.subarray(14), true)).toEqual([

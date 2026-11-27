@@ -29,7 +29,7 @@ afterAll(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-test('automatic encoding accepts the default or a fixed delimiter without scoring candidates', async () => {
+test('automatic encoding works with delimiter probing or an explicit delimiter', async () => {
   const path = join(directory, 'single.csv');
   await Bun.write(path, Buffer.from('café\nfrançais', 'latin1'));
   expect((await Array.fromAsync(csv.rows(path))).flat()).toEqual([['café'], ['français']]);
@@ -42,7 +42,7 @@ test('automatic encoding accepts the default or a fixed delimiter without scorin
   await Bun.write(custom, Buffer.from('left@right\n1@\x93hi\x94', 'latin1'));
   expect((await Array.fromAsync(csv.rows(custom, { ...options, delimiter: '@' }))).flat())
     .toEqual([['left', 'right'], ['1', '“hi”']]);
-  expect((await Array.fromAsync(csv.rows(custom, options))).flat()).toEqual([['left@right'], ['1@“hi”']]);
+  expect((await Array.fromAsync(csv.rows(custom, { ...options, delimiter: ',' }))).flat()).toEqual([['left@right'], ['1@“hi”']]);
   const empty = join(directory, 'empty.csv');
   await Bun.write(empty, '');
   expect(await countCsvFile(empty, options)).toBe(0);
@@ -93,7 +93,7 @@ test('validates encoding beyond the 128 delimiter rows and allows a split UTF-8 
 test('distinguishes a final Latin-1 accent at exactly 64 KiB from a UTF-8 scalar spanning two reads', async () => {
   const path = join(directory, 'exact.csv');
   const prefix = Buffer.alloc(65_535, 'a');
-  const options = { encoding: 'auto', chunkSize: 65_536 } as const;
+  const options = { encoding: 'auto', delimiter: ',', chunkSize: 65_536 } as const;
   await Bun.write(path, Buffer.concat([prefix, Buffer.of(0xe9)]));
   expect((await Array.fromAsync(csv.rows(path, options))).flat()[0]?.[0]?.at(-1)).toBe('é');
   await Bun.write(path, Buffer.concat([prefix, Buffer.from('香\nnext\n')]));

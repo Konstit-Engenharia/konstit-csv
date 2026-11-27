@@ -116,12 +116,13 @@ export async function prepareCsvFileInput(
 ): Promise<CsvFileInput> {
   const options = snapshotCsvOptions(suppliedOptions);
   validateCsvDialect(options);
+  const configuredDelimiter = options.delimiter ?? 'auto';
   const autoEncoding = options.encoding === undefined || options.encoding === 'auto';
   // The encoding probe needs the original bytes after decompression.
-  const inputEncoding = autoEncoding ? 'utf8' : resolveInputEncoding(options.encoding, options.delimiter);
+  const inputEncoding = autoEncoding ? 'utf8' : resolveInputEncoding(options.encoding, configuredDelimiter);
   const parserEncoding = typeof inputEncoding === 'string' ? inputEncoding : 'utf8';
   let hint = typeof path === 'string' ? path : '';
-  const onZipEntryName = options.delimiter === 'auto' && isZipCompression(options.compression ?? 'auto')
+  const onZipEntryName = configuredDelimiter === 'auto' && isZipCompression(options.compression ?? 'auto')
     ? (entry: string): void => {
       hint = entry;
     }
@@ -135,7 +136,6 @@ export async function prepareCsvFileInput(
     }
     return typeof inputEncoding === 'string' ? chunks : transcodeCsvChunks(chunks, inputEncoding);
   };
-  const configuredDelimiter = options.delimiter ?? ',';
   if (!autoEncoding && configuredDelimiter !== 'auto') {
     delimiterByte(configuredDelimiter, parserEncoding);
     let opened = false;
@@ -417,15 +417,6 @@ export function rejectCompressedSharding(
   }
 }
 
-export function rejectAutoDelimiterSharding(
-  options: Pick<CsvFileOptions, 'delimiter'>,
-  operation: string,
-): void {
-  if (options.delimiter === 'auto') {
-    throw new Error(`${operation} does not support automatic delimiter detection because byte offsets are resolved first`);
-  }
-}
-
 export async function* replayCsvFileChunks<T extends Uint8Array>(
   bufferedChunks: Iterable<T>,
   iterator: AsyncIterator<T>,
@@ -539,6 +530,18 @@ function copyProbePrefix(chunks: readonly Uint8Array[], totalByteLength: number)
 
 export function detectDelimiter(path: string, probe: Uint8Array, sourceEnded: boolean, dialect?: ProbeDialect): CsvDelimiter {
   return requireDelimiter(path, scanDelimiterScores(probe, sourceEnded, dialect), probe, sourceEnded, dialect);
+}
+
+export function detectBufferDelimiter(
+  input: NodeJS.TypedArray | DataView,
+  path: string,
+  final: boolean,
+  dialect?: ProbeDialect,
+  stripBom = false,
+): CsvDelimiter {
+  const prefix = new Uint8Array(input.buffer, input.byteOffset, Math.min(input.byteLength, FILE_PROBE_SIZE));
+  const probe = stripBom && hasUtf8Bom(prefix) ? prefix.subarray(UTF8_BOM.length) : prefix;
+  return detectDelimiter(path, probe, final && input.byteLength <= FILE_PROBE_SIZE, dialect);
 }
 
 /** Detect the encoding and, when requested, score delimiters on the same prefix. */

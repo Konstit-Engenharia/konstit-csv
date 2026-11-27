@@ -12,7 +12,7 @@ import { readCsvFixture } from './fixtures.ts';
 
 describe('NativeCsvParser batches and materialization', () => {
   test('counts fields in ragged rows before and after accessing the offset view', () => {
-    using parser = new NativeCsvParser();
+    using parser = new NativeCsvParser({ delimiter: ',' });
     using batch = parser.writeBatch(Buffer.from('a\nb,c,d\n'), true);
     expect(batch.rowFieldCount(1)).toBe(3);
     expect(batch.rowFieldCount(0)).toBe(1);
@@ -23,7 +23,7 @@ describe('NativeCsvParser batches and materialization', () => {
   });
 
   test('rejects invalid row indexes on the first field count', () => {
-    using parser = new NativeCsvParser();
+    using parser = new NativeCsvParser({ delimiter: ',' });
     const input = Buffer.from('a,b\n');
     for (const index of [-1, 0.5, NaN, 1, 2 ** 29]) {
       using batch = parser.writeBatch(input);
@@ -257,7 +257,7 @@ describe('NativeCsvParser batches and materialization', () => {
   test('materializes every one-byte and two-byte value like Buffer UTF-8 decoding', () => {
     for (const width of [1, 2]) {
       const count = width === 1 ? 256 : 65_536;
-      using parser = new NativeCsvParser();
+      using parser = new NativeCsvParser({ delimiter: ',' });
       using batch = parser.writeBatch(Buffer.from(`${'a'.repeat(width)}\n`.repeat(count)), true);
       const data = batch.data();
       const expected: string[][] = [];
@@ -288,7 +288,7 @@ describe('NativeCsvParser batches and materialization', () => {
     const invalid = Buffer.from([0x61, 0xf0, 0x9f, 0x2c, 0x98, 0x80, 0x62]);
     const long = 'x'.repeat(257);
     const suffix = Buffer.from(`,é中🙂,${long},tail\n`);
-    using parser = new NativeCsvParser();
+    using parser = new NativeCsvParser({ delimiter: ',' });
     using batch = parser.writeBatch(Buffer.concat([prefix, invalid, suffix]), true);
     const rows = batch.rows();
     batch.data().fill(0);
@@ -308,7 +308,7 @@ describe('NativeCsvParser batches and materialization', () => {
       Buffer.from(`${mixed.join(',')}\n`.repeat(80)),
       Buffer.from([0x78, 0xff, 0x79, 0x0a]),
     ]);
-    using parser = new NativeCsvParser();
+    using parser = new NativeCsvParser({ delimiter: ',' });
     using batch = parser.writeBatch(input, true);
     const expected = [
       [...prefix, ...mixed],

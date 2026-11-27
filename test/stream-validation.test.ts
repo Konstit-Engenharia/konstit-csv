@@ -61,6 +61,7 @@ test('strict filters validate the physical header and every consumed row', async
   expect(() => parser.writeCount(Buffer.from('b\n'), true)).toThrow('record 1');
   const quoted = Buffer.from('"id","name"\n"skip","a"\n"drop","b"\n"keep","c"\n"drop"\n');
   using filtered = new NativeCsvParser({
+    delimiter: ',',
     strict: true,
     expectedHeaders: ['id', 'name'],
     skipRows: 2,
@@ -83,6 +84,7 @@ test('strict filters validate the physical header and every consumed row', async
 test('strict counts validate fully quoted records before skipping, filtering, and limiting', async () => {
   const records = ['"status","city"', '"drop","X"', '"keep","São\nPaulo"', '"keep","EX"', '"keep","A""B"'];
   const options = {
+    delimiter: ',',
     strict: true,
     skipRows: 1,
     expectedHeaders: ['status', 'city'],
@@ -99,7 +101,7 @@ test('strict counts validate fully quoted records before skipping, filtering, an
       );
     }
   }
-  using parser = new NativeCsvParser({ strict: true, fixedColumns: 2, skipRows: 1 });
+  using parser = new NativeCsvParser({ delimiter: ',', strict: true, fixedColumns: 2, skipRows: 1 });
   expect(() => parser.writeCount(Buffer.from('"skip"\n'))).toThrow('fixed row column count mismatch at record 1, field 1');
   parser.reset();
   expect(parser.writeCount(Buffer.from('"a","b"\n"c","d"\n"e","f"'), true)).toBe(2);
@@ -108,7 +110,7 @@ test('strict counts validate fully quoted records before skipping, filtering, an
 test('strict counts handle long quoted fields and mixed record endings in one write', () => {
   const long = `"keep","${'a'.repeat(65_536)}"\r\n`;
   const short = '"keep","x"\n';
-  using parser = new NativeCsvParser({ strict: true, filters: [{ column: 0, value: 'keep' }] });
+  using parser = new NativeCsvParser({ delimiter: ',', strict: true, filters: [{ column: 0, value: 'keep' }] });
   for (const data of [long + short, short + long]) {
     parser.reset();
     expect(parser.writeCount(Buffer.from(data))).toBe(2);
@@ -242,7 +244,7 @@ test('maxRecordBytes measures quoted payload, escaped quotes and separators acro
       }
     }, /record 2, field 2/);
   }
-  using reusable = new NativeCsvParser({ maxRecordBytes: 2 });
+  using reusable = new NativeCsvParser({ delimiter: ',', maxRecordBytes: 2 });
   expect(() => reusable.write(Buffer.from('abc'))).toThrow('record 1, field 1');
   reusable.reset();
   expect(reusable.write(Buffer.from('xy'), true)).toEqual([['xy']]);
@@ -374,7 +376,7 @@ test('automatic stream compression yields a short plain row before pulling again
           closed = true;
         }
       }
-      expect((await Array.fromAsync(csv.rows(source(), { encoding: 'utf8', limit: 1 }))).flat()).toEqual([[row]]);
+      expect((await Array.fromAsync(csv.rows(source(), { delimiter: ',', encoding: 'utf8', limit: 1 }))).flat()).toEqual([[row]]);
       expect(closed).toBe(true);
     }
   }

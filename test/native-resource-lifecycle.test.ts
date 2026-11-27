@@ -35,7 +35,7 @@ describe('native resource lifecycle', () => {
   });
 
   test('stops visiting native storage if a callback closes the batch', () => {
-    using parser = new NativeCsvParser();
+    using parser = new NativeCsvParser({ delimiter: ',' });
     const input = readCsvFixture('native/unquoted-comma-two-rows.csv');
     using rows = parser.writeBatch(input);
     expect(() =>

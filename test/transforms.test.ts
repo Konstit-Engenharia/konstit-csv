@@ -71,6 +71,7 @@ test.each(['utf8', 'latin1'] as const)('post-filter chains agree across all read
 
 test('deferred rows keep their own width across writes, rejected rows and stream resets', () => {
   using parser = new NativeCsvParser({
+    delimiter: ',',
     transform: [csv.column(0).trim()],
     equalsFilter: { column: 1, value: 'yes' },
   });
@@ -341,7 +342,7 @@ test('unaccent removes combining and standalone Diacritic characters', async () 
     ['a\u{1e5ee}b', 'ab'], // Ol Onal sign MU is outside uni-algo's Unicode 15.1 tables.
   ] as const;
   const stripped = csv.column(0).unaccent();
-  expect(await csv.parse(Buffer.from(cases.map(([s,]) => s).join('\n')), { transform: [stripped] }))
+  expect(await csv.parse(Buffer.from(cases.map(([s,]) => s).join('\n')), { delimiter: ',', transform: [stripped] }))
     .toEqual(cases.map(([, s,]) => [s]));
   const lower = csv.column(0).trim().lower();
   expect(await csv.parse(Buffer.from('\u202fΟΣ\u0085'), { transform: [lower] })).toEqual([['ος']]);
@@ -380,7 +381,7 @@ test('strict validation reads the original header before projection and transfor
 
 test('counts and limits operate on original input and fixed widths apply to rejected rows', async () => {
   const t = csv.column(0).upper();
-  const options = { fixedColumns: 2, transform: [t], where: csv.column(0).equals('a'), limit: 1 };
+  const options = { delimiter: ',', fixedColumns: 2, transform: [t], where: csv.column(0).equals('a'), limit: 1 };
   expect(await csv.parse(Buffer.from('A,0\na,1\na,2'), options)).toEqual([['A', '1']]);
   expect(csv.parse(Buffer.from('rejected\na,1'), options)).rejects.toThrow('column count');
   expect(await csv.parse(Buffer.from('a,1'), { ...options, limit: 0 })).toEqual([]);
@@ -503,7 +504,7 @@ test('regex capture templates agree with JavaScript for each match', () => {
 
 test('zero-width replacement visits Unicode boundaries and present empty fields', async () => {
   const transform = [csv.transform().replace(/(?:)/, '-').on(0, 1)];
-  expect(await csv.parse(Buffer.from('🙂,\né'), { columns: [0, 1], transform })).toEqual([
+  expect(await csv.parse(Buffer.from('🙂,\né'), { delimiter: ',', columns: [0, 1], transform })).toEqual([
     ['-🙂-', '-'],
     ['-é-', ''],
   ]);
@@ -607,6 +608,7 @@ test('map uses the default only for present fields missing from the map', async 
   const values = new Map([['A', ''], ['', 'blank']]);
   const mapped = csv.transform().map(values, 'indéfini').upper();
   const rows = await csv.parse(Buffer.from('A,,?\n?,A'), {
+    delimiter: ',',
     columns: [0, 1, 2] as const,
     transform: [mapped.on(0, 1, 2)],
   });

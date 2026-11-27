@@ -267,8 +267,7 @@ columns.
 
 ### NDJSON output
 
-Pass `--json` to emit one JSON array of strings per record. This is NDJSON,
-not one JSON document containing all records:
+Pass `--json` to stream one JSON array of strings per record as NDJSON.
 
 ```sh
 bunx @konstit/csv lines data.csv --json
@@ -283,6 +282,33 @@ bunx @konstit/csv lines data.csv --json
 Embedded newlines and quotes are escaped according to JSON. `--json` writes
 only NDJSON records to stdout and cannot be combined with
 `--output-delimiter`.
+
+Add `--mapped` to stream one JSON object per record. This requires `--json`
+and names supplied by `--headers` or `--headers-json`.
+
+```sh
+bunx @konstit/csv lines people.csv --headers --json --mapped \
+  --column-name id --column-name name --where '{"column":"state","equals":"SP"}'
+```
+
+```text
+{"id":"1","name":"Ada"}
+```
+
+### Named columns
+
+Use `--headers` to read and omit the first logical record. With `--skip-empty-lines`, the first nonempty record supplies the names.
+Use `--headers-json '["id","name","state"]'` to assign names in input order and keep the first input record eligible for output.
+Choose one header source. Header names are unique and case-sensitive.
+
+Repeat `--column-name` to select and order fields by name. Use `--columns` for projection by index when no header source is selected.
+With a header source, `--where` and `--transform-json` accept string column selectors for names and numeric selectors for physical indexes.
+For example, `{"column":"0","equals":"Ada"}` selects a header named `0`.
+
+### Input dialect
+
+`--no-quote` treats double quotes as literal input data. `--record-delimiter lf` ends input records at LF and retains CR as data.
+Both options conflict with `--strict`. CSV output still uses standard CSV escaping.
 
 ### Transform fields
 
@@ -299,6 +325,7 @@ bunx @konstit/csv lines data.csv --skip-rows 1 \
 Use `--transform-json <JSON>` to supply an array of chains. Each chain has a
 non-empty `columns` array and a non-empty `steps` array. Each step is an
 object with an `op` and any arguments in the table below.
+Columns may be header names when `--headers` or `--headers-json` supplies names.
 
 ```sh
 bunx @konstit/csv lines data.csv --skip-rows 1 \
@@ -338,9 +365,9 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 
 | Option                             | Behavior                                                                                        |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `--delimiter <value>`              | One safe ASCII character, or `auto` (the default) to infer the input delimiter.                 |
+| `--delimiter <value>`              | One single-byte input separator, or `auto` (the default) to infer it.                           |
 | `--encoding <value>`               | A `Bun.Encoding` label, `cp949`, or `auto` (the default) to infer the input encoding.           |
-| `--chunk-size <bytes>`             | Input chunk size from 1 through 67,108,864 bytes. Defaults to 1 MiB.                            |
+| `--chunk-size <bytes>`             | Positive input chunk size. Defaults to 1 MiB. `count` accepts up to 64 MiB.                     |
 | `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.          |
 | `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.       |
 | `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.         |
@@ -355,6 +382,7 @@ Byte-size options accept a base-10 byte count or a decimal size immediately foll
 For example, `256KiB` equals `262144` bytes and `1.5MB` equals `1500000` bytes.
 Units are case-sensitive: `B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, and `TiB`.
 The result must be a whole number of bytes within the option's range.
+`lines` also accepts non-ASCII single-byte delimiters when parsing with native Latin-1 encoding.
 
 `csv count --help` and `csv lines --help` list the encoding and compression choices.
 Encoding aliases accepted by Bun also work, including `utf-8`, `cp1252`, and `sjis`.
@@ -481,16 +509,14 @@ bunx @konstit/csv lines data.csv \
   --where-prefix 1=A --where-eq 2=SP
 ```
 
-The CLI exposes string filter values. Use the [TypeScript API](./api.md) for
-advanced byte-boundary helpers and binary `Buffer` or `Uint8Array` operands.
+Friendly filter values are strings. `lines --where` also accepts hexadecimal byte operands.
 
 ## Advanced JSON filters
 
 Use `--where <json>` when the filter needs nested boolean groups. The JSON
 shape is specific to the CLI and is separate from the TypeScript filter API.
-Groups use `all`, `any`, and `not`. Predicates contain a zero-based `column`
-and exactly one of `equals`, `in`, `notEquals`, `notIn`, `startsWith`, or
-`regex`:
+Groups use `all`, `any`, and `not`. Predicates contain a zero-based `column` index or, in `lines` with a header source,
+a column name. Each predicate specifies one of `equals`, `in`, `notEquals`, `notIn`, `startsWith`, or `regex`.
 
 ```sh
 bunx @konstit/csv lines data.csv \
@@ -507,6 +533,9 @@ The equivalent JSON filter can use `in` for the two state values:
   ]
 }
 ```
+
+In `lines`, use an object such as `{"hex":"5350"}` as a byte operand in place of a string.
+The `hex` string contains complete hexadecimal byte pairs. Latin-1 fields are converted to UTF-8 before comparison.
 
 Regex predicates use an object with `source` and optional `flags` strings:
 

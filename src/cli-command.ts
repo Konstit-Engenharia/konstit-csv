@@ -21,13 +21,21 @@ import {
 } from './normalize.js';
 import { snapshotTransforms } from './transforms.js';
 import type {
+  CsvColumn,
   CsvColumns,
   CsvCompression,
+  CsvCountBaseOptions,
   CsvCountOptions,
+  CsvFieldValue,
   CsvFilter,
+  CsvHeaderColumn,
+  CsvHeaderSource,
+  CsvMappedRow,
+  CsvOperationDialect,
+  CsvRequiredNamedRowsOptions,
+  CsvRow,
   CsvRowsOptions,
   CsvTransform,
-  CsvTransformChain,
   CsvTransformMethods,
 } from './types.js';
 import { AmbiguousZipGlobError } from './zip-entry.js';
@@ -189,7 +197,8 @@ function processingFailure(error: unknown): CommandFailure {
 export async function runCount(args: CountArguments, context: HandlerContext): Promise<void> {
   let options: CsvCountOptions;
   try {
-    options = parseCommonOptions(args);
+    const where = parseWhereOptions(args, 'count')?.(indexedColumn);
+    options = { ...parseFileOptions(args), strict: args.strict, columns: args.columns, where };
   } catch (error) {
     throw usageFailure(error, context.commandPath);
   }
@@ -202,16 +211,29 @@ export async function runCount(args: CountArguments, context: HandlerContext): P
   }
 }
 
+type LinesOptions =
+  | CsvRowsOptions<CsvColumns | undefined>
+  | CsvRequiredNamedRowsOptions<CsvHeaderSource, readonly string[] | undefined, false, 'mapped'>
+  | CsvRequiredNamedRowsOptions<CsvHeaderSource, readonly string[] | undefined, true, 'mapped'>;
+
 export async function runLines(args: LinesArguments, context: HandlerContext): Promise<void> {
-  let options: CsvRowsOptions<CsvColumns | undefined>;
+  let options: LinesOptions;
   try {
-    options = { ...parseCommonOptions(args), limit: args.limit, transform: parseTransformOptions(args) };
+    options = parseLinesOptions(args);
   } catch (error) {
     throw usageFailure(error, context.commandPath);
   }
 
   try {
-    await streamLines(args, options, context);
+    const input = args.path === '-' ? context.stdin : args.path;
+    const serialize = args.json ? serializeJsonRecord : (row: CsvRow) => serializeCsvRecord(row, args.outputDelimiter);
+    if (options.headers === undefined) {
+      await streamLines(csv.rows(input, options), serialize, context.stdout);
+    } else if (options.mapped) {
+      await streamLines(csv.rows(input, options), serializeJsonRecord, context.stdout);
+    } else {
+      await streamLines(csv.rows(input, options), serialize, context.stdout);
+    }
   } catch (error) {
     if (!isBrokenPipe(error)) {
       throw processingFailure(error);
@@ -219,10 +241,31 @@ export async function runLines(args: LinesArguments, context: HandlerContext): P
   }
 }
 
-function parseCommonOptions(values: CountArguments): CsvCountOptions {
+function parseLinesOptions(args: LinesArguments): LinesOptions {
+  const headers = args.headers ? true : args.headersJson;
+  const where = parseWhereOptions(args, headers === undefined ? 'lines' : 'named');
+  const dialect: CsvOperationDialect = args.strict ? { strict: true } : {
+    quote: args.noQuote ? false : undefined,
+    recordDelimiter: args.recordDelimiter === 'lf' ? '\n' : undefined,
+  };
+  const options = { ...parseFileOptions(args), ...dialect, limit: args.limit };
+  const { indexed, named } = parseTransformOptions(args, headers !== undefined);
+  if (headers === undefined) {
+    return { ...options, columns: args.columns, where: where?.(indexedColumn), transform: indexed, reuseArrays: true };
+  }
+
+  const namedOptions = {
+    ...options,
+    headers,
+    columns: args.columnName.length === 0 ? undefined : args.columnName,
+    where,
+    transform: named.length === 0 ? indexed : (column: CsvHeaderColumn) => [...indexed ?? [], ...named.flatMap((bind) => bind(column))],
+  } as const;
+  return args.mapped ? { ...namedOptions, mapped: true } : { ...namedOptions, mapped: false, reuseArrays: true };
+}
+
+function parseFileOptions(values: CountArguments): Omit<CsvCountBaseOptions, 'columns' | 'where'> {
   return {
-    strict: values.strict,
-    where: parseWhereOptions(values),
     maxRecordBytes: values.maxRecordBytes,
     delimiter: values.delimiter ?? 'auto',
     encoding: values.encoding ?? 'auto',
@@ -230,7 +273,6 @@ function parseCommonOptions(values: CountArguments): CsvCountOptions {
     skipEmptyLines: values.skipEmptyLines,
     chunkSize: values.chunkSize,
     fixedColumns: values.fixedColumns,
-    columns: values.columns,
     expectedHeaders: values.expectedHeader.length > 0 ? values.expectedHeader : undefined,
     requireHeader: values.requireHeader || undefined,
     minDataRows: values.minDataRows,
@@ -253,26 +295,35 @@ function parseCompression({ compression = 'auto', zipEntry, maxCompressionRatio,
   };
 }
 
-async function streamLines(args: LinesArguments, options: CsvRowsOptions<CsvColumns | undefined>, context: HandlerContext): Promise<void> {
-  for await (const rows of csv.rows(args.path === '-' ? context.stdin : args.path, options)) {
+async function streamLines<Row>(
+  batches: AsyncIterable<readonly Row[]>,
+  serialize: (row: Row) => string,
+  stdout: HandlerContext['stdout'],
+): Promise<void> {
+  for await (const rows of batches) {
     let chunks: string[] = [];
     let chunksLength = 0;
     for (const row of rows) {
-      const record = args.json ? `${JSON.stringify(row)}\n` : serializeCsvRecord(row, args.outputDelimiter);
+      // Keep serialized strings across writes so array rows can be reused by the next batch.
+      const record = serialize(row);
       chunks.push(record);
       chunksLength += record.length;
 
       if (chunksLength >= OUTPUT_BUFFER_SIZE) {
-        await context.stdout(chunks.join(''));
+        await stdout(chunks.join(''));
         chunks = [];
         chunksLength = 0;
       }
     }
 
     if (chunksLength > 0) {
-      await context.stdout(chunks.join(''));
+      await stdout(chunks.join(''));
     }
   }
+}
+
+function serializeJsonRecord(row: CsvRow | CsvMappedRow): string {
+  return `${JSON.stringify(row)}\n`;
 }
 
 function serializeCsvRecord(row: readonly string[], delimiter: string): string {
@@ -297,8 +348,15 @@ function isBrokenPipe(error: unknown): boolean {
   return isObject(error) && error['code'] === 'EPIPE';
 }
 
-function parseTransformOptions(args: LinesArguments): readonly CsvTransform[] | undefined {
-  const transforms: CsvTransform[] = [];
+type NamedTransforms = (column: CsvHeaderColumn) => readonly CsvTransform[];
+type TransformStep = <T>(chain: CsvTransformMethods<T>) => T;
+
+function parseTransformOptions(args: LinesArguments, allowNames: boolean): {
+  indexed: readonly CsvTransform[] | undefined;
+  named: readonly NamedTransforms[];
+} {
+  const indexed: CsvTransform[] = [];
+  const named: NamedTransforms[] = [];
   for (const [index, { key, value },] of args.transform.entries()) {
     const label = `--transform[${index}]`;
     const columns = key.split(',').map((column) => {
@@ -313,7 +371,7 @@ function parseTransformOptions(args: LinesArguments): readonly CsvTransform[] | 
       }
       return { op };
     });
-    transforms.push(parseTransformChain({ columns, steps }, label));
+    parseTransformChain({ columns, steps }, label, indexed, named, false);
   }
 
   const json = args.transformJson;
@@ -322,53 +380,68 @@ function parseTransformOptions(args: LinesArguments): readonly CsvTransform[] | 
       throw new Error('--transform-json must be a JSON array of chains');
     }
     for (const [index, chain,] of json.entries()) {
-      transforms.push(parseTransformChain(chain, `--transform-json[${index}]`));
+      parseTransformChain(chain, `--transform-json[${index}]`, indexed, named, allowNames);
     }
   }
 
-  return transforms.length === 0 ? undefined : snapshotTransforms(transforms);
+  return { indexed: indexed.length === 0 ? undefined : snapshotTransforms(indexed), named };
 }
 
-function parseTransformChain(value: unknown, label: string): CsvTransform {
+function parseTransformChain(value: unknown, label: string, indexed: CsvTransform[], named: NamedTransforms[], allowNames: boolean): void {
   if (!isObject(value)) {
     throw new Error(`${label} must be an object with columns and steps`);
   }
   requireExactKeys(value, ['columns', 'steps'], label);
   const { columns, steps } = value;
-  if (!Array.isArray(columns)) {
+  if (!Array.isArray(columns) || columns.length === 0) {
     throw new Error(`${label}.columns must be a non-empty array of column indexes`);
   }
-  const [first, ...rest] = columns.map((column: unknown, index) => {
-    if (typeof column !== 'number') {
+  const indexes: number[] = [];
+  const names: string[] = [];
+  for (const [index, column,] of columns.entries()) {
+    if (typeof column === 'number') {
+      indexes.push(column);
+    } else if (typeof column === 'string' && allowNames) {
+      names.push(column);
+    } else {
       throw new Error(`${label}.columns[${index}] must be a number`);
     }
-    return column;
-  });
-  if (first === undefined) {
-    throw new Error(`${label}.columns must be a non-empty array of column indexes`);
   }
   if (!Array.isArray(steps) || steps.length === 0) {
     throw new Error(`${label}.steps must be a non-empty array`);
   }
-  let chain = parseTransformStep(csv.transform(), steps[0], `${label}.steps[0]`);
-  for (let index = 1; index < steps.length; ++index) {
-    chain = parseTransformStep(chain, steps[index], `${label}.steps[${index}]`);
+  const firstStep = parseTransformStep(steps[0], `${label}.steps[0]`);
+  const laterSteps = steps.slice(1).map((step: unknown, index) => parseTransformStep(step, `${label}.steps[${index + 1}]`));
+  function applySteps<T extends CsvTransformMethods<T>>(start: CsvTransformMethods<T>): T {
+    let chain = firstStep(start);
+    for (const step of laterSteps) {
+      chain = step(chain);
+    }
+    return chain;
   }
-  return chain.on(first, ...rest);
+
+  const chain = applySteps(csv.transform());
+  const [first, ...rest] = indexes;
+  if (first !== undefined) {
+    indexed.push(chain.on(first, ...rest));
+  }
+  if (names.length > 0) {
+    named.push((column) => names.map((name) => applySteps(column(name))));
+  }
 }
 
 function isCleanupTransform(op: unknown): op is 'trim' | 'upper' | 'lower' | 'unaccent' {
   return op === 'trim' || op === 'upper' || op === 'lower' || op === 'unaccent';
 }
 
-function parseTransformStep(chain: CsvTransformMethods<CsvTransformChain>, step: unknown, label: string): CsvTransformChain {
+function parseTransformStep(step: unknown, label: string): TransformStep {
   if (!isObject(step)) {
     throw new Error(`${label} must be an object with an op property`);
   }
   const op = requireString(step['op'], `${label}.op`);
   if (isCleanupTransform(op)) {
     requireExactKeys(step, ['op'], label);
-    return chain[op]();
+    return (chain) => chain[op]();
   }
   switch (op) {
     case 'replace': {
@@ -376,7 +449,8 @@ function parseTransformStep(chain: CsvTransformMethods<CsvTransformChain>, step:
       const search = step['search'];
       const replacement = requireString(step['replacement'], `${label}.replacement`);
       if (!isObject(search)) {
-        return chain.replace(requireString(search, `${label}.search`), replacement);
+        const literal = requireString(search, `${label}.search`);
+        return (chain) => chain.replace(literal, replacement);
       }
       const searchLabel = `${label}.search`;
       requireExactKeys(search, ['source', 'flags'], searchLabel, true);
@@ -390,7 +464,7 @@ function parseTransformStep(chain: CsvTransformMethods<CsvTransformChain>, step:
       } catch (error) {
         throw new Error(`${searchLabel}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       }
-      return chain.replace(regex, replacement);
+      return (chain) => chain.replace(regex, replacement);
     }
     case 'map': {
       requireExactKeys(step, ['op', 'values', 'defaultValue'], label, true);
@@ -402,7 +476,8 @@ function parseTransformStep(chain: CsvTransformMethods<CsvTransformChain>, step:
       for (const [key, value,] of Object.entries(values)) {
         mapping.set(key, requireString(value, `${label}.values[${JSON.stringify(key)}]`));
       }
-      return chain.map(mapping, optionalString(step['defaultValue'], `${label}.defaultValue`));
+      const defaultValue = optionalString(step['defaultValue'], `${label}.defaultValue`);
+      return (chain) => chain.map(mapping, defaultValue);
     }
     case 'date': {
       requireExactKeys(step, ['op', 'format', 'defaultValue'], label, true);
@@ -410,17 +485,22 @@ function parseTransformStep(chain: CsvTransformMethods<CsvTransformChain>, step:
       if (format !== 'YYYY-MM-DD' && format !== 'DD-MM-YYYY' && format !== 'DD/MM/YYYY') {
         throw new Error(`${label}.format must be YYYY-MM-DD, DD-MM-YYYY, or DD/MM/YYYY`);
       }
-      return chain.date(format, optionalString(step['defaultValue'], `${label}.defaultValue`));
+      const defaultValue = optionalString(step['defaultValue'], `${label}.defaultValue`);
+      return (chain) => chain.date(format, defaultValue);
     }
     default:
       throw new Error(`${label}.op is an unknown transform: ${JSON.stringify(op)}`);
   }
 }
 
-function parseWhereOptions(values: CountArguments): CsvFilter | undefined {
+type FilterMode = 'count' | 'lines' | 'named';
+type FilterBuilder = (column: CsvHeaderColumn) => CsvFilter;
+
+function parseWhereOptions(values: CountArguments, mode: FilterMode): FilterBuilder | undefined {
+  const advanced = values.where === undefined ? undefined : parseWhereFilter(values.where, '--where', mode);
   const filters: CsvFilter[] = [];
-  if (values.where !== undefined) {
-    filters.push(parseWhereFilter(values.where, '--where'));
+  if (advanced !== undefined && mode !== 'named') {
+    filters.push(advanced(indexedColumn));
   }
 
   for (const { key, value } of values.whereEq) {
@@ -469,11 +549,15 @@ function parseWhereOptions(values: CountArguments): CsvFilter | undefined {
     filters.push(parseRegexExpression(expression));
   }
 
-  const first = filters[0];
-  if (first === undefined) {
-    return undefined;
+  if (advanced !== undefined && mode === 'named') {
+    return (column) => filters.length === 0 ? advanced(column) : csv.all(advanced(column), ...filters);
   }
-  return filters.length === 1 ? first : csv.all(first, ...filters.slice(1));
+  const [first, ...rest] = filters;
+  if (first !== undefined) {
+    const filter = rest.length === 0 ? first : csv.all(first, ...rest);
+    return () => filter;
+  }
+  return undefined;
 }
 
 function parseFilterColumn(key: string, option: string): number {
@@ -491,7 +575,7 @@ function parseRegexExpression({ key, value }: KeyValuePair): CsvFilter {
   return csv.column(column).hasMatch(new RegExp(source, flags));
 }
 
-function parseWhereFilter(value: unknown, label: string, depth = 0): CsvFilter {
+function parseWhereFilter(value: unknown, label: string, mode: FilterMode, depth = 0): FilterBuilder {
   if (depth > MAX_FILTER_NESTING) {
     throw new Error(`--where nesting exceeds ${MAX_FILTER_NESTING}`);
   }
@@ -500,69 +584,82 @@ function parseWhereFilter(value: unknown, label: string, depth = 0): CsvFilter {
   }
   if ('all' in value) {
     requireExactKeys(value, ['all'], label);
-    return parseWhereGroup(value['all'], `${label}.all`, csv.all, depth);
+    return parseWhereGroup(value['all'], `${label}.all`, csv.all, mode, depth);
   }
   if ('any' in value) {
     requireExactKeys(value, ['any'], label);
-    return parseWhereGroup(value['any'], `${label}.any`, csv.any, depth);
+    return parseWhereGroup(value['any'], `${label}.any`, csv.any, mode, depth);
   }
   if ('not' in value) {
     requireExactKeys(value, ['not'], label);
-    return csv.not(parseWhereFilter(value['not'], `${label}.not`, depth + 1));
+    const filter = parseWhereFilter(value['not'], `${label}.not`, mode, depth + 1);
+    return (column) => csv.not(filter(column));
   }
-  return parseWherePredicate(value, label);
+  return parseWherePredicate(value, label, mode);
 }
 
 function parseWhereGroup(
   value: unknown,
   label: string,
   combine: (first: CsvFilter, ...rest: readonly CsvFilter[]) => CsvFilter,
+  mode: FilterMode,
   depth: number,
-): CsvFilter {
+): FilterBuilder {
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error(`${label} must be a non-empty array`);
   }
-  const first = parseWhereFilter(value[0], `${label}[0]`, depth + 1);
-  const rest = value.slice(1).map((filter, index) => parseWhereFilter(filter, `${label}[${String(index + 1)}]`, depth + 1));
-  return combine(first, ...rest);
+  const first = parseWhereFilter(value[0], `${label}[0]`, mode, depth + 1);
+  const rest = value.slice(1).map((filter, index) => parseWhereFilter(filter, `${label}[${index + 1}]`, mode, depth + 1));
+  return (column) => combine(first(column), ...rest.map((filter) => filter(column)));
 }
 
-function parseWherePredicate(value: Record<string, unknown>, label: string): CsvFilter {
-  const column = value['column'];
-  if (typeof column !== 'number') {
-    throw new Error(`${label}.column must be a number`);
+function indexedColumn(selector: unknown, label = '--where.column'): CsvColumn {
+  if (typeof selector !== 'number') {
+    throw new Error(`${label} must be a number`);
   }
-  normalizeFilterColumn(column);
+  return csv.column(selector);
+}
+
+function parseWherePredicate(value: Record<string, unknown>, label: string, mode: FilterMode): FilterBuilder {
+  const selector = value['column'];
+  let select: (column: CsvHeaderColumn) => CsvColumn;
+  if (mode === 'named' && typeof selector === 'string') {
+    select = (column) => column(selector);
+  } else {
+    const column = indexedColumn(selector, `${label}.column`);
+    select = () => column;
+  }
 
   if ('equals' in value) {
     requireExactKeys(value, ['column', 'equals'], label);
-    return csv.column(column).equals(requireString(value['equals'], `${label}.equals`));
+    const operand = parseWhereOperand(value['equals'], `${label}.equals`, mode);
+    return (column) => select(column).equals(operand);
   }
   if ('in' in value) {
     requireExactKeys(value, ['column', 'in'], label);
     if (!Array.isArray(value['in']) || value['in'].length === 0) {
       throw new Error(`${label}.in must be a non-empty string array`);
     }
-    return csv.column(column).isOneOf(
-      value['in'].map((item, index) => requireString(item, `${label}.in[${String(index)}]`)),
-    );
+    const operands = value['in'].map((item, index) => parseWhereOperand(item, `${label}.in[${index}]`, mode));
+    return (column) => select(column).isOneOf(operands);
   }
   if ('notEquals' in value) {
     requireExactKeys(value, ['column', 'notEquals'], label);
-    return csv.column(column).doesNotEqual(requireString(value['notEquals'], `${label}.notEquals`));
+    const operand = parseWhereOperand(value['notEquals'], `${label}.notEquals`, mode);
+    return (column) => select(column).doesNotEqual(operand);
   }
   if ('notIn' in value) {
     requireExactKeys(value, ['column', 'notIn'], label);
     if (!Array.isArray(value['notIn']) || value['notIn'].length === 0) {
       throw new Error(`${label}.notIn must be a non-empty string array`);
     }
-    return csv.column(column).isNoneOf(
-      value['notIn'].map((item, index) => requireString(item, `${label}.notIn[${String(index)}]`)),
-    );
+    const operands = value['notIn'].map((item, index) => parseWhereOperand(item, `${label}.notIn[${index}]`, mode));
+    return (column) => select(column).isNoneOf(operands);
   }
   if ('startsWith' in value) {
     requireExactKeys(value, ['column', 'startsWith'], label);
-    return csv.column(column).startsWith(requireString(value['startsWith'], `${label}.startsWith`));
+    const operand = parseWhereOperand(value['startsWith'], `${label}.startsWith`, mode);
+    return (column) => select(column).startsWith(operand);
   }
   if ('regex' in value) {
     requireExactKeys(value, ['column', 'regex'], label);
@@ -574,9 +671,25 @@ function parseWherePredicate(value: Record<string, unknown>, label: string): Csv
     const flags = value['regex']['flags'] === undefined
       ? ''
       : requireString(value['regex']['flags'], `${label}.regex.flags`);
-    return csv.column(column).hasMatch(new RegExp(source, flags));
+    const regex = new RegExp(source, flags);
+    if (mode === 'named') {
+      validateRegex(regex);
+    }
+    return (column) => select(column).hasMatch(regex);
   }
   throw new Error(`${label} must contain equals, in, notEquals, notIn, startsWith, or regex`);
+}
+
+function parseWhereOperand(value: unknown, label: string, mode: FilterMode): CsvFieldValue {
+  if (mode !== 'count' && isObject(value) && Object.hasOwn(value, 'hex')) {
+    requireExactKeys(value, ['hex'], label);
+    const hex = requireString(value['hex'], `${label}.hex`);
+    if (hex.length % 2 !== 0 || /[^0-9a-f]/i.test(hex)) {
+      throw new Error(`${label}.hex must contain complete hexadecimal byte pairs`);
+    }
+    return Buffer.from(hex, 'hex');
+  }
+  return requireString(value, label);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

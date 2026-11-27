@@ -92,9 +92,9 @@ describe('Pollock CSV fixtures', () => {
     test(`strict mode rejects ${name}`, async () => {
       const path = `${polluted}/csv/${file}`;
       const input = readCsvFixture(path);
-      expect(() => parseRows(input, { strict: true })).toThrow(error);
-      expect(() => parseChunkedRows(input, fileOptions.chunkSize, { strict: true })).toThrow(error);
-      await rejects(csv.count(csvFixturePath(path), { ...fileOptions, strict: true }), error);
+      expect(() => parseRows(input, { delimiter: ',', strict: true })).toThrow(error);
+      expect(() => parseChunkedRows(input, fileOptions.chunkSize, { delimiter: ',', strict: true })).toThrow(error);
+      await rejects(csv.count(csvFixturePath(path), { ...fileOptions, delimiter: ',', strict: true }), error);
     });
   }
 

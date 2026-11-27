@@ -22,7 +22,7 @@ async function* splitBytes(bytes: Uint8Array): AsyncGenerator<Uint8Array, void> 
 test('skips blank records and preserves empty fields across one-byte chunks', async () => {
   const input = Buffer.from('\r\n""\n,,\r \r\n\n"one\r\n\r\ntwo"\r\n\nlast');
   const expected = [[''], ['', '', ''], [' '], ['one\r\n\r\ntwo'], ['last']];
-  const options = { skipEmptyLines: true } as const;
+  const options = { delimiter: ',', skipEmptyLines: true } as const;
   expect(await csv.parse(input, options)).toEqual(expected);
   expect(await csv.parse(Buffer.from('\n'), { skipEmptyLines: false })).toEqual([['']]);
   for (const encoding of ['utf8', 'latin1'] as const) {
@@ -50,7 +50,10 @@ test('uses nonblank records for strict schema and keeps input record positions',
   expect(await csv.count(splitBytes(input), { ...streamOptions, where: csv.column(1).equals('keep') })).toBe(1);
   await rejects(csv.count(splitBytes(input), { ...streamOptions, minDataRows: 2 }), /at least 2 data row\(s\), got 1/);
   await rejects(csv.parse(input, { ...options, expectedHeaders: ['other', 'value'] }), /header mismatch .* at record 3, field 1/);
-  await rejects(csv.parse(Buffer.from('\nid,value\n\nshort\n'), { strict: true, skipEmptyLines: true }), /mismatch at record 4, field 1/);
+  await rejects(
+    csv.parse(Buffer.from('\nid,value\n\nshort\n'), { delimiter: ',', strict: true, skipEmptyLines: true }),
+    /mismatch at record 4, field 1/,
+  );
   await rejects(csv.parse(Buffer.from('\n\r\n'), options), /missing header row/);
 });
 
