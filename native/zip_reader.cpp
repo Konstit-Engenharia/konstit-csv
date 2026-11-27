@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -112,6 +113,14 @@ struct zip_directory_entry {
   uint16_t extra_size = 0;
 };
 
+enum class zip_reader_mode : uint8_t { directory, entry };
+
+struct verified_stored_zip_range {
+  int fd;
+  uint64_t start;
+  uint64_t size;
+};
+
 } // namespace
 
 class zip_reader;
@@ -131,7 +140,8 @@ public:
 
   zip_reader(zip_source source, const uint8_t* entry_name, size_t entry_name_len, uint64_t maximum_output_size,
              uint32_t maximum_compression_ratio)
-      : maximum_output_size_(maximum_output_size), maximum_compression_ratio_(maximum_compression_ratio) {
+      : mode_(zip_reader_mode::entry), maximum_output_size_(maximum_output_size),
+        maximum_compression_ratio_(maximum_compression_ratio) {
     if (entry_name == nullptr || entry_name_len == 0) {
       fail("ZIP entry name must not be empty");
       return;
@@ -173,7 +183,8 @@ public:
   void enable_read_ahead(uint32_t chunk_size) {
     // Amortize the handoff even for consumers requesting a few bytes at a time.
     const uint32_t capacity = std::max(chunk_size, uint32_t{64 * 1024});
-    if (ahead_ || status_ != chunk_status::reading || entry_.uncompressed_size <= capacity) {
+    if (mode_ != zip_reader_mode::entry || ahead_ || status_ != chunk_status::reading ||
+        entry_.uncompressed_size <= capacity) {
       return;
     }
     // Continue reading synchronously if a spare buffer or thread is unavailable.
@@ -185,7 +196,7 @@ public:
   }
 
   uint64_t read(uint8_t* output, uint64_t output_capacity) {
-    if (status() != chunk_status::reading) {
+    if (mode_ != zip_reader_mode::entry || status() != chunk_status::reading) {
       return 0;
     }
     if (output == nullptr || output_capacity == 0) {
@@ -204,18 +215,17 @@ public:
   std::string_view entry_name() const { return entry_name_; }
 
   bool verify_stored_archive() {
-    if (entry_.method != stored_method || entry_name_.empty() || ahead_) {
+    if (mode_ != zip_reader_mode::entry || entry_.method != stored_method || ahead_) {
       return false;
     }
-    // Check the enclosing member's CRC before any inner bytes can be returned to the caller.
     while (status_ == chunk_status::reading) {
       read_stored(input_buffer_.data(), static_cast<uint32_t>(input_buffer_.size()));
     }
-    return status_ == chunk_status::done;
+    return verified_stored_range_.has_value();
   }
 
   std::string_view next_directory_name() {
-    if (status_ != chunk_status::reading) {
+    if (mode_ != zip_reader_mode::directory || status_ != chunk_status::reading) {
       return {};
     }
     while (directory_.entries_remaining != 0) {
@@ -243,18 +253,16 @@ private:
       return open_file(source.path);
     }
     const zip_reader& parent = *source.parent;
-    if (parent.ahead_ || parent.status_ != chunk_status::done || parent.entry_.method != stored_method ||
-        parent.entry_name_.empty()) {
+    if (parent.ahead_ || !parent.verified_stored_range_) {
       return fail("nested ZIP requires a verified stored entry");
     }
-    const int parent_fd = parent.file_ == nullptr ? parent.nested_fd_ : ::fileno(parent.file_);
-    nested_fd_ = ::fcntl(parent_fd, F_DUPFD_CLOEXEC, 0);
+    const auto& range = *parent.verified_stored_range_;
+    nested_fd_ = ::fcntl(range.fd, F_DUPFD_CLOEXEC, 0);
     if (nested_fd_ == -1) {
       return fail("failed to open nested ZIP file range");
     }
-    // open_entry bounds the stored member's payload within the parent's range.
-    file_start_ = parent.file_start_ + parent.data_offset_;
-    file_size_ = parent.entry_.uncompressed_size;
+    file_start_ = range.start;
+    file_size_ = range.size;
     return true;
   }
 
@@ -745,6 +753,11 @@ private:
       fail("ZIP entry CRC32 check failed");
       return;
     }
+    if (entry_.method == stored_method) {
+      // open_entry bounds the stored payload within the enclosing archive.
+      const int fd = file_ == nullptr ? nested_fd_ : ::fileno(file_);
+      verified_stored_range_ = verified_stored_zip_range{fd, file_start_ + data_offset_, output_size_};
+    }
     close_inflate();
     status_ = chunk_status::done;
   }
@@ -758,12 +771,14 @@ private:
 
   bool fail(const char* message) {
     if (status_ != chunk_status::error) {
+      verified_stored_range_.reset();
       error_ = message;
       status_ = chunk_status::error;
     }
     return false;
   }
 
+  const zip_reader_mode mode_ = zip_reader_mode::directory;
   std::unique_ptr<chunk_read_ahead> ahead_;
   std::FILE* file_ = nullptr;
   int nested_fd_ = -1;
@@ -772,6 +787,7 @@ private:
   zip_entry_metadata entry_;
   zip_directory directory_;
   zip_directory_entry directory_entry_;
+  std::optional<verified_stored_zip_range> verified_stored_range_;
   chunk_status status_ = chunk_status::reading;
   uint64_t file_start_ = 0;
   uint64_t file_size_ = 0;

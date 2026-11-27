@@ -6,6 +6,7 @@ import {
   spyOn,
   test,
 } from 'bun:test';
+import * as fsPromises from 'node:fs/promises';
 import {
   mkdtemp,
   open,
@@ -22,7 +23,11 @@ import {
   parseCsvFile,
   parseCsvFileProjected,
 } from '../src/index.ts';
-import { native } from '../src/native.ts';
+import {
+  native,
+  requirePtr,
+} from '../src/native.ts';
+import { openNestedZip } from '../src/zip-entry.ts';
 import {
   csvFixturePath,
   readCsvFixture,
@@ -509,15 +514,67 @@ describe('compressed CSV file streams', () => {
     expect(openNestedDirectory).toHaveBeenCalledTimes(4);
   });
 
-  test('requires a valid CRC and complete contents before opening a stored inner ZIP', async () => {
+  test.each(
+    [
+      [0, 'CRC', 'ZIP entry CRC32 check failed'],
+      [0, 'size', 'stored ZIP entry sizes do not match'],
+      [8, 'CRC', 'ZIP entry CRC32 check failed'],
+      [8, 'size', 'ZIP entry decompressed size does not match the central directory'],
+    ] as const,
+  )('rejects an outer ZIP entry with method %i and invalid %s before reading inner rows', async (method, invalid, message) => {
+    const path = join(temporaryDirectory, `bad-nested-${method}-${invalid}.zip`);
+    const inner = createZip([
+      { name: 'rows.csv', data: source, method: 0 },
+      { name: 'padding.bin', data: Buffer.alloc(96 * 1024), method: 0 },
+    ]);
+    const metadata = invalid === 'CRC'
+      ? { crc32: (Bun.hash.crc32(inner) ^ 1) >>> 0 }
+      : { uncompressedSize: inner.byteLength + 1 };
+    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method, ...metadata }]));
+
+    using openEntry = spyOn(native.symbols, 'csv_zip_reader_create');
+    using openDirectory = spyOn(native.symbols, 'csv_zip_directory_open');
+    using openNestedEntry = spyOn(native.symbols, 'csv_zip_reader_create_nested');
+    using openNestedDirectory = spyOn(native.symbols, 'csv_zip_directory_open_nested');
+    const options = {
+      compression: { format: 'zip', entry: 'inner.zip!/rows.csv' },
+      chunkSize: 1,
+      delimiter: ';',
+      encoding: 'utf8',
+      limit: 1,
+    } as const;
+    expect((await rejectedError(csv.rows(path, options).next())).message).toBe(
+      `Cannot open nested ZIP "inner.zip": native ZIP reader failed: ${message}`,
+    );
+    expect(openEntry.mock.calls.map(([archive,]) => archive)).toEqual([Buffer.from(`${path}\0`)]);
+    expect(openDirectory.mock.calls.map(([archive,]) => archive)).toEqual([Buffer.from(`${path}\0`)]);
+    expect(openNestedEntry).not.toHaveBeenCalled();
+    expect(openNestedDirectory).not.toHaveBeenCalled();
+  });
+
+  test('directory iteration cannot authorize an unvalidated stored range', async () => {
+    const path = join(temporaryDirectory, 'unverified-stored-range.zip');
+    const inner = createZip([{ name: 'rows.csv', data: source, method: 0 }]);
+    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 0, crc32: (Bun.hash.crc32(inner) ^ 1) >>> 0 }]));
+
+    const symbols = native.symbols;
+    const entry = Buffer.from('inner.zip');
+    using handles = new DisposableStack();
+    const parent = handles.adopt(
+      requirePtr(symbols.csv_zip_reader_create(Buffer.from(`${path}\0`), entry, entry, 1024n * 1024n, 1000)),
+      symbols.csv_zip_reader_destroy,
+    );
+    expect(symbols.csv_zip_directory_next(parent, new Uint32Array(1))).toBeNull();
+    const child = handles.adopt(requirePtr(symbols.csv_zip_directory_open_nested(parent)), symbols.csv_zip_reader_destroy);
+    expect(symbols.csv_zip_reader_last_error(child)?.toString()).toBe('nested ZIP requires a verified stored entry');
+    expect(symbols.csv_zip_reader_verify_stored_archive(parent)).toBe(false);
+    expect(symbols.csv_zip_reader_last_error(parent)?.toString()).toBe('ZIP entry CRC32 check failed');
+  });
+
+  test('rejects an incomplete inner ZIP after validating the stored entry', async () => {
     const path = join(temporaryDirectory, 'invalid-stored-inner.zip');
     const inner = createZip([{ name: 'rows.csv', data: source, method: 0 }]);
     const options = { compression: { format: 'zip', entry: 'inner.zip!/rows.csv' }, delimiter: ';', limit: 1 } as const;
-    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 0, crc32: (Bun.hash.crc32(inner) ^ 1) >>> 0 }]));
-    expect((await rejectedError(csv.count(path, options))).message).toContain(
-      'Cannot open nested ZIP "inner.zip": native ZIP reader failed: ZIP entry CRC32 check failed',
-    );
-
     await Bun.write(path, createZip([{ name: 'inner.zip', data: inner.subarray(0, -1), method: 0 }]));
     expect((await rejectedError(csv.count(path, options))).message).toContain('ZIP end-of-central-directory record was not found');
   });
@@ -543,6 +600,23 @@ describe('compressed CSV file streams', () => {
       await chunks.return?.();
     }
     expect(await Bun.file(staged).exists()).toBe(false);
+  });
+
+  test('discards failed ZIP staging before returning to the caller', async () => {
+    const path = join(temporaryDirectory, 'nested-staging-failure.zip');
+    const inner = createZip([{ name: 'rows.csv', data: source, method: 0 }]);
+    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 8, crc32: (Bun.hash.crc32(inner) ^ 1) >>> 0 }]));
+    using makeTemporary = spyOn(fsPromises, 'mkdtemp');
+    await using resources = new AsyncDisposableStack();
+    const error = await rejectedError(openNestedZip(path, { format: 'zip', entry: 'inner.zip' }, resources));
+    expect(error.message).toContain('ZIP entry CRC32 check failed');
+
+    const staged = makeTemporary.mock.results[0];
+    if (staged?.type !== 'return') {
+      throw new Error('Expected ZIP staging to create a directory');
+    }
+    const directory = await staged.value;
+    expect(await rejectedError(fsPromises.stat(directory))).toMatchObject({ code: 'ENOENT' });
   });
 
   test('ZIP counts replay the format probe and keep quoted records intact across buffers', async () => {

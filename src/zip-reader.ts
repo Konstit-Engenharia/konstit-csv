@@ -8,7 +8,20 @@ import {
 import type { CsvZipCompression } from './types.js';
 
 type ZipReaderPointer = Pointer | bigint;
-export type ZipSource = string | NativeZipReader;
+const verifiedStoredZipHandle = Symbol('verified stored ZIP handle');
+
+interface VerifiedStoredZip {
+  readonly kind: 'stored';
+  readonly [verifiedStoredZipHandle]: () => ZipReaderPointer;
+}
+
+interface VerifiedStagedZip {
+  readonly kind: 'staged';
+  readonly path: string;
+}
+
+export type VerifiedNestedZip = VerifiedStoredZip | VerifiedStagedZip;
+export type ZipSource = string | VerifiedNestedZip;
 
 const DEFAULT_MAXIMUM_DECOMPRESSED_BYTES = 64 * 1024 * 1024 * 1024;
 const DEFAULT_MAXIMUM_COMPRESSION_RATIO = 1_000;
@@ -38,10 +51,16 @@ export class NativeZipReader {
       options.maxCompressionRatio ?? DEFAULT_MAXIMUM_COMPRESSION_RATIO,
       'ZIP maximum compression ratio',
     );
-    const handle = typeof source === 'string'
-      ? native.symbols.csv_zip_reader_create(zipPathBytes(source), entry, entry, BigInt(maximumOutputSize), maximumCompressionRatio)
-      : native.symbols.csv_zip_reader_create_nested(
-        source.#requireHandle(),
+    const handle = typeof source !== 'string' && source.kind === 'stored'
+      ? native.symbols.csv_zip_reader_create_nested(
+        source[verifiedStoredZipHandle](),
+        entry,
+        entry,
+        BigInt(maximumOutputSize),
+        maximumCompressionRatio,
+      )
+      : native.symbols.csv_zip_reader_create(
+        zipPathBytes(typeof source === 'string' ? source : source.path),
         entry,
         entry,
         BigInt(maximumOutputSize),
@@ -70,17 +89,23 @@ export class NativeZipReader {
     return Buffer.from(toArrayBuffer(requirePtr(name), 0, length[0])).toString('utf8');
   }
 
-  /** Return false for a deflated entry and throw if a stored entry fails validation. */
-  verifyStoredArchive(): boolean {
+  /** Return a nested source after validating a stored entry. Deflated entries need staging. */
+  verifyStoredArchive(): VerifiedStoredZip | undefined {
     const verified = native.symbols.csv_zip_reader_verify_stored_archive(this.#requireHandle());
     if (this.status === ZIP_READER_ERROR) {
       throw new Error(`native ZIP reader failed: ${this.lastError()}`);
     }
-    return verified;
+    return verified ? { kind: 'stored', [verifiedStoredZipHandle]: () => this.#requireHandle() } : undefined;
   }
 
-  openNestedDirectory(): ZipReaderPointer | null {
-    return native.symbols.csv_zip_directory_open_nested(this.#requireHandle());
+  assertEntryVerified(): void {
+    const status = this.status;
+    if (status === ZIP_READER_ERROR) {
+      throw new Error(`native ZIP reader failed: ${this.lastError()}`);
+    }
+    if (status !== ZIP_READER_DONE) {
+      throw new Error('ZIP entry verification is incomplete');
+    }
   }
 
   enableReadAhead(chunkSize: number): void {
@@ -153,7 +178,9 @@ export class NativeZipReader {
 
 /** Read the names recorded in the central directory without opening an entry. */
 export function readZipDirectory(source: ZipSource): string[] {
-  const handle = typeof source === 'string' ? native.symbols.csv_zip_directory_open(zipPathBytes(source)) : source.openNestedDirectory();
+  const handle = typeof source !== 'string' && source.kind === 'stored'
+    ? native.symbols.csv_zip_directory_open_nested(source[verifiedStoredZipHandle]())
+    : native.symbols.csv_zip_directory_open(zipPathBytes(typeof source === 'string' ? source : source.path));
   if (handle === null) {
     throw new Error('failed to open native ZIP directory');
   }

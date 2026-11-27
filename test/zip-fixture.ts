@@ -7,6 +7,7 @@ interface TestZipEntry {
   flags?: number;
   method: 0 | 8 | 99;
   name: string;
+  uncompressedSize?: number;
 }
 
 export function createZip(entries: readonly TestZipEntry[]): Uint8Array {
@@ -18,6 +19,7 @@ export function createZip(entries: readonly TestZipEntry[]): Uint8Array {
     const name = Buffer.from(entry.name);
     const data = Buffer.from(entry.data);
     const compressed = entry.method === 8 ? deflateRawSync(data) : data;
+    const uncompressedSize = entry.uncompressedSize ?? data.byteLength;
     const checksum = entry.crc32 ?? Bun.hash.crc32(data);
     const flags = (entry.flags ?? 0) | (entry.dataDescriptor === true ? 1 << 3 : 0);
     const localHeader = Buffer.alloc(30);
@@ -28,7 +30,7 @@ export function createZip(entries: readonly TestZipEntry[]): Uint8Array {
     if (entry.dataDescriptor !== true) {
       localHeader.writeUInt32LE(checksum, 14);
       localHeader.writeUInt32LE(compressed.byteLength, 18);
-      localHeader.writeUInt32LE(data.byteLength, 22);
+      localHeader.writeUInt32LE(uncompressedSize, 22);
     }
     localHeader.writeUInt16LE(name.byteLength, 26);
 
@@ -37,7 +39,7 @@ export function createZip(entries: readonly TestZipEntry[]): Uint8Array {
       dataDescriptor.writeUInt32LE(0x08074b50, 0);
       dataDescriptor.writeUInt32LE(checksum, 4);
       dataDescriptor.writeUInt32LE(compressed.byteLength, 8);
-      dataDescriptor.writeUInt32LE(data.byteLength, 12);
+      dataDescriptor.writeUInt32LE(uncompressedSize, 12);
     }
     localParts.push(localHeader, name, compressed, dataDescriptor);
 
@@ -49,7 +51,7 @@ export function createZip(entries: readonly TestZipEntry[]): Uint8Array {
     centralHeader.writeUInt16LE(entry.method, 10);
     centralHeader.writeUInt32LE(checksum, 16);
     centralHeader.writeUInt32LE(compressed.byteLength, 20);
-    centralHeader.writeUInt32LE(data.byteLength, 24);
+    centralHeader.writeUInt32LE(uncompressedSize, 24);
     centralHeader.writeUInt16LE(name.byteLength, 28);
     centralHeader.writeUInt32LE(localOffset, 42);
     centralParts.push(centralHeader, name);

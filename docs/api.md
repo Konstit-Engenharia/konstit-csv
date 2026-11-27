@@ -292,8 +292,9 @@ Ignored metadata includes files inside `__MACOSX/` or `.AppleDouble/` directorie
 with `._`, and `.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `ehthumbs_vista.db`, and `desktop.ini` (case-insensitive).
 Explicit entry names can select these files. Automatic selection fails when zero or multiple data files remain.
 ZIP input requires a regular file because the native reader seeks through the archive's central directory. Nested ZIPs
-can be opened up to 32 levels deep. The reader checks a stored inner archive's CRC and opens it directly from its byte
-range in the outer file. Deflated inner archives use temporary files. The selected CSV member is streamed.
+can be opened up to 32 levels deep. The reader validates the enclosing entry's size and CRC before opening the inner
+archive. Stored inner archives open directly from their verified byte ranges. Deflated inner archives are staged in
+temporary files. The selected CSV member is streamed.
 Encrypted entries and methods other than stored and DEFLATE are rejected. Output from each opened entry, including a nested archive, is limited
 by default to 64 GiB and a declared compression ratio of 1000; use `maxDecompressedBytes` and `maxCompressionRatio`
 to apply stricter limits or to permit a larger trusted entry.

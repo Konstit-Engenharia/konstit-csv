@@ -11,6 +11,7 @@ import type { CsvZipCompression } from './types.js';
 import {
   NativeZipReader,
   readZipDirectory,
+  type VerifiedNestedZip,
   type ZipSource,
 } from './zip-reader.js';
 
@@ -104,7 +105,7 @@ async function withNestedZip<T>(
   options: CsvZipCompression,
   depth: number,
   resources: AsyncDisposableStack,
-  read: (innerSource: ZipSource) => Promise<T>,
+  read: (innerSource: VerifiedNestedZip) => Promise<T>,
 ): Promise<T> {
   if (depth >= MAX_NESTED_ZIP_DEPTH) {
     throw new Error(`ZIP nesting exceeds ${MAX_NESTED_ZIP_DEPTH} levels`);
@@ -249,16 +250,26 @@ function nestedArchiveInPath(
   return implicit === undefined ? undefined : { path: implicit, separator: '/' };
 }
 
-export async function openNestedZip(source: ZipSource, options: CsvZipCompression, resources: AsyncDisposableStack): Promise<ZipSource> {
-  const reader = resources.use(new NativeZipReader(source, options));
-  if (reader.verifyStoredArchive()) {
-    return reader;
+export async function openNestedZip(
+  source: ZipSource,
+  options: CsvZipCompression,
+  resources: AsyncDisposableStack,
+): Promise<VerifiedNestedZip> {
+  using entry = new DisposableStack();
+  const reader = entry.use(new NativeZipReader(source, options));
+  const stored = reader.verifyStoredArchive();
+  if (stored !== undefined) {
+    resources.use(entry.move());
+    return stored;
   }
-  using deflated = reader;
-  const directory = resources.adopt(await mkdtemp(join(tmpdir(), 'csv-nested-zip-')), (name) => rm(name, { recursive: true, force: true }));
+
+  await using staging = new AsyncDisposableStack();
+  const directory = staging.adopt(await mkdtemp(join(tmpdir(), 'csv-nested-zip-')), (name) => rm(name, { recursive: true, force: true }));
   const temporaryPath = join(directory, 'entry.zip');
-  await pipeline(deflated.chunks(ZIP_COPY_CHUNK_SIZE), createWriteStream(temporaryPath, { flags: 'wx' }));
-  return temporaryPath;
+  await pipeline(reader.chunks(ZIP_COPY_CHUNK_SIZE), createWriteStream(temporaryPath, { flags: 'wx' }));
+  reader.assertEntryVerified();
+  resources.use(staging.move());
+  return { kind: 'staged', path: temporaryPath };
 }
 
 export function isZipMember(path: string): boolean {
