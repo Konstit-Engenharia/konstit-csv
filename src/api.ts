@@ -5,7 +5,6 @@ import {
   type NativeCsvRawRecordBatch,
 } from './batches.js';
 import {
-  closeCsvFileIterator,
   type CsvFileInput,
   type CsvFileProbe,
   detectBufferDelimiter,
@@ -314,10 +313,10 @@ async function prepareInputWithReadHeader(
 ): Promise<{ readonly input: CsvFileInput; readonly names: CsvRow; readonly skipRows: number; }> {
   validateRowSelection(options);
   const input = resources.use(await prepareCsvFileInput(path, options, mode));
-  const source = input.chunks()[Symbol.asyncIterator]();
-  resources.defer(() => closeCsvFileIterator(source));
-  const { names, record, chunks } = await readCsvHeader(source, toParserOptions(options, input.parserEncoding, input.delimiter));
-  return { input: { ...input, chunks: () => chunks }, names, skipRows: Math.max(record, options.skipRows ?? 0) };
+  const { names, record } = await input.readPrefix((next) =>
+    readCsvHeader(next, toParserOptions(options, input.parserEncoding, input.delimiter))
+  );
+  return { input, names, skipRows: Math.max(record, options.skipRows ?? 0) };
 }
 
 async function* iterateRowsWithReadHeader(

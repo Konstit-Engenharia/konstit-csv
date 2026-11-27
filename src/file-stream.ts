@@ -114,7 +114,7 @@ export async function prepareCsvFileInput(
   suppliedOptions: Pick<CsvFileOptions, 'chunkSize' | 'compression' | 'delimiter' | 'encoding'> & ProbeDialect,
   readMode: FileReadMode = 'parse',
   probeFormat: CsvFileProbe = probeCsvFileFormat,
-): Promise<CsvFileInput> {
+): Promise<PreparedCsvFileInput> {
   const options = snapshotCsvOptions(suppliedOptions);
   validateCsvDialect(options);
   const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
@@ -141,21 +141,7 @@ export async function prepareCsvFileInput(
   };
   if (!autoEncoding && configuredDelimiter !== 'auto') {
     delimiterByte(configuredDelimiter, parserEncoding);
-    let opened = false;
-    return {
-      delimiter: configuredDelimiter,
-      parserEncoding,
-      chunks() {
-        if (opened) {
-          throw new Error('CSV file input can only be read once');
-        }
-        opened = true;
-        return source();
-      },
-      [Symbol.asyncDispose](): Promise<void> {
-        return Promise.resolve();
-      },
-    };
+    return new PreparedCsvFileInput(configuredDelimiter, parserEncoding, () => source()[Symbol.asyncIterator]());
   }
 
   const iterator = source()[Symbol.asyncIterator]();
@@ -211,25 +197,141 @@ export async function prepareCsvFileInput(
         }
       }
     }
-    let opened = false;
-    return {
-      delimiter,
-      parserEncoding: typeof replayEncoding === 'string' ? replayEncoding : 'utf8',
-      chunks() {
-        if (opened) {
-          throw new Error('CSV file input can only be read once');
-        }
-        opened = true;
-        const replay = replayCsvFileChunks(bufferedChunks, iterator);
-        return typeof replayEncoding === 'string' ? replay : transcodeCsvChunks(replay, replayEncoding);
-      },
-      [Symbol.asyncDispose](): Promise<void> {
-        return closeCsvFileIterator(iterator);
-      },
-    };
+    const replay = replayCsvFileChunks(bufferedChunks, iterator);
+    return typeof replayEncoding === 'string'
+      ? new PreparedCsvFileInput(delimiter, replayEncoding, replay, iterator)
+      : new PreparedCsvFileInput(delimiter, 'utf8', transcodeCsvChunks(replay, replayEncoding), iterator);
   } catch (error) {
     await closeCsvFileIterator(iterator);
     throw error;
+  }
+}
+
+type CsvChunkIterator = AsyncIterator<Uint8Array, void>;
+type CsvChunkResult = IteratorResult<Uint8Array, void>;
+
+interface ActiveCsvFileInput {
+  phase: 'ready' | 'reading-prefix' | 'reading';
+  source: CsvChunkIterator | (() => CsvChunkIterator);
+  probedSource: CsvChunkIterator | undefined;
+  replay: Iterator<Uint8Array, void> | undefined;
+}
+
+class PreparedCsvFileInput implements CsvFileInput {
+  #state: ActiveCsvFileInput | { phase: 'closed'; closing: Promise<void>; };
+
+  constructor(
+    readonly delimiter: CsvDelimiter,
+    readonly parserEncoding: 'utf8' | 'latin1',
+    source: ActiveCsvFileInput['source'],
+    probedSource?: CsvChunkIterator,
+  ) {
+    this.#state = { phase: 'ready', source, probedSource, replay: undefined };
+  }
+
+  /** Inspect an input prefix and put back the bytes that the data parser needs to see. */
+  async readPrefix<T>(
+    inspect: (next: () => Promise<CsvChunkResult>) => Promise<{ value: T; replay: Iterator<Uint8Array, void>; }>,
+  ): Promise<T> {
+    const state = this.#ready();
+    if (state.replay !== undefined) {
+      throw new Error('CSV input prefix has already been read');
+    }
+    state.phase = 'reading-prefix';
+    try {
+      const { value, replay } = await inspect(() => this.#nextChunk());
+      if (this.#state.phase === 'closed') {
+        throw new Error('CSV file input is closed');
+      }
+      state.replay = replay;
+      state.phase = 'ready';
+      return value;
+    } catch (error) {
+      await this[Symbol.asyncDispose]();
+      throw error;
+    }
+  }
+
+  chunks(): AsyncIterableIterator<Uint8Array, void> {
+    this.#ready().phase = 'reading';
+    return {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      next: async () => {
+        try {
+          const result = await this.#nextChunk();
+          if (result.done !== true && this.#state.phase !== 'closed') {
+            return result;
+          }
+        } catch (error) {
+          await this[Symbol.asyncDispose]();
+          throw error;
+        }
+        await this[Symbol.asyncDispose]();
+        return { done: true, value: undefined };
+      },
+      return: async () => {
+        await this.#close();
+        return { done: true, value: undefined };
+      },
+    };
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    try {
+      await this.#close();
+    } catch {
+      // Iteration reports read and close failures. Disposal can run while unwinding another error.
+    }
+  }
+
+  #ready(): ActiveCsvFileInput {
+    const state = this.#state;
+    if (state.phase !== 'ready') {
+      throw new Error('CSV file input can only be read once');
+    }
+    return state;
+  }
+
+  #nextChunk(): Promise<CsvChunkResult> {
+    const state = this.#state;
+    if (state.phase === 'closed') {
+      return Promise.resolve({ done: true, value: undefined });
+    }
+    if (state.replay !== undefined) {
+      const result = state.replay.next();
+      if (result.done !== true) {
+        return Promise.resolve(result);
+      }
+      state.replay = undefined;
+    }
+    if (typeof state.source === 'function') {
+      state.source = state.source();
+    }
+    return state.source.next();
+  }
+
+  #close(): Promise<void> {
+    if (this.#state.phase === 'closed') {
+      return this.#state.closing;
+    }
+    const { source, probedSource } = this.#state;
+    // Publish the closed state before invoking any iterator callbacks.
+    const closing = Promise.resolve().then(async () => {
+      try {
+        if (typeof source !== 'function') {
+          await source.return?.();
+        }
+      } finally {
+        // Returning an unstarted replay cannot close the iterator already used for probing.
+        if (probedSource !== undefined) {
+          await closeCsvFileIterator(probedSource);
+        }
+      }
+    });
+    this.#state = { phase: 'closed', closing };
+    return closing;
   }
 }
 
@@ -413,21 +515,19 @@ export function rejectCompressedSharding(
   }
 }
 
-export async function* replayCsvFileChunks<T extends Uint8Array>(
-  bufferedChunks: Iterable<T>,
+/** Replay a prefix and continue reading from an iterator owned by the caller. */
+async function* replayCsvFileChunks<T extends Uint8Array>(
+  bufferedChunks: T[],
   iterator: AsyncIterator<T>,
 ): AsyncGenerator<T, void> {
-  try {
-    yield* bufferedChunks;
-    while (true) {
-      const result = await iterator.next();
-      if (result.done === true) {
-        return;
-      }
-      yield result.value;
+  yield* bufferedChunks;
+  bufferedChunks.length = 0;
+  while (true) {
+    const result = await iterator.next();
+    if (result.done === true) {
+      return;
     }
-  } finally {
-    await closeCsvFileIterator(iterator);
+    yield result.value;
   }
 }
 
@@ -481,7 +581,7 @@ async function* stripUtf8StreamBom(chunks: AsyncIterable<Uint8Array>): AsyncGene
   }
 }
 
-export async function closeCsvFileIterator(iterator: AsyncIterator<Uint8Array>): Promise<void> {
+async function closeCsvFileIterator(iterator: AsyncIterator<Uint8Array>): Promise<void> {
   try {
     await iterator.return?.();
   } catch {

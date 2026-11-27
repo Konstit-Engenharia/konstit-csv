@@ -66,6 +66,138 @@ test('file input with an explicit format can only be opened once', async () => {
   expect(() => input.chunks()).toThrow('can only be read once');
 });
 
+const inputOptions = { compression: 'none', delimiter: ',' } as const;
+const completeProbe = Buffer.alloc(FILE_PROBE_SIZE, 'a,b\n');
+
+function trackedByteSource(chunks: Iterable<Uint8Array>, closeError?: Error) {
+  const calls = { opened: 0, pulled: 0, closed: 0 };
+  const source = {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array, void> {
+      ++calls.opened;
+      const iterator = chunks[Symbol.iterator]();
+      return {
+        next() {
+          ++calls.pulled;
+          return Promise.resolve(iterator.next());
+        },
+        return() {
+          ++calls.closed;
+          iterator.return?.();
+          return closeError === undefined ? Promise.resolve({ done: true, value: undefined }) : Promise.reject(closeError);
+        },
+      };
+    },
+  };
+  return { source, calls };
+}
+
+test.each(['utf8', 'auto'] as const)('disposing %s input before claiming chunks prevents reads', async (encoding) => {
+  const { source, calls } = trackedByteSource([completeProbe]);
+  await using input = await prepareCsvFileInput(source, { ...inputOptions, encoding });
+  await input[Symbol.asyncDispose]();
+  await input[Symbol.asyncDispose]();
+  expect(() => input.chunks()).toThrow();
+  const probed = Number(encoding === 'auto');
+  expect(calls).toEqual({ opened: probed, pulled: probed, closed: probed });
+});
+
+test.each(['utf8', 'auto'] as const)('disposing claimed %s input before its first pull ends the iterator', async (encoding) => {
+  const { source, calls } = trackedByteSource([completeProbe]);
+  await using input = await prepareCsvFileInput(source, { ...inputOptions, encoding });
+  const iterator = input.chunks()[Symbol.asyncIterator]();
+  await input[Symbol.asyncDispose]();
+  expect((await iterator.next()).done).toBe(true);
+  const probed = Number(encoding === 'auto');
+  expect(calls).toEqual({ opened: probed, pulled: probed, closed: probed });
+});
+
+test('return before the first consumer pull releases a probed source', async () => {
+  const { source, calls } = trackedByteSource([completeProbe, Buffer.from('c,d\n')]);
+  await using input = await prepareCsvFileInput(source, inputOptions);
+  const iterator = input.chunks()[Symbol.asyncIterator]();
+  await iterator.return?.();
+  expect(calls).toEqual({ opened: 1, pulled: 1, closed: 1 });
+  expect((await iterator.next()).done).toBe(true);
+});
+
+test.each(['return', 'dispose'] as const)('early %s closes the source while replay is suspended', async (action) => {
+  const first = completeProbe.subarray(0, FILE_PROBE_SIZE / 2);
+  const second = completeProbe.subarray(first.length);
+  const { source, calls } = trackedByteSource([first, second, Buffer.from('c,d\n')]);
+  await using input = await prepareCsvFileInput(source, inputOptions);
+  const iterator = input.chunks()[Symbol.asyncIterator]();
+  expect((await iterator.next()).value).toEqual(first);
+  if (action === 'return') {
+    await iterator.return?.();
+  } else {
+    await input[Symbol.asyncDispose]();
+  }
+  expect((await iterator.next()).done).toBe(true);
+  await input[Symbol.asyncDispose]();
+  expect(calls).toEqual({ opened: 1, pulled: 2, closed: 1 });
+});
+
+test('disposal and early return share cleanup while a pull is pending', async () => {
+  const pulling = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<Uint8Array>();
+  let closed = 0;
+  async function* source(): AsyncGenerator<Uint8Array, void> {
+    try {
+      pulling.resolve();
+      yield await pending.promise;
+    } finally {
+      ++closed;
+    }
+  }
+  await using input = await prepareCsvFileInput(source(), { ...inputOptions, encoding: 'utf8' });
+  const iterator = input.chunks();
+  const next = iterator.next();
+  await pulling.promise;
+  const disposal = input[Symbol.asyncDispose]();
+  const returned = iterator.return?.();
+  pending.resolve(Buffer.from('a,b\n'));
+  expect((await next).done).toBe(true);
+  await disposal;
+  await returned;
+  expect(closed).toBe(1);
+});
+
+test.each(['rows', 'count'] as const)('a rejected %s header closes the live source and reports the header error', async (operation) => {
+  const { source, calls } = trackedByteSource([completeProbe, Buffer.from('c,d\n')], new Error('cancel failed'));
+  const options = { ...inputOptions, headers: true, strict: true, expectedHeaders: ['id', 'name'] } as const;
+  const result = operation === 'rows' ? csv.rows(source, options).next() : csv.count(source, options);
+  await assert.rejects(result, /header mismatch at column 0/);
+  expect(calls).toEqual({ opened: 1, pulled: 1, closed: 1 });
+});
+
+test('format and header replay survive a reused source buffer through EOF', async () => {
+  const payload = Buffer.from(`\uFEFF\r\n"id","display\nname"\r\n1,Ada\r\n${'2,Béa\r\n'.repeat(10_000)}3,Cleo`);
+  function* borrowedChunks(): Generator<Uint8Array, void> {
+    const buffer = Buffer.alloc(4096);
+    let offset = 0;
+    while (offset < payload.length) {
+      const length = payload.copy(buffer, 0, offset, offset + (offset < 20 ? 2 : buffer.length));
+      yield buffer.subarray(0, length);
+      offset += length;
+    }
+  }
+  const { source, calls } = trackedByteSource(borrowedChunks());
+  const rows = (await Array.fromAsync(csv.rows(source, {
+    ...inputOptions,
+    headers: true,
+    skipEmptyLines: true,
+    strict: true,
+    expectedHeaders: ['id', 'display\nname'],
+    columns: ['display\nname', 'id'],
+  }))).flat();
+  expect(rows).toHaveLength(10_002);
+  expect(rows[0]).toEqual(['Ada', '1']);
+  expect(rows.slice(1, -1).every(([name, id,]) => name === 'Béa' && id === '2')).toBe(true);
+  expect(rows.at(-1)).toEqual(['Cleo', '3']);
+  expect(calls.opened).toBe(1);
+  expect(calls.closed).toBe(1);
+});
+
 test('rows and batches read a small plain file with either compression setting', async () => {
   const path = join(directory, 'small.csv');
   const source = '\uFEFFid;name\r\n1;"Ana; Maria"\r\n2;Belém';
@@ -159,6 +291,7 @@ test('empty input chunks do not end the probe and a cancellation error does not 
     }),
     /invalid sample/,
   );
+  expect(cancel).toHaveBeenCalledTimes(1);
 });
 
 test('the UTF-8 probe reads past its limit only for a possibly incomplete sequence', async () => {

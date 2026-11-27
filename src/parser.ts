@@ -6,7 +6,6 @@ import {
   type CsvFileInput,
   detectBufferDelimiter,
   FILE_PROBE_SIZE,
-  replayCsvFileChunks,
 } from './file-stream.js';
 import {
   EMPTY_BUFFER,
@@ -53,9 +52,9 @@ export const nativeCsvParserFinalizer = new FinalizationRegistry<NativePointer>(
 
 /** Read the header with the same dialect and limits used for data records. */
 export async function readCsvHeader(
-  iterator: AsyncIterator<Uint8Array>,
+  nextChunk: () => Promise<IteratorResult<Uint8Array, void>>,
   options: CsvParserOptions,
-): Promise<{ readonly names: CsvRow; readonly record: number; readonly chunks: AsyncIterable<Uint8Array>; }> {
+): Promise<{ readonly value: { readonly names: CsvRow; readonly record: number; }; readonly replay: Generator<Uint8Array, void>; }> {
   using parser = createPreparedParser({
     ...options,
     columns: undefined,
@@ -69,7 +68,7 @@ export async function readCsvHeader(
   let names: CsvRow | undefined;
 
   while (names === undefined) {
-    const next = await iterator.next();
+    const next = await nextChunk();
     if (next.done === true) {
       [names,] = parser.end();
       if (names === undefined) {
@@ -117,7 +116,7 @@ export async function readCsvHeader(
     pending.length = 0;
   }
 
-  return { names, record: parser[physicalRows](), chunks: replayCsvFileChunks(prefix(), iterator) };
+  return { value: { names, record: parser[physicalRows]() }, replay: prefix() };
 }
 
 export async function* parseFileChunks<TBatch extends NativeCsvBatch | NativeCsvRawRecordBatch>(
