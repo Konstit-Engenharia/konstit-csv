@@ -110,6 +110,15 @@ struct csv_batch {
     field_offsets.reserve(rows_hint * static_cast<size_t>(fixed_columns) + 1);
     row_offsets.reserve(rows_hint + 1);
   }
+
+  // In a field batch, the last row offset is the boundary of published rows.
+  size_t committed_field_count() const { return row_offsets.back(); }
+
+  void truncate_pending_fields() {
+    const size_t committed = committed_field_count();
+    data.resize(field_offsets[committed]);
+    field_offsets.resize(committed + 1);
+  }
 };
 
 struct raw_record_output {
@@ -187,6 +196,105 @@ private:
   size_t used_ = 0;
   size_t largest_capacity_ = 0;
   size_t retained_slots_ = retention_budget / sizeof(std::string);
+};
+
+enum class field_owner : uint8_t { parser, batch };
+
+class partial_csv_row {
+public:
+  std::string field;
+  deferred_row_fields deferred_fields;
+  std::vector<std::string> projected_fields;
+  field_owner active_field_owner = field_owner::parser;
+  field_owner unprojected_fields_owner = field_owner::batch;
+
+  void clear_active_field() {
+    field.clear();
+    active_field_owner = field_owner::parser;
+  }
+
+  void clear_completed_fields(field_owner next_unprojected_owner) {
+    deferred_fields.reset();
+    for (auto& value : projected_fields) {
+      value.clear();
+    }
+    discard_packed_prefix();
+    unprojected_fields_owner = next_unprojected_owner;
+  }
+
+  // A packed prefix from previous writes can coexist with a suffix in the current batch.
+  bool has_packed_prefix() const { return !prefix_offsets_.empty(); }
+
+  void append_to_prefix(std::string_view value) {
+    prefix_data_.append(value);
+    prefix_offsets_.push_back(prefix_data_.size());
+  }
+
+  void spill_packed_fields(const csv_batch& batch) {
+    const size_t first = batch.committed_field_count();
+    const auto ends = std::span(batch.field_offsets).subspan(first + 1);
+    if (ends.empty()) {
+      return;
+    }
+    const size_t start = batch.field_offsets[first];
+    const size_t prefix_size = prefix_data_.size();
+    prefix_data_.append(batch.data.data() + start, ends.back() - start);
+    for (const auto end : ends) {
+      prefix_offsets_.push_back(prefix_size + (end - start));
+    }
+  }
+
+  void spill_unprojected_fields(const csv_batch& batch) {
+    const size_t first = batch.committed_field_count();
+    const size_t end = batch.field_offsets.size() - 1;
+    deferred_fields.reset(end - first);
+    for (size_t index = first; index < end; ++index) {
+      const size_t start = batch.field_offsets[index];
+      deferred_fields.append(std::string_view(batch.data.data() + start, batch.field_offsets[index + 1] - start));
+    }
+    unprojected_fields_owner = field_owner::parser;
+  }
+
+  void spill_active_field(const csv_batch& batch) {
+    if (active_field_owner == field_owner::batch) {
+      const size_t start = batch.field_offsets.back();
+      field.assign(batch.data.data() + start, batch.data.size() - start);
+      active_field_owner = field_owner::parser;
+    }
+  }
+
+  void restore_packed_prefix(csv_batch& batch) {
+    if (!has_packed_prefix()) {
+      return;
+    }
+    // A row carried from an earlier write is the first row in this batch.
+    batch.data.insert(0, prefix_data_);
+    for (size_t index = 1; index < batch.field_offsets.size(); ++index) {
+      batch.field_offsets[index] += prefix_data_.size();
+    }
+    batch.field_offsets.insert(batch.field_offsets.begin() + 1, prefix_offsets_.begin(), prefix_offsets_.end());
+    discard_packed_prefix();
+  }
+
+  template <typename Visit> void visit_packed_fields(Visit&& visit) const {
+    size_t start = 0;
+    for (size_t index = 0; index < prefix_offsets_.size(); ++index) {
+      const size_t end = prefix_offsets_[index];
+      visit(index, std::string_view(prefix_data_.data() + start, end - start));
+      start = end;
+    }
+  }
+
+  void discard_packed_prefix() {
+    if (has_packed_prefix()) {
+      prefix_data_.clear();
+      prefix_offsets_.clear();
+    }
+  }
+
+private:
+  std::string prefix_data_;
+  std::vector<size_t> prefix_offsets_;
 };
 
 constexpr size_t npos = std::numeric_limits<size_t>::max();
@@ -770,7 +878,7 @@ public:
 
     mode_ = output_mode::batch;
     transform_matched_rows_ = !transforms_.empty();
-    deferred_batch_row_ = transform_matched_rows_;
+    pending_row_.unprojected_fields_owner = transform_matched_rows_ ? field_owner::parser : field_owner::batch;
     allow_direct_projection_ = !transform_matched_rows_;
     if (!configure(selected_columns == nullptr ? nullptr : owned_selected_columns_.data(), selected_columns_len,
                    filters.data(), filters.size())) {
@@ -908,7 +1016,7 @@ public:
     if (!parse_failed_ && final && !limit_reached()) {
       finish_stream();
     } else if (!parse_failed_) {
-      spill_unfinished_batch_row();
+      spill_pending_row();
     }
     fixed_columns_ = 0;
     strict_quote_syntax_ = false;
@@ -1025,7 +1133,7 @@ public:
     rows_left_ = initial_limit_;
     skip_state_ = {};
     reset_row_state();
-    field_.clear();
+    pending_row_.clear_active_field();
     raw_record_carry_.clear();
     error_.clear();
     batch_ = nullptr;
@@ -1039,7 +1147,6 @@ public:
     filtered_batch_field_count_ = 0;
     filtered_batch_row_count_ = 0;
     defer_quoted_offsets_ = false;
-    field_in_arena_ = false;
     complete_quoted_field_has_escape_ = false;
   }
 
@@ -1055,7 +1162,7 @@ public:
     owned_selected_columns_.clear();
     owned_filter_values_.clear();
     owned_filter_offsets_.clear();
-    projected_fields_.clear();
+    pending_row_.projected_fields.clear();
     selected_columns_ = nullptr;
     selected_columns_len_ = 0;
     projection_enabled_ = false;
@@ -1370,8 +1477,7 @@ private:
     if (final && !limit_reached()) {
       finish_stream();
     } else {
-      spill_unfinished_direct_projection_row();
-      spill_unfinished_batch_row();
+      spill_pending_row();
     }
   }
 
@@ -1390,7 +1496,7 @@ private:
     if (!parse_failed_ && final && !limit_reached()) {
       finish_stream<true>();
     } else if (!parse_failed_) {
-      spill_unfinished_batch_row();
+      spill_pending_row();
     }
     strict_quote_syntax_ = false;
     batch_ = nullptr;
@@ -1415,7 +1521,7 @@ private:
     if (!parse_failed_ && final && !limit_reached()) {
       finish_stream();
     } else if (!parse_failed_) {
-      spill_unfinished_batch_row();
+      spill_pending_row();
     }
     strict_quote_syntax_ = false;
     batch_ = nullptr;
@@ -1506,12 +1612,12 @@ private:
     }
     direct_projection_ = can_use_direct_projection();
     if (projection_enabled_ && !direct_projection_ && mode_ == output_mode::batch) {
-      if (projected_fields_.size() != selected_columns_len_) {
-        projected_fields_.assign(selected_columns_len_, std::string{});
+      if (pending_row_.projected_fields.size() != selected_columns_len_) {
+        pending_row_.projected_fields.assign(selected_columns_len_, std::string{});
       }
     } else if (!record_.has_record_data()) {
       // A per-write mode change may still have deferred fields in the current row.
-      projected_fields_.clear();
+      pending_row_.projected_fields.clear();
     }
     if (!direct_projection_ && mode_ == output_mode::batch) {
       defer_direct_projection_carry();
@@ -1639,7 +1745,7 @@ private:
         if (record_.quote_pending()) {
           switch (resolve_record_quote(data[i])) {
           case csv_quote_transition::escaped:
-            field_.push_back('"');
+            pending_row_.field.push_back('"');
             ++i;
             continue;
           case csv_quote_transition::invalid:
@@ -2383,7 +2489,7 @@ private:
       }
 
       if (byte == delimiter_) {
-        finish_field(field_);
+        finish_field(pending_row_.field);
         record_.start_next_field();
         ++i;
         if (can_skip_rejected_tail && row_filter_rejected()) {
@@ -2395,7 +2501,7 @@ private:
       if (is_record_terminator(byte, lf_only)) {
         if (last_row_end != nullptr)
           *last_row_end = i + 1;
-        if (!finish_row(field_, byte)) {
+        if (!finish_row(pending_row_.field, byte)) {
           return;
         }
         ++i;
@@ -2436,7 +2542,7 @@ private:
           append_complete_quoted_field(data + i, close_quote);
           const uint8_t terminator = data[terminator_index];
           if (terminator == delimiter_) {
-            finish_field(field_);
+            finish_field(pending_row_.field);
             record_.start_next_field();
             i = terminator_index + 1;
             if (can_skip_rejected_tail && row_filter_rejected()) {
@@ -2447,7 +2553,7 @@ private:
           if (is_record_terminator(terminator, lf_only)) {
             if (last_row_end != nullptr)
               *last_row_end = terminator_index + 1;
-            if (!finish_row(field_, terminator)) {
+            if (!finish_row(pending_row_.field, terminator)) {
               return;
             }
             i = terminator_index + 1;
@@ -2491,7 +2597,7 @@ private:
       return false;
     });
     if (!unfinished) {
-      finish_row(field_, record_.after_cr() ? '\r' : '\n');
+      finish_row(pending_row_.field, record_.after_cr() ? '\r' : '\n');
     }
     return consumed;
   }
@@ -2610,7 +2716,7 @@ private:
 
   void append_latin1_batch_span(const uint8_t* data, size_t len) {
     if (len != 0) {
-      append_latin1(field_, data, len);
+      append_latin1(pending_row_.field, data, len);
     }
   }
 
@@ -2618,27 +2724,28 @@ private:
     record_.consume_unquoted_span();
 
     if (!complete_quoted_field_has_escape_) {
-      append_latin1(field_, data + 1, close_quote - 1);
+      append_latin1(pending_row_.field, data + 1, close_quote - 1);
       return;
     }
 
     size_t segment_start = 1;
     for (size_t i = 1; i < close_quote; ++i) {
       if (data[i] == '"' && i + 1 < close_quote && data[i + 1] == '"') {
-        append_latin1(field_, data + segment_start, i - segment_start);
-        field_.push_back('"');
+        append_latin1(pending_row_.field, data + segment_start, i - segment_start);
+        pending_row_.field.push_back('"');
         ++i;
         segment_start = i + 1;
       }
     }
-    append_latin1(field_, data + segment_start, close_quote - segment_start);
+    append_latin1(pending_row_.field, data + segment_start, close_quote - segment_start);
   }
 
   void append_decoded_byte(uint8_t byte) { append_decoded_span(&byte, 1); }
 
   bool can_borrow_current_filter_field() const {
     return is_filter_column(current_column_) && encoding_ == csv_encoding::utf8 && record_.at_field_start() &&
-           field_.empty() && !field_in_arena_ && !row_filter_rejected();
+           pending_row_.field.empty() && pending_row_.active_field_owner == field_owner::parser &&
+           !row_filter_rejected();
   }
 
   void append_plain_span(const uint8_t* data, size_t len, size_t remaining) {
@@ -2664,17 +2771,17 @@ private:
     }
 
     if (encoding_ == csv_encoding::utf8 || transforms_.has_latin1_cleanup(current_column_)) {
-      field_.append(reinterpret_cast<const char*>(data), len);
+      pending_row_.field.append(reinterpret_cast<const char*>(data), len);
       return;
     }
 
-    append_latin1(field_, data, len);
+    append_latin1(pending_row_.field, data, len);
   }
 
   bool can_append_complete_plain_field_to_arena(size_t len, size_t remaining) const {
     return !capturing_header() && mode_ == output_mode::batch && encoding_ == csv_encoding::utf8 && batch_ != nullptr &&
            (!use_deferred_rows() || can_append_direct_projection_to_arena()) && record_.at_field_start() &&
-           field_.empty() && !field_in_arena_ && len < remaining;
+           pending_row_.field.empty() && pending_row_.active_field_owner == field_owner::parser && len < remaining;
   }
 
   bool can_append_direct_projection_to_arena() const {
@@ -2683,7 +2790,7 @@ private:
   }
 
   void append_utf8_span_to_arena(const uint8_t* data, size_t len) {
-    field_in_arena_ = true;
+    pending_row_.active_field_owner = field_owner::batch;
     batch_->data.append(reinterpret_cast<const char*>(data), len);
   }
 
@@ -2695,7 +2802,8 @@ private:
     }
 
     if (!capturing_header() && encoding_ == csv_encoding::utf8 && mode_ == output_mode::batch && batch_ != nullptr &&
-        (!use_deferred_rows() || can_append_direct_projection_to_arena()) && field_.empty() && !field_in_arena_) {
+        (!use_deferred_rows() || can_append_direct_projection_to_arena()) && pending_row_.field.empty() &&
+        pending_row_.active_field_owner == field_owner::parser) {
       append_quoted_field_to_arena(data, close_quote);
       return;
     }
@@ -2704,7 +2812,7 @@ private:
   }
 
   void append_quoted_field_to_arena(const uint8_t* data, size_t close_quote) {
-    field_in_arena_ = true;
+    pending_row_.active_field_owner = field_owner::batch;
     if (!complete_quoted_field_has_escape_) {
       batch_->data.append(reinterpret_cast<const char*>(data + 1), close_quote - 1);
       return;
@@ -2741,14 +2849,13 @@ private:
   }
 
   void finish_latin1_batch_field() {
-    if (deferred_batch_row_) {
-      row_fields_.append(field_);
+    if (pending_row_.unprojected_fields_owner == field_owner::parser) {
+      pending_row_.deferred_fields.append(pending_row_.field);
     } else {
-      batch_->data.append(field_);
+      batch_->data.append(pending_row_.field);
       batch_->field_offsets.push_back(batch_->data.size());
     }
-    field_.clear();
-    field_in_arena_ = false;
+    pending_row_.clear_active_field();
     ++current_column_;
   }
 
@@ -2767,8 +2874,8 @@ private:
     }
 
     finish_latin1_batch_field();
-    if (deferred_batch_row_) {
-      for (const auto& field : row_fields_.active()) {
+    if (pending_row_.unprojected_fields_owner == field_owner::parser) {
+      for (const auto& field : pending_row_.deferred_fields.active()) {
         batch_->data.append(field);
         batch_->field_offsets.push_back(batch_->data.size());
       }
@@ -2803,13 +2910,12 @@ private:
     if (use_deferred_rows()) {
       finish_deferred_field(field);
     } else if (mode_ == output_mode::batch && batch_ != nullptr) {
-      if (!field_in_arena_) {
+      if (pending_row_.active_field_owner == field_owner::parser) {
         batch_->data.append(field);
       }
       batch_->field_offsets.push_back(batch_->data.size());
     }
-    field_.clear();
-    field_in_arena_ = false;
+    pending_row_.clear_active_field();
     ++current_column_;
   }
 
@@ -2844,7 +2950,7 @@ private:
     const bool emit_row = (!skipping || (capture_header_ && skipped_rows() == 1)) && row_matches_filters();
     if (mode_ == output_mode::batch && emit_row) {
       if (direct_projection_) {
-        finish_direct_projection_row();
+        commit_direct_projection_row();
       } else if (use_deferred_rows()) {
         commit_deferred_batch_row();
       } else {
@@ -2854,7 +2960,8 @@ private:
         discard_batch_row();
       }
     } else if (mode_ == output_mode::batch && (skipping || direct_projection_)) {
-      discard_uncommitted_fields();
+      // Row reset discards the parser-owned prefix and deferred fields.
+      batch_->truncate_pending_fields();
     }
     if (emit_row && !skipping) {
       record_emitted_row();
@@ -2871,15 +2978,12 @@ private:
       return;
     }
     batch_->row_offsets.pop_back();
-    discard_uncommitted_fields();
+    batch_->truncate_pending_fields();
   }
 
-  void discard_uncommitted_fields() {
-    batch_->field_offsets.resize(batch_->row_offsets.back() + 1);
-    batch_->data.resize(batch_->field_offsets.back());
+  bool use_deferred_rows() const {
+    return projection_enabled_ || !filters_.empty() || pending_row_.unprojected_fields_owner == field_owner::parser;
   }
-
-  bool use_deferred_rows() const { return projection_enabled_ || !filters_.empty() || deferred_batch_row_; }
 
   bool should_capture_current_field() const {
     if (capturing_header())
@@ -2957,13 +3061,13 @@ private:
     }
 
     if (!projection_enabled_) {
-      row_fields_.append(field);
+      pending_row_.deferred_fields.append(field);
       return;
     }
 
     const uint16_t output_index = selected_output_index(current_column_);
     if (output_index != no_selected_output) {
-      projected_fields_[output_index] = field;
+      pending_row_.projected_fields[output_index] = field;
     }
   }
 
@@ -2974,11 +3078,10 @@ private:
       return;
     }
 
-    if (!field_in_arena_) {
+    if (pending_row_.active_field_owner == field_owner::parser) {
       // A buffered field can extend the carried prefix until the first field is written to this batch.
-      if (!direct_projection_carry_offsets_.empty() && batch_->field_offsets.size() == 1) {
-        direct_projection_carry_data_.append(field);
-        direct_projection_carry_offsets_.push_back(direct_projection_carry_data_.size());
+      if (pending_row_.has_packed_prefix() && batch_->field_offsets.size() == 1) {
+        pending_row_.append_to_prefix(field);
         return;
       }
       batch_->data.append(field);
@@ -2986,18 +3089,9 @@ private:
     batch_->field_offsets.push_back(batch_->data.size());
   }
 
-  void finish_direct_projection_row() {
-    if (!direct_projection_carry_offsets_.empty()) {
-      // A row carried from a preceding write is the first row in this batch.
-      // Fields completed in this write already occupy its suffix.
-      batch_->data.insert(0, direct_projection_carry_data_);
-      for (size_t index = 1; index < batch_->field_offsets.size(); ++index) {
-        batch_->field_offsets[index] += direct_projection_carry_data_.size();
-      }
-      batch_->field_offsets.insert(batch_->field_offsets.begin() + 1, direct_projection_carry_offsets_.begin(),
-                                   direct_projection_carry_offsets_.end());
-    }
-    const size_t field_count = batch_->field_offsets.size() - 1 - batch_->row_offsets.back();
+  void commit_direct_projection_row() {
+    pending_row_.restore_packed_prefix(*batch_);
+    const size_t field_count = batch_->field_offsets.size() - 1 - batch_->committed_field_count();
     for (size_t index = field_count; index < selected_columns_len_; ++index) {
       batch_->field_offsets.push_back(batch_->data.size());
     }
@@ -3005,28 +3099,24 @@ private:
   }
 
   void defer_direct_projection_carry() {
-    if (direct_projection_carry_offsets_.empty()) {
+    if (!pending_row_.has_packed_prefix()) {
       return;
     }
 
     // Per-write configuration can switch a carried row to the general deferred path.
-    size_t start = 0;
-    for (size_t index = 0; index < direct_projection_carry_offsets_.size(); ++index) {
-      const size_t end = direct_projection_carry_offsets_[index];
+    pending_row_.visit_packed_fields([&](size_t index, std::string_view field) {
       if (projection_enabled_) {
-        if (index < projected_fields_.size()) {
-          projected_fields_[index].assign(direct_projection_carry_data_.data() + start, end - start);
+        if (index < pending_row_.projected_fields.size()) {
+          pending_row_.projected_fields[index].assign(field);
         }
       } else {
-        row_fields_.append(std::string_view(direct_projection_carry_data_.data() + start, end - start));
+        pending_row_.deferred_fields.append(field);
       }
-      start = end;
-    }
+    });
     if (!projection_enabled_) {
-      deferred_batch_row_ = true;
+      pending_row_.unprojected_fields_owner = field_owner::parser;
     }
-    direct_projection_carry_data_.clear();
-    direct_projection_carry_offsets_.clear();
+    pending_row_.discard_packed_prefix();
   }
 
   template <typename Field> void evaluate_current_field_filters(const Field& field) {
@@ -3202,7 +3292,8 @@ private:
       return;
     }
 
-    const auto fields = projection_enabled_ ? std::span<const std::string>(projected_fields_) : row_fields_.active();
+    const auto fields = projection_enabled_ ? std::span<const std::string>(pending_row_.projected_fields)
+                                            : pending_row_.deferred_fields.active();
     if (transform_matched_rows_) {
       const size_t row_start = batch_->data.size();
       for (size_t i = 0; i < fields.size(); ++i) {
@@ -3233,68 +3324,25 @@ private:
     current_column_ = 0;
     std::fill(row_filter_seen_.begin(), row_filter_seen_.end(), false);
     std::fill(row_filter_matched_.begin(), row_filter_matched_.end(), false);
-    row_fields_.reset();
-    for (auto& field : projected_fields_) {
-      field.clear();
-    }
-    deferred_batch_row_ = transform_matched_rows_;
-    if (!direct_projection_carry_offsets_.empty()) {
-      direct_projection_carry_data_.clear();
-      direct_projection_carry_offsets_.clear();
-    }
+    pending_row_.clear_completed_fields(transform_matched_rows_ ? field_owner::parser : field_owner::batch);
     filter_program_truth_ = filter_truth::unknown;
     flat_filter_rejected_ = false;
   }
 
-  void spill_unfinished_direct_projection_row() {
-    if (batch_ == nullptr || !record_.has_record_data() || !direct_projection_) {
+  void spill_pending_row() {
+    if (batch_ == nullptr || !record_.has_record_data()) {
       return;
     }
-    const size_t field_start = batch_->row_offsets.back() + 1;
-    if (field_start == batch_->field_offsets.size()) {
+    if (direct_projection_) {
+      pending_row_.spill_packed_fields(*batch_);
+    } else if (use_deferred_rows()) {
+      // The parser already owns the pending fields.
       return;
+    } else {
+      pending_row_.spill_unprojected_fields(*batch_);
     }
-    // Save only fields completed since the last write. The committed row and
-    // field offsets identify the unfinished suffix for both spill and rollback.
-    const size_t data_start = batch_->field_offsets[field_start - 1];
-    const size_t carried_size = direct_projection_carry_data_.size();
-    direct_projection_carry_data_.append(batch_->data.data() + data_start, batch_->data.size() - data_start);
-    for (size_t index = field_start; index < batch_->field_offsets.size(); ++index) {
-      direct_projection_carry_offsets_.push_back(carried_size + (batch_->field_offsets[index] - data_start));
-    }
-    discard_uncommitted_fields();
-  }
-
-  void spill_unfinished_batch_row() {
-    if (batch_ == nullptr || !record_.has_record_data() || projection_enabled_ || !filters_.empty() ||
-        deferred_batch_row_) {
-      return;
-    }
-
-    const size_t row_start = batch_->row_offsets.back();
-    if (row_start >= batch_->field_offsets.size()) {
-      return;
-    }
-
-    const size_t row_data_start = batch_->field_offsets[row_start];
-    const size_t completed_field_count = batch_->field_offsets.size() - 1;
-    row_fields_.reset(completed_field_count - row_start);
-    for (size_t field_index = row_start; field_index < completed_field_count; ++field_index) {
-      const size_t start = batch_->field_offsets[field_index];
-      const size_t end = batch_->field_offsets[field_index + 1];
-      row_fields_.append(std::string_view(batch_->data.data() + start, end - start));
-    }
-
-    if (field_in_arena_) {
-      const size_t start = batch_->field_offsets.back();
-      const size_t end = batch_->data.size();
-      field_.assign(batch_->data.data() + start, end - start);
-      field_in_arena_ = false;
-    }
-
-    batch_->data.resize(row_data_start);
-    batch_->field_offsets.resize(row_start + 1);
-    deferred_batch_row_ = true;
+    pending_row_.spill_active_field(*batch_);
+    batch_->truncate_pending_fields();
   }
 
   void finish_batch_row() {
@@ -3325,7 +3373,7 @@ private:
       if constexpr (latin1_batch) {
         finish_latin1_batch_row(strict_quote_syntax_, '\n');
       } else {
-        finish_row(field_, '\n');
+        finish_row(pending_row_.field, '\n');
       }
       break;
     case csv_eof_action::none:
@@ -3394,16 +3442,12 @@ private:
   size_t strict_expected_columns_ = 0;
   bool strict_expected_columns_seen_ = false;
   bool parse_failed_ = false;
-  std::string direct_projection_carry_data_;
-  std::vector<size_t> direct_projection_carry_offsets_;
   std::vector<row_filter> filters_;
   std::vector<uint32_t> first_filter_by_column_;
   std::vector<uint32_t> next_filter_;
-  std::string field_;
+  partial_csv_row pending_row_;
   std::string raw_record_carry_;
   std::optional<std::array<uint16_t, max_raw_pair_values>> raw_pair_values_;
-  deferred_row_fields row_fields_;
-  std::vector<std::string> projected_fields_;
   std::vector<in_filter_cache> in_filter_caches_;
   std::vector<regex_filter_cache> regex_filter_caches_;
   std::string error_;
@@ -3415,10 +3459,8 @@ private:
   filter_truth filter_program_truth_ = filter_truth::unknown;
   bool flat_filter_rejected_ = false;
   bool conjunctive_filters_ = true;
-  bool field_in_arena_ = false;
   mutable bool complete_quoted_field_has_escape_ = false;
   bool allow_direct_projection_ = false;
-  bool deferred_batch_row_ = false;
   uint64_t emitted_rows_ = 0;
   uint64_t initial_skip_ = 0;
   uint64_t initial_limit_ = std::numeric_limits<uint64_t>::max();

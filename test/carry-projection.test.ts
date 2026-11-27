@@ -19,7 +19,53 @@ function completedRows(batch: NativeCsvBatch): string[][] {
   return rows;
 }
 
-describe('projected rows carried across batches', () => {
+describe('partial rows carried across batches', () => {
+  test.each(['utf8', 'latin1'] as const)('spills and commits an unprojected %s row across writes', (encoding) => {
+    using parser = new NativeCsvParser({ delimiter: ',', encoding });
+    const input = Buffer.from('first,,row\r\ncafé,,sta', encoding);
+    using first = parser.writeBatch(input);
+    expect(completedRows(first)).toEqual([['first', '', 'row']]);
+    input.fill(0);
+
+    using middle = parser.writeBatch(Buffer.from('rt,mid'));
+    expect(completedRows(middle)).toEqual([]);
+    using committed = parser.writeBatch(Buffer.from('dle\r\nfresh,,field'));
+    expect(completedRows(committed)).toEqual([['café', '', 'start', 'middle']]);
+    expect([...committed.fieldOffsets()]).toEqual([0n, 5n, 5n, 10n, 16n]);
+
+    using final = parser.endBatch();
+    expect(completedRows(final)).toEqual([['fresh', '', 'field']]);
+    parser.close();
+    expect(completedRows(first)).toEqual([['first', '', 'row']]);
+    expect(completedRows(committed)).toEqual([['café', '', 'start', 'middle']]);
+  });
+
+  test.each(
+    [
+      ['unprojected', undefined],
+      ['ordered projection', [0, 2, 4]],
+      ['reordered projection', [4, 0, 2]],
+    ] as const,
+  )('rolls back carried and current fields before committing the next %s row', (_label, columns) => {
+    using parser = new NativeCsvParser({ delimiter: ',', columns, equalsFilter: { column: 3, value: 'keep' } });
+    const project = (row: readonly [string, string, string, string, string]): string[] => columns?.map((column) => row[column]) ?? [...row];
+    const firstRow = project(['first', 'meta', 'kept', 'keep', 'end']);
+    const secondRow = project(['second', 'meta', 'visible', 'keep', 'last']);
+    const lastRow = project(['carry', 'meta', 'ready', 'keep', 'done']);
+
+    using first = parser.writeBatch(Buffer.from('first,meta,kept,keep,end\nreject,meta,'));
+    expect(completedRows(first)).toEqual([firstRow]);
+    using middle = parser.writeBatch(Buffer.from('local,drop,"hidden\nline"\r\nsecond,meta,visible,keep,last\ncarry,meta,'));
+    expect(completedRows(middle)).toEqual([secondRow]);
+    using last = parser.writeBatch(Buffer.from('ready,keep,done'), true);
+    expect(completedRows(last)).toEqual([lastRow]);
+    parser.close();
+
+    expect(completedRows(first)).toEqual([firstRow]);
+    expect(completedRows(middle)).toEqual([secondRow]);
+    expect(completedRows(last)).toEqual([lastRow]);
+  });
+
   test('combines field offsets across three writes with empty fields on both sides of a split', () => {
     using parser = new NativeCsvParser({ delimiter: ',', columns: [0, 1, 3, 4] });
     using first = parser.writeBatch(Buffer.from('prev,p,ignored,q,r\n,'));
