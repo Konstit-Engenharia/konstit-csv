@@ -8,11 +8,13 @@ import {
 } from 'bun:test';
 import {
   mkdtemp,
+  open,
   rm,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readCsvFileChunks } from '../src/file-stream.ts';
+import { readGzipFileChunks } from '../src/gzip-reader.ts';
 import {
   countCsvFile,
   csv,
@@ -304,6 +306,90 @@ describe('compressed CSV file streams', () => {
     expect(create).toHaveBeenCalledTimes(4);
     expect(prefetch).toHaveBeenCalledTimes(4);
   });
+
+  test.each([0, 1])('reads concatenated gzip members across an input refill (next header overlap %i)', async (headerBytes) => {
+    const inputBlockSize = 256 * 1024;
+    const first = Buffer.alloc(inputBlockSize - 1024, 'a,b\n');
+    const last = Buffer.from('c,d\ne,f');
+    const member = Buffer.from(Bun.gzipSync(first, { level: 0 }));
+    // Pad the optional filename to place the next header at the prescribed input offset.
+    member[3] = 0x08;
+    const filename = Buffer.alloc(inputBlockSize - headerBytes - member.length, 'a');
+    filename[filename.length - 1] = 0;
+    const empty = Bun.gzipSync('');
+    const path = join(temporaryDirectory, `gzip-member-boundary-${headerBytes}.gz`);
+    await Bun.write(
+      path,
+      Buffer.concat([
+        member.subarray(0, 10),
+        filename,
+        member.subarray(10),
+        empty,
+        Bun.gzipSync(last),
+        empty,
+      ]),
+    );
+
+    await using file = await open(path, 'r');
+    const chunkSize = 8191;
+    for (const readAhead of [false, true]) {
+      const chunks = Array.from(readGzipFileChunks(file.fd, chunkSize, false, readAhead));
+      expect(Buffer.concat(chunks)).toEqual(Buffer.concat([first, last]));
+      expect(chunks.slice(0, -1).every((chunk) => chunk.length === chunkSize)).toBe(true);
+    }
+  });
+
+  test.each(
+    [
+      ['corrupt CRC', 0],
+      ['corrupt CRC', 3],
+      ['corrupt size', 0],
+      ['corrupt size', 3],
+      ['truncated', 0],
+      ['truncated', 3],
+    ] as const,
+  )(
+    'delivers the same complete chunks before a %s gzip trailer error (partial output %i bytes)',
+    async (trailer, partialSize) => {
+      const first = Buffer.from('a,b\n');
+      const second = Buffer.from('c,d\ne,f\ng,h\ni,j\n');
+      const member = Buffer.from(Bun.gzipSync(Buffer.concat([second, Buffer.from('k,l').subarray(0, partialSize)])));
+      let invalid = member;
+      if (trailer === 'truncated') {
+        invalid = member.subarray(0, -1);
+      } else {
+        const offset = member.length - (trailer === 'corrupt CRC' ? 8 : 4);
+        member.writeUInt8(member.readUInt8(offset) ^ 1, offset);
+      }
+      const message = trailer === 'truncated' ? 'unexpected end of file' : 'inflate failed';
+      const path = join(temporaryDirectory, `gzip-trailer-${trailer}-${partialSize}.gz`);
+      await Bun.write(path, Buffer.concat([Bun.gzipSync(first), invalid]));
+      await using file = await open(path, 'r');
+      const chunkSize = 4;
+      const prefix = Buffer.concat([first, second]);
+      const options = { delimiter: ',', encoding: 'utf8', compression: 'none' } as const;
+
+      for (const readAhead of [false, true]) {
+        const delivered: Uint8Array[] = [];
+        expect(() => {
+          for (const chunk of readGzipFileChunks(file.fd, chunkSize, false, readAhead)) {
+            delivered.push(chunk);
+          }
+        }).toThrow(message);
+        expect(Buffer.concat(delivered)).toEqual(prefix);
+
+        async function* input(): AsyncGenerator<Uint8Array, void> {
+          yield* readGzipFileChunks(file.fd, chunkSize, true, readAhead);
+        }
+        expect(await csv.count(input(), { ...options, limit: 5 })).toBe(5);
+        expect((await rejectedError(csv.count(input(), { ...options, limit: 6 }))).message).toBe(message);
+      }
+
+      const gzipOptions = { ...options, compression: 'gzip', chunkSize } as const;
+      expect(await csv.count(path, { ...gzipOptions, limit: 5 })).toBe(5);
+      expect((await rejectedError(csv.count(path, gzipOptions))).message).toBe(message);
+    },
+  );
 
   test('reports late gzip errors on full reads and closes an active producer on early return', async () => {
     const path = join(temporaryDirectory, 'gzip-trailer.gz');

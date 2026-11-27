@@ -10,13 +10,15 @@
 namespace csv_native {
 namespace {
 
+enum class gzip_phase : uint8_t { inflating, between_members, done, failed };
+
 class gzip_reader {
 public:
   explicit gzip_reader(int fd) : fd_(fcntl(fd, F_DUPFD_CLOEXEC, 0)) {
     if (fd_ < 0) {
-      error_ = "failed to duplicate gzip file descriptor";
+      fail("failed to duplicate gzip file descriptor");
     } else if (CSV_ZLIB(inflateInit2)(&stream_, MAX_WBITS + 16) != Z_OK) {
-      error_ = "failed to initialize gzip decoder";
+      fail("failed to initialize gzip decoder");
     } else {
       initialized_ = true;
     }
@@ -36,11 +38,13 @@ public:
   gzip_reader& operator=(const gzip_reader&) = delete;
 
   void enable_read_ahead(uint32_t chunk_size) {
-    if (ahead_ || error_ || done_) {
+    if (ahead_ || phase_ == gzip_phase::done || phase_ == gzip_phase::failed) {
       return;
     }
-    // Small parser chunks can share one producer handoff.
-    const uint32_t capacity = std::max(chunk_size, uint32_t{64 * 1024});
+    constexpr uint32_t minimum_capacity = 64 * 1024;
+    const uint32_t read_size = chunk_size == 0 ? minimum_capacity : chunk_size;
+    // Group whole consumer reads so a slot boundary cannot split a read.
+    const uint32_t capacity = read_size * (1 + (minimum_capacity - 1) / read_size);
     ahead_ =
         chunk_read_ahead::start(capacity, this, [](void* self, uint8_t* output, uint32_t size, const auto& stopping) {
           return static_cast<gzip_reader*>(self)->inflate_chunk(output, size, &stopping);
@@ -52,17 +56,16 @@ public:
       return -1;
     }
     const auto bounded_capacity = static_cast<uint32_t>(capacity);
+    chunk_result result;
     if (ahead_) {
-      if (ahead_->status() != chunk_status::reading) {
-        return ahead_->status() == chunk_status::error ? -1 : 0;
-      }
-      const auto size = ahead_->read(output, bounded_capacity);
-      return ahead_->status() == chunk_status::error ? int64_t{-1} : size;
+      const auto size = ahead_->status() == chunk_status::reading ? ahead_->read(output, bounded_capacity) : 0;
+      result = {size, ahead_->status()};
+    } else {
+      result = inflate_chunk(output, bounded_capacity, nullptr);
+      stream_.next_out = nullptr;
     }
-
-    const auto result = inflate_chunk(output, bounded_capacity, nullptr);
-    stream_.next_out = nullptr;
-    return result.status == chunk_status::error ? int64_t{-1} : result.size;
+    // A complete read can precede a trailer error even when inflate reports both together.
+    return result.size < bounded_capacity && result.status == chunk_status::error ? int64_t{-1} : result.size;
   }
 
   const char* last_error() const {
@@ -71,20 +74,24 @@ public:
   }
 
 private:
-  chunk_result fail(const char* message) {
+  chunk_result fail(const char* message, uint32_t written = 0) {
+    phase_ = gzip_phase::failed;
     error_ = message;
-    return {0, chunk_status::error};
+    return {written, chunk_status::error};
   }
 
   chunk_result inflate_chunk(uint8_t* output, uint32_t capacity, const std::atomic<bool>* stopping) {
-    if (error_) {
+    if (phase_ == gzip_phase::failed) {
       return {0, chunk_status::error};
     }
-    if (done_) {
+    if (phase_ == gzip_phase::done) {
       return {0, chunk_status::done};
     }
     stream_.next_out = output;
     stream_.avail_out = capacity;
+    const auto fail_read = [this, capacity](const char* message) {
+      return fail(message, capacity - stream_.avail_out);
+    };
     while (stream_.avail_out > 0) {
       if (stopping && stopping->load(std::memory_order_relaxed)) {
         return {0, chunk_status::done};
@@ -96,10 +103,10 @@ private:
           if (errno == EINTR) {
             continue;
           }
-          return fail("failed to read gzip file");
+          return fail_read("failed to read gzip file");
         }
         if (size > std::numeric_limits<off_t>::max() - offset_) {
-          return fail("gzip offset exceeds the platform file limit");
+          return fail_read("gzip offset exceeds the platform file limit");
         }
         offset_ += size;
         input_ended_ = size == 0;
@@ -107,24 +114,25 @@ private:
         stream_.next_in = input_.data();
       }
 
-      if (member_ended_) {
+      if (phase_ == gzip_phase::between_members) {
+        // A validated member can be followed by another member or by file EOF.
         if (stream_.avail_in == 0 && input_ended_) {
-          done_ = true;
-          break;
+          phase_ = gzip_phase::done;
+          return {capacity - stream_.avail_out, chunk_status::done};
         }
         if (CSV_ZLIB(inflateReset)(&stream_) != Z_OK) {
-          return fail("failed to reset gzip decoder");
+          return fail_read("failed to reset gzip decoder");
         }
-        member_ended_ = false;
+        phase_ = gzip_phase::inflating;
       }
       const int result = CSV_ZLIB(inflate)(&stream_, Z_NO_FLUSH);
       if (result == Z_STREAM_END) {
-        member_ended_ = true;
+        phase_ = gzip_phase::between_members;
       } else if (result != Z_OK) {
-        return fail(result == Z_BUF_ERROR && input_ended_ ? "unexpected end of file" : "inflate failed");
+        return fail_read(result == Z_BUF_ERROR && input_ended_ ? "unexpected end of file" : "inflate failed");
       }
     }
-    return {capacity - stream_.avail_out, done_ ? chunk_status::done : chunk_status::reading};
+    return {capacity, chunk_status::reading};
   }
 
   int fd_;
@@ -133,10 +141,9 @@ private:
   std::array<uint8_t, 256 * 1024> input_;
   std::unique_ptr<chunk_read_ahead> ahead_;
   const char* error_ = nullptr;
+  gzip_phase phase_ = gzip_phase::inflating;
   bool initialized_ = false;
   bool input_ended_ = false;
-  bool member_ended_ = false;
-  bool done_ = false;
 };
 
 } // namespace
