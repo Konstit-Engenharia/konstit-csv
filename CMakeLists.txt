@@ -277,13 +277,13 @@ if(BUILD_TESTING)
     SYSTEM)
   fetchcontent_makeavailable(Catch2)
 
-  add_executable(csv_native_tests native/native_csv_cxx_test.cpp)
+  add_executable(csv_native_tests native/native_csv_cxx_test.cpp native/native_read_ahead_test.cpp)
 
   target_compile_features(csv_native_tests PRIVATE cxx_std_20)
   csv_native_target_options(csv_native_tests)
   target_link_libraries(
     csv_native_tests
-    PRIVATE csv_native Catch2::Catch2WithMain)
+    PRIVATE csv_native Catch2::Catch2WithMain Threads::Threads)
 
   add_test(NAME csv_native_tests COMMAND csv_native_tests)
 
