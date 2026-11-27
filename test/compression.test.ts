@@ -27,7 +27,6 @@ import {
   native,
   requirePtr,
 } from '../src/native.ts';
-import { openNestedZip } from '../src/zip-entry.ts';
 import {
   csvFixturePath,
   readCsvFixture,
@@ -536,6 +535,7 @@ describe('compressed CSV file streams', () => {
     using openDirectory = spyOn(native.symbols, 'csv_zip_directory_open');
     using openNestedEntry = spyOn(native.symbols, 'csv_zip_reader_create_nested');
     using openNestedDirectory = spyOn(native.symbols, 'csv_zip_directory_open_nested');
+    using makeTemporary = spyOn(fsPromises, 'mkdtemp');
     const options = {
       compression: { format: 'zip', entry: 'inner.zip!/rows.csv' },
       chunkSize: 1,
@@ -550,6 +550,7 @@ describe('compressed CSV file streams', () => {
     expect(openDirectory.mock.calls.map(([archive,]) => archive)).toEqual([Buffer.from(`${path}\0`)]);
     expect(openNestedEntry).not.toHaveBeenCalled();
     expect(openNestedDirectory).not.toHaveBeenCalled();
+    expect(makeTemporary).not.toHaveBeenCalled();
   });
 
   test('directory iteration cannot authorize an unvalidated stored range', async () => {
@@ -566,7 +567,7 @@ describe('compressed CSV file streams', () => {
     );
     expect(symbols.csv_zip_directory_next(parent, new Uint32Array(1))).toBeNull();
     const child = handles.adopt(requirePtr(symbols.csv_zip_directory_open_nested(parent)), symbols.csv_zip_reader_destroy);
-    expect(symbols.csv_zip_reader_last_error(child)?.toString()).toBe('nested ZIP requires a verified stored entry');
+    expect(symbols.csv_zip_reader_last_error(child)?.toString()).toBe('nested ZIP requires a verified entry');
     expect(symbols.csv_zip_reader_verify_stored_archive(parent)).toBe(false);
     expect(symbols.csv_zip_reader_last_error(parent)?.toString()).toBe('ZIP entry CRC32 check failed');
   });
@@ -579,44 +580,88 @@ describe('compressed CSV file streams', () => {
     expect((await rejectedError(csv.count(path, options))).message).toContain('ZIP end-of-central-directory record was not found');
   });
 
-  test('removes staged archives when a deflated nested ZIP stream ends early', async () => {
+  test('reads deflated nested ZIP bytes directly and closes the readers on early return', async () => {
     const path = join(temporaryDirectory, 'nested-early-exit.zip');
     const inner = createZip([{ name: 'rows.csv', data: source, method: 8 }]);
     await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 8 }]));
 
     using create = spyOn(native.symbols, 'csv_zip_reader_create');
+    using createNested = spyOn(native.symbols, 'csv_zip_reader_create_nested');
+    using destroy = spyOn(native.symbols, 'csv_zip_reader_destroy');
+    using makeTemporary = spyOn(fsPromises, 'mkdtemp');
     const options = { compression: { format: 'zip', entry: 'inner.zip!/rows.csv' }, chunkSize: 1 } as const;
     const chunks = readCsvFileChunks(path, options)[Symbol.asyncIterator]();
-    let staged: string;
     try {
       expect((await chunks.next()).value).toEqual(new Uint8Array(source.subarray(0, 1)));
-      const candidate = create.mock.calls.at(-1)?.[0];
-      if (!Buffer.isBuffer(candidate)) {
-        throw new Error('Expected the nested ZIP reader to open a staged file');
-      }
-      staged = candidate.toString('utf8', 0, candidate.length - 1);
-      expect(await Bun.file(staged).exists()).toBe(true);
+      expect(create.mock.calls.map(([archive,]) => archive)).toEqual([Buffer.from(`${path}\0`)]);
+      expect(createNested).toHaveBeenCalledTimes(1);
+      expect(makeTemporary).not.toHaveBeenCalled();
     } finally {
       await chunks.return?.();
     }
-    expect(await Bun.file(staged).exists()).toBe(false);
+    expect(destroy).toHaveBeenCalledTimes(3);
   });
 
-  test('discards failed ZIP staging before returning to the caller', async () => {
-    const path = join(temporaryDirectory, 'nested-staging-failure.zip');
-    const inner = createZip([{ name: 'rows.csv', data: source, method: 0 }]);
-    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 8, crc32: (Bun.hash.crc32(inner) ^ 1) >>> 0 }]));
-    using makeTemporary = spyOn(fsPromises, 'mkdtemp');
-    await using resources = new AsyncDisposableStack();
-    const error = await rejectedError(openNestedZip(path, { format: 'zip', entry: 'inner.zip' }, resources));
-    expect(error.message).toContain('ZIP entry CRC32 check failed');
+  test('seeks across a large deflated archive through multiple nested levels', async () => {
+    const path = join(temporaryDirectory, 'nested-deflate-seek.zip');
+    const rows = Buffer.from(`0,Ada\n${'1,Bea\n'.repeat(100_000)}2,Cleo`);
+    const inner = createZip([{ name: 'rows.csv', data: rows, method: 0 }]);
+    const middle = createZip([
+      { name: 'before.bin', data: Buffer.alloc(5 * 1024 * 1024, 0x61), method: 0 },
+      { name: 'inner.zip', data: inner, method: 8, dataDescriptor: true },
+      { name: 'after.bin', data: Buffer.alloc(2 * 1024 * 1024, 0x62), method: 0 },
+    ]);
+    await Bun.write(path, createZip([{ name: 'middle.zip', data: middle, method: 8 }]));
 
-    const staged = makeTemporary.mock.results[0];
-    if (staged?.type !== 'return') {
-      throw new Error('Expected ZIP staging to create a directory');
+    using create = spyOn(native.symbols, 'csv_zip_reader_create');
+    using createNested = spyOn(native.symbols, 'csv_zip_reader_create_nested');
+    using openNestedDirectory = spyOn(native.symbols, 'csv_zip_directory_open_nested');
+    using makeTemporary = spyOn(fsPromises, 'mkdtemp');
+    const options = {
+      compression: { format: 'zip', entry: 'middle.zip!/inner.zip!/*.csv', maxCompressionRatio: 2_000 },
+      delimiter: ',',
+      encoding: 'utf8',
+      chunkSize: 65_536,
+    } as const;
+    expect(await csv.count(path, options)).toBe(100_002);
+    expect((await Array.fromAsync(csv.rows(path, { ...options, limit: 1 }))).flat()).toEqual([['0', 'Ada']]);
+    expect(create.mock.calls.map(([archive,]) => archive)).toEqual([Buffer.from(`${path}\0`), Buffer.from(`${path}\0`)]);
+    expect(createNested).toHaveBeenCalledTimes(4);
+    expect(openNestedDirectory).toHaveBeenCalledTimes(4);
+    expect(makeTemporary).not.toHaveBeenCalled();
+  });
+
+  test('publishes a deflated source only after verification and keeps it alive for its child reader', async () => {
+    const path = join(temporaryDirectory, 'direct-nested-lifetime.zip');
+    const rows = Buffer.alloc(600_000, 'a,b\n');
+    const inner = createZip([
+      { name: 'rows.csv', data: rows, method: 0 },
+      { name: 'padding.bin', data: Buffer.alloc(4 * 1024 * 1024, 0x62), method: 0 },
+    ]);
+    await Bun.write(path, createZip([{ name: 'inner.zip', data: inner, method: 8 }]));
+    const symbols = native.symbols;
+    const entry = Buffer.from('inner.zip');
+    const childEntry = Buffer.from('rows.csv');
+    const limit = BigInt(inner.byteLength);
+    using children = new DisposableStack();
+    const parent = requirePtr(symbols.csv_zip_reader_create(Buffer.from(`${path}\0`), entry, entry, limit, 2_000));
+    let child: ReturnType<typeof requirePtr>;
+    try {
+      expect(symbols.csv_zip_reader_verify_nested_archive(parent)).toBe(0);
+      const premature = children.adopt(requirePtr(symbols.csv_zip_directory_open_nested(parent)), symbols.csv_zip_reader_destroy);
+      expect(symbols.csv_zip_reader_last_error(premature)?.toString()).toBe('nested ZIP requires a verified entry');
+      expect(symbols.csv_zip_reader_verify_nested_archive(parent)).toBe(1);
+      child = children.adopt(
+        requirePtr(symbols.csv_zip_reader_create_nested(parent, childEntry, childEntry, limit, 2_000)),
+        symbols.csv_zip_reader_destroy,
+      );
+    } finally {
+      symbols.csv_zip_reader_destroy(parent);
     }
-    const directory = await staged.value;
-    expect(await rejectedError(fsPromises.stat(directory))).toMatchObject({ code: 'ENOENT' });
+    const output = new Uint8Array(rows.byteLength);
+    expect(Number(symbols.csv_zip_reader_read(child, output, output))).toBe(rows.byteLength);
+    expect(Buffer.from(output).equals(rows)).toBe(true);
+    expect(symbols.csv_zip_reader_status(child)).toBe(1);
   });
 
   test('ZIP counts replay the format probe and keep quoted records intact across buffers', async () => {

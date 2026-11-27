@@ -271,6 +271,9 @@ const CSV_SYMBOLS = {
   // bool csv_zip_reader_verify_stored_archive(void* reader);
   csv_zip_reader_verify_stored_archive: { args: ['ptr'], returns: 'bool' },
   // C signature:
+  // int csv_zip_reader_verify_nested_archive(void* reader);
+  csv_zip_reader_verify_nested_archive: { args: ['ptr'], returns: 'int' },
+  // C signature:
   // void* csv_zip_reader_create_nested(void* parent, const uint8_t* entry_name, uint64_t entry_name_len,
   //                                    uint64_t maximum_output_size, uint32_t maximum_compression_ratio);
   csv_zip_reader_create_nested: {

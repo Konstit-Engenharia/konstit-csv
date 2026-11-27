@@ -17,6 +17,7 @@ const requiredSymbols = [
   'csv_parser_create_latin1_cleanup_rows',
   'csv_batch_quoted_rows_ptr',
   'csv_parser_create_latin1_rows_with_fixed_columns',
+  'csv_zip_reader_verify_nested_archive',
 ] as const;
 
 describe('native library contract', () => {

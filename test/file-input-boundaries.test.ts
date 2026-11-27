@@ -525,12 +525,15 @@ test('explicit ZIP probes open only the selected archive chain', async () => {
     ]),
   );
   using create = spyOn(native.symbols, 'csv_zip_reader_create');
+  using createNested = spyOn(native.symbols, 'csv_zip_reader_create_nested');
   using openDirectory = spyOn(native.symbols, 'csv_zip_directory_open');
   expect(await inspectCsvFile(path, { zipEntry: 'reports/outer.csv' })).toMatchObject({ zipEntry: 'reports/outer.csv' });
   expect(create).toHaveBeenCalledTimes(1);
+  expect(createNested).not.toHaveBeenCalled();
   expect(openDirectory).not.toHaveBeenCalled();
   expect(await inspectCsvFile(path, { zipEntry: 'nested.zip/inner.csv' })).toMatchObject({ zipEntry: 'nested.zip!/inner.csv' });
-  expect(create).toHaveBeenCalledTimes(3);
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(createNested).toHaveBeenCalledTimes(1);
   expect(openDirectory).toHaveBeenCalledTimes(1);
 });
 

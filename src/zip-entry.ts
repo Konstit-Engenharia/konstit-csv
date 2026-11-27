@@ -1,11 +1,3 @@
-import { createWriteStream } from 'node:fs';
-import {
-  mkdtemp,
-  rm,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { validateChunkSize } from './normalize.js';
 import type { CsvZipCompression } from './types.js';
 import {
@@ -16,7 +8,6 @@ import {
 } from './zip-reader.js';
 
 export const MAX_NESTED_ZIP_DEPTH = 32;
-const ZIP_COPY_CHUNK_SIZE = 64 * 1024;
 const ZIP_ENTRY_SEPARATOR = '!/';
 
 type ReadZipEntry<T> = (reader: NativeZipReader, prefix: string) => T | Promise<T>;
@@ -51,7 +42,7 @@ export async function* readZipEntryChunks(
   yield* reader.chunks(chunkSize, readAhead);
 }
 
-/** Resolve a selector and keep its staged archives and reader open in the caller's scope. */
+/** Resolve a selector and keep its nested archives and reader open in the caller's scope. */
 export async function withZipEntry<T>(
   source: ZipSource,
   options: CsvZipCompression,
@@ -257,19 +248,9 @@ export async function openNestedZip(
 ): Promise<VerifiedNestedZip> {
   using entry = new DisposableStack();
   const reader = entry.use(new NativeZipReader(source, options));
-  const stored = reader.verifyStoredArchive();
-  if (stored !== undefined) {
-    resources.use(entry.move());
-    return stored;
-  }
-
-  await using staging = new AsyncDisposableStack();
-  const directory = staging.adopt(await mkdtemp(join(tmpdir(), 'csv-nested-zip-')), (name) => rm(name, { recursive: true, force: true }));
-  const temporaryPath = join(directory, 'entry.zip');
-  await pipeline(reader.chunks(ZIP_COPY_CHUNK_SIZE), createWriteStream(temporaryPath, { flags: 'wx' }));
-  reader.assertEntryVerified();
-  resources.use(staging.move());
-  return { kind: 'staged', path: temporaryPath };
+  const archive = await reader.verifyNestedArchive();
+  resources.use(entry.move());
+  return archive;
 }
 
 export function isZipMember(path: string): boolean {

@@ -14,10 +14,12 @@
       "native/field_transforms.hpp",
       "native/file_probe.cpp",
       "native/gzip_reader.cpp",
+      "native/native_read_ahead_test.cpp",
       "native/regex_replacement.cpp",
       "native/regex_replacement.hpp",
       "native/regex.hpp",
       "native/runtime.cpp",
+      "native/zip_byte_source.hpp",
       "native/zip_reader.cpp",
       "native/zlib_compat.hpp",
       "scripts/build-linux-native.ts",
@@ -30,25 +32,25 @@
       "toolchains/darwin-x64-clang.cmake",
       "toolchains/linux-x64-clang.cmake"
     ],
-    "sha256": "eef2527e25f1aee2c89c023585a2ad14d8bc12487317c4e2a71e9e21d2dd7a03"
+    "sha256": "337d253c309a3a261adf856a488e35c7275248c7f6533313c080fdedc680f786"
   },
   "targets": [
     {
       "file": "darwin-arm64/libcsv_native.dylib",
-      "sha256": "4494b89fb70e64a20a0f7198fa9b5fcf9fae996efbd00b86d66b996631e6128c",
-      "size": 988048,
+      "sha256": "0f93232619f97b80da8b97cb7c1b55ddda261e2e1bb9e6bfd10ea8d503c7d660",
+      "size": 1008832,
       "target": "darwin-arm64"
     },
     {
       "file": "darwin-x64/libcsv_native.dylib",
-      "sha256": "ee876fff46593da36c7bed477cc51db8bef028321a1dd788f266b40072d32865",
-      "size": 1057704,
+      "sha256": "939028e09cb09f6ba48a71b71434976e3e6448102f698db585250e173c88d432",
+      "size": 1066304,
       "target": "darwin-x64"
     },
     {
       "file": "linux-x64/libcsv_native.so",
-      "sha256": "f482943054b99749a5098bab4e10a5c6aef9b969467ef93e6e7e8f85f051f969",
-      "size": 1630976,
+      "sha256": "fda463591a5a91eeac34f65307f5803a5fddd5eb862d34b02c40b5595c5fab6a",
+      "size": 1646952,
       "target": "linux-x64"
     }
   ]

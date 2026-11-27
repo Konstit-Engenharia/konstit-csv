@@ -293,8 +293,8 @@ with `._`, and `.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `ehthumbs_vista.db`, and
 Explicit entry names can select these files. Automatic selection fails when zero or multiple data files remain.
 ZIP input requires a regular file because the native reader seeks through the archive's central directory. Nested ZIPs
 can be opened up to 32 levels deep. The reader validates the enclosing entry's size and CRC before opening the inner
-archive. Stored inner archives open directly from their verified byte ranges. Deflated inner archives are staged in
-temporary files. The selected CSV member is streamed.
+archive. Stored inner archives open from their verified byte ranges. Deflated inner archives are read directly from
+the outer archive using bounded decoder buffers and checkpoints. The selected CSV member is streamed.
 Encrypted entries and methods other than stored and DEFLATE are rejected. Output from each opened entry, including a nested archive, is limited
 by default to 64 GiB and a declared compression ratio of 1000; use `maxDecompressedBytes` and `maxCompressionRatio`
 to apply stricter limits or to permit a larger trusted entry.
