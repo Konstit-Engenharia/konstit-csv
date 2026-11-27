@@ -229,6 +229,12 @@ bunx @konstit/csv count data.csv --delimiter ',' --chunk-size 256KiB
 options described below. `--columns` validates the requested zero-based
 indexes but does not change the count.
 
+Use `--limit N` to stop after counting N records that match the filters.
+
+```sh
+bunx @konstit/csv count data.csv --where-eq 2=SP --limit 10
+```
+
 ## Stream records
 
 `lines` writes records as normalized UTF-8 CSV by default:
@@ -370,6 +376,7 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 | `--chunk-size <bytes>`             | Input chunk size from 1 byte through 64 MiB. Defaults to 1 MiB.                                 |
 | `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.          |
 | `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.       |
+| `--limit <N>`                      | Stop after N matching records. Accepts a non-negative safe integer.                             |
 | `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.         |
 | `--zip-entry <path>`               | Exact path, nested path, or unique glob. Implies ZIP input. `*` selects the only eligible file. |
 | `--max-compression-ratio <ratio>`  | Maximum ZIP expansion ratio, from 1 through 4,294,967,295. Defaults to 1,000.                   |
@@ -567,8 +574,8 @@ Skipped and rejected records participate in validation.
 Use `--max-record-bytes SIZE` to cap a logical record, including embedded newlines and excluding its terminator.
 
 `count` and `lines` apply `--skip-rows N` before filtering. A quoted field containing
-embedded newlines belongs to one input record. `lines --limit N` emits at most N matching
-records across all chunks. Both options accept non-negative safe integers. A zero limit emits no records.
+embedded newlines belongs to one input record. Both commands stop after N matching records with
+`--limit N`. A zero limit processes no records.
 
 Strict validation starts at the first input record, including skipped rows, and stops when the output limit
 is reached. Header checks use the original header. Skipped data rows count toward `--min-data-rows`,

@@ -185,6 +185,10 @@ const count = command('count', {
     encoding,
     compression,
     ...fileArgs,
+    option('limit', rowCount, {
+      valueName: 'N',
+      describe: 'Stop after N matching records (0 counts none)',
+    }),
   ],
   camelCaseArgs: true,
   handler: (args, context): Promise<void> => runCount(args, context),
@@ -192,7 +196,7 @@ const count = command('count', {
   examples: [
     { command: 'cat data.csv | csv count -' },
     { command: 'csv count data.csv --chunk-size 256KiB' },
-    { args: { 'path': 'data.csv', 'where-eq': ['2=SP'] } },
+    { args: { 'path': 'data.csv', 'where-eq': ['2=SP'], 'limit': 10 } },
     { args: { 'path': 'data.csv', 'where-regex': ['1=/^ana/i'] } },
   ],
 });

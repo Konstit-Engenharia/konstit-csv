@@ -248,7 +248,7 @@ function parseLinesOptions(args: LinesArguments): LinesOptions {
     quote: args.noQuote ? false : undefined,
     recordDelimiter: args.recordDelimiter === 'lf' ? '\n' : undefined,
   };
-  const options = { ...parseFileOptions(args), ...dialect, limit: args.limit };
+  const options = { ...parseFileOptions(args), ...dialect };
   const { indexed, named } = parseTransformOptions(args, headers !== undefined);
   if (headers === undefined) {
     return { ...options, columns: args.columns, where: where?.(indexedColumn), transform: indexed, reuseArrays: true };
@@ -271,6 +271,7 @@ function parseFileOptions(values: CountArguments): Omit<CsvCountBaseOptions, 'co
     encoding: values.encoding ?? 'auto',
     skipRows: values.skipRows,
     skipEmptyLines: values.skipEmptyLines,
+    limit: values.limit,
     chunkSize: values.chunkSize,
     fixedColumns: values.fixedColumns,
     expectedHeaders: values.expectedHeader.length > 0 ? values.expectedHeader : undefined,

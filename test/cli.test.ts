@@ -360,6 +360,7 @@ describe('csv CLI', () => {
     const [command, args,] of [
       ['count', ['--columns', '0', '--columns', '1']],
       ['count', ['--skip-rows', '2', '--skip-rows=1']],
+      ['count', ['--limit', '2', '--limit=1']],
       ['lines', ['--columns', '0', '--columns', '2,1']],
       ['lines', ['--limit', '2', '--limit=1']],
       ['lines', ['--json', '--json']],
@@ -1988,6 +1989,19 @@ describe('csv CLI', () => {
     expect(lines.stdout.toString()).toBe('["Ana"]\n');
   });
 
+  test('count stops strict validation after the requested number of matches', async () => {
+    const path = join(temporaryDirectory, 'count-limit.csv');
+    await Bun.write(path, 'status,name\nkeep,skip\ndrop,one\nkeep,Ada\ndrop,two\nkeep,Grace\nbad,"unfinished\n');
+    const args = ['count', path, '--strict', '--encoding', 'utf8', '--delimiter', ',', '--skip-rows', '2', '--where-eq', '0=keep'];
+    for (const chunkSize of ['8', '1024']) {
+      const result = await runCli(...args, '--limit', '2', '--min-data-rows', '5', '--chunk-size', chunkSize);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString()).toBe('2\n');
+      expect(result.stderr.toString()).toBe('');
+    }
+    expectCommandError(await runCli(...args, '--limit', '3'), 'unterminated quoted field');
+  });
+
   test('skips a multiline record as one record across chunks', async () => {
     const lines = await runCli('lines', quotedPath, '--skip-rows', '3', '--chunk-size', '1');
     expect(lines.exitCode).toBe(0);
@@ -2002,6 +2016,9 @@ describe('csv CLI', () => {
     const count = await runCli('count', path, '--skip-rows', '0');
     expect(count.exitCode).toBe(0);
     expect(count.stdout.toString()).toBe('2\n');
+    const limitedCount = await runCli('count', path, '--limit', '0');
+    expect(limitedCount.exitCode).toBe(0);
+    expect(limitedCount.stdout.toString()).toBe('0\n');
     const lines = await runCli('lines', path, '--skip-rows', '1', '--limit', '0');
     expect(lines.exitCode).toBe(0);
     expect(lines.stdout.length).toBe(0);
@@ -2227,7 +2244,7 @@ describe('csv CLI', () => {
 
     expect(result.exitCode).toBe(0);
     for (
-      const option of Object.keys(countOptionNames).concat('--json', '--output-delimiter', '--limit', '--transform <', '--transform-json <')
+      const option of Object.keys(countOptionNames).concat('--json', '--output-delimiter', '--transform <', '--transform-json <')
     ) {
       expect(stdout).toContain(option);
     }
@@ -2251,9 +2268,9 @@ describe('csv CLI', () => {
       ['9007199254740992', 'integer is outside the safe range'],
     ] as const
   ) {
-    test.each(['--skip-rows', '--limit'])(`rejects %s ${value}`, async (option) => {
-      const result = await runCli('lines', csvFixturePath('rfc4180/simple-lf.csv'), `${option}=${value}`);
-      expectUsageError(result, `invalid value '${value}' for '${option}': ${message}`, 'lines');
+    test.each([['count', '--limit'], ['lines', '--skip-rows'], ['lines', '--limit']])(`%s rejects %s ${value}`, async (command, option) => {
+      const result = await runCli(command, csvFixturePath('rfc4180/simple-lf.csv'), `${option}=${value}`);
+      expectUsageError(result, `invalid value '${value}' for '${option}': ${message}`, command);
     });
   }
 
@@ -2587,6 +2604,7 @@ const countOptionNames = {
   '--encoding': true,
   '--expected-header': true,
   '--fixed-columns': true,
+  '--limit': true,
   '--max-compression-ratio': true,
   '--max-decompressed-bytes': true,
   '--min-data-rows': true,
