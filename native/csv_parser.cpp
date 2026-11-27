@@ -199,13 +199,63 @@ constexpr uint64_t max_filter_count = 2024;
 constexpr uint64_t max_filter_program_length = 4096;
 constexpr uint64_t max_regex_filter_count = 32;
 
-struct csv_structural_state {
-  bool in_quotes = false;
-  bool pending_quote = false;
-  bool at_field_start = true;
-  bool previous_was_cr = false;
-  bool saw_row_data = false;
-  uint64_t deferred_cr_row_end = 0;
+constexpr bool is_record_terminator(uint8_t byte, bool lf_only = false) {
+  return byte == '\n' || (!lf_only && byte == '\r');
+}
+
+constexpr bool is_quoted_field_terminator(uint8_t byte, uint8_t delimiter, bool lf_only = false) {
+  return byte == delimiter || is_record_terminator(byte, lf_only);
+}
+
+enum class csv_quote_transition { escaped, closed, invalid };
+enum class csv_eof_action { none, finish_record, unterminated_quote };
+
+class csv_record_state {
+  // Field start after a delimiter already has record data. After CR is the
+  // start of a new record with one optional LF still to consume.
+  enum class phase : uint8_t { record_start, after_cr, field_start, unquoted, quoted, quote_pending };
+  phase phase_ = phase::record_start;
+
+public:
+  bool has_record_data() const { return phase_ >= phase::field_start; }
+  bool at_field_start() const { return phase_ <= phase::field_start; }
+  bool in_quotes() const { return phase_ >= phase::quoted; }
+  bool in_quoted_text() const { return phase_ == phase::quoted; }
+  bool quote_pending() const { return phase_ == phase::quote_pending; }
+  bool after_cr() const { return phase_ == phase::after_cr; }
+
+  void consume_unquoted_span(bool ends_with_delimiter = false) {
+    phase_ = ends_with_delimiter ? phase::field_start : phase::unquoted;
+  }
+  void start_next_field() { phase_ = phase::field_start; }
+  void open_quote() { phase_ = phase::quoted; }
+  void defer_quote() { phase_ = phase::quote_pending; }
+
+  csv_quote_transition resolve_quote(uint8_t next, uint8_t delimiter, bool strict = false, bool lf_only = false) {
+    if (next == '"') {
+      phase_ = phase::quoted;
+      return csv_quote_transition::escaped;
+    }
+    if (strict && !is_quoted_field_terminator(next, delimiter, lf_only)) {
+      return csv_quote_transition::invalid;
+    }
+    phase_ = phase::unquoted;
+    return csv_quote_transition::closed;
+  }
+
+  bool resolve_cr(uint8_t next) {
+    phase_ = phase::record_start;
+    return next == '\n';
+  }
+
+  void finish_record(uint8_t terminator) { phase_ = terminator == '\r' ? phase::after_cr : phase::record_start; }
+
+  csv_eof_action at_eof(bool strict) const {
+    if (strict && in_quoted_text()) {
+      return csv_eof_action::unterminated_quote;
+    }
+    return has_record_data() ? csv_eof_action::finish_record : csv_eof_action::none;
+  }
 };
 
 struct csv_row_counter {
@@ -228,7 +278,7 @@ struct csv_row_counter {
 
 template <bool defer_crlf, bool count_plain_lf_blocks = false, typename OnRowEnd>
 HWY_ATTR bool scan_csv_row_ends(const uint8_t* data, size_t len, uint8_t delimiter, uint64_t base_offset,
-                                csv_structural_state& state, OnRowEnd&& on_row_end, size_t* column = nullptr) {
+                                csv_record_state& state, OnRowEnd&& on_row_end, size_t* column = nullptr) {
   // BitsFromMask exposes one bit per lane in a uint64_t, so keep blocks at most 64 bytes wide.
   const hn::CappedTag<uint8_t, 64> du8;
   const size_t lanes = hn::Lanes(du8);
@@ -256,13 +306,14 @@ HWY_ATTR bool scan_csv_row_ends(const uint8_t* data, size_t len, uint8_t delimit
     }
 
     if constexpr (count_plain_lf_blocks) {
-      if (!state.in_quotes && !state.pending_quote && !state.previous_was_cr && quote_bits == 0 &&
-          hn::AllFalse(du8, cr_mask)) {
+      if (!state.in_quotes() && !state.after_cr() && quote_bits == 0 && hn::AllFalse(du8, cr_mask)) {
         on_row_end.add_plain_lf_rows(static_cast<uint64_t>(hn::CountTrue(du8, lf_mask)));
         const uint8_t last = data[block_start + block_size - 1];
-        state.saw_row_data = last != '\n';
-        state.at_field_start = last == '\n' || last == delimiter;
-        state.previous_was_cr = false;
+        if (last == '\n') {
+          state.finish_record(last);
+        } else {
+          state.consume_unquoted_span(last == delimiter);
+        }
         continue;
       }
     }
@@ -270,52 +321,34 @@ HWY_ATTR bool scan_csv_row_ends(const uint8_t* data, size_t len, uint8_t delimit
     size_t cursor = 0;
 
     while (cursor < block_size) {
-      if (state.in_quotes) {
-        if (state.pending_quote) {
-          if (data[block_start + cursor] == '"') {
-            state.pending_quote = false;
-            state.saw_row_data = true;
-            state.at_field_start = false;
-            ++cursor;
-            continue;
+      if (state.in_quotes()) {
+        if (!state.quote_pending()) {
+          const uint64_t candidates = quote_bits & (std::numeric_limits<uint64_t>::max() << cursor);
+          if (candidates == 0) {
+            break;
           }
-          state.pending_quote = false;
-          state.in_quotes = false;
+          cursor = hwy::Num0BitsBelowLS1Bit_Nonzero64(candidates) + 1;
+          state.defer_quote();
           continue;
         }
-
-        const uint64_t candidates = quote_bits & (std::numeric_limits<uint64_t>::max() << cursor);
-        state.saw_row_data = true;
-        state.at_field_start = false;
-        if (candidates == 0) {
-          cursor = block_size;
-          continue;
-        }
-
-        cursor = hwy::Num0BitsBelowLS1Bit_Nonzero64(candidates) + 1;
-        state.pending_quote = true;
-        continue;
-      }
-
-      if (state.previous_was_cr) {
-        state.previous_was_cr = false;
-        if (data[block_start + cursor] == '\n') {
-          if constexpr (defer_crlf) {
-            const uint64_t row_end = state.deferred_cr_row_end + 1;
-            state.deferred_cr_row_end = 0;
-            if (!on_row_end(row_end)) {
-              return false;
-            }
-          }
+        if (state.resolve_quote(data[block_start + cursor], delimiter) == csv_quote_transition::escaped) {
           ++cursor;
           continue;
         }
+      }
+
+      if (state.after_cr()) {
+        const bool crlf = state.resolve_cr(data[block_start + cursor]);
         if constexpr (defer_crlf) {
-          const uint64_t row_end = state.deferred_cr_row_end;
-          state.deferred_cr_row_end = 0;
+          // The cursor is just after CR, including when CR ended the preceding input span.
+          const uint64_t row_end = base_offset + block_start + cursor + crlf;
           if (!on_row_end(row_end)) {
             return false;
           }
+        }
+        if (crlf) {
+          ++cursor;
+          continue;
         }
       }
 
@@ -326,40 +359,32 @@ HWY_ATTR bool scan_csv_row_ends(const uint8_t* data, size_t len, uint8_t delimit
         *column += std::popcount((delimiters & before_event) >> cursor);
       }
       if (candidates == 0) {
-        state.saw_row_data = true;
-        state.at_field_start = data[block_start + block_size - 1] == delimiter;
+        state.consume_unquoted_span(data[block_start + block_size - 1] == delimiter);
         cursor = block_size;
         continue;
       }
 
       const size_t event = hwy::Num0BitsBelowLS1Bit_Nonzero64(candidates);
-      if (event > cursor) {
-        state.saw_row_data = true;
-        state.at_field_start = data[block_start + event - 1] == delimiter;
-      }
-
       const uint8_t byte = data[block_start + event];
-      cursor = event + 1;
       if (byte == '"') {
-        if (state.at_field_start) {
-          state.in_quotes = true;
-          state.pending_quote = false;
+        const bool field_start = event == cursor ? state.at_field_start() : data[block_start + event - 1] == delimiter;
+        if (field_start) {
+          state.open_quote();
+        } else {
+          state.consume_unquoted_span();
         }
-        state.saw_row_data = true;
-        state.at_field_start = false;
+        cursor = event + 1;
         continue;
       }
-      state.saw_row_data = false;
-      state.at_field_start = true;
-      state.previous_was_cr = byte == '\r';
-      const uint64_t row_end = base_offset + block_start + event + 1;
+      cursor = event + 1;
+      state.finish_record(byte);
       if constexpr (defer_crlf) {
         // Safe file splits must include a following LF instead of landing inside a CRLF pair.
-        if (state.previous_was_cr) {
-          state.deferred_cr_row_end = row_end;
+        if (state.after_cr()) {
           continue;
         }
       }
+      const uint64_t row_end = base_offset + block_start + event + 1;
       if (!on_row_end(row_end)) {
         return false;
       }
@@ -428,7 +453,7 @@ std::unique_ptr<csv_split_offsets_batch> find_csv_safe_split_offsets(const char*
   std::vector<uint8_t> buffer(8 * 1024 * 1024);
   uint64_t target = file_size / shard_count;
   uint64_t absolute = 0;
-  csv_structural_state state;
+  csv_record_state state;
   const auto on_row_end = [&](uint64_t row_end) {
     if (row_end < target) {
       return true;
@@ -461,13 +486,7 @@ std::unique_ptr<csv_split_offsets_batch> find_csv_safe_split_offsets(const char*
     absolute += static_cast<uint64_t>(bytes_read);
   }
 
-  if (target < file_size && state.previous_was_cr) {
-    state.previous_was_cr = false;
-    const uint64_t row_end = state.deferred_cr_row_end;
-    state.deferred_cr_row_end = 0;
-    on_row_end(row_end);
-  }
-
+  // EOF is the final boundary, including when a CR is pending or the last record has no terminator.
   if (batch->offsets.back() != file_size) {
     batch->offsets.push_back(file_size);
   }
@@ -647,10 +666,6 @@ HWY_ATTR size_t find_strict_plain_special_simd(const uint8_t* data, size_t len, 
   return npos;
 }
 
-template <bool lf_only = false> bool is_quoted_field_terminator(uint8_t byte, uint8_t delimiter) {
-  return byte == delimiter || byte == '\n' || (!lf_only && byte == '\r');
-}
-
 uint64_t clear_mask_bits_through(uint64_t bits, size_t lane) {
   if (lane >= 63) {
     return 0;
@@ -680,7 +695,7 @@ public:
   uint64_t schema_rows() const { return physical_rows_ - empty_rows_; }
   uint64_t header_record() const { return header_record_; }
   void set_skip_empty_lines() { skip_empty_lines_ = true; }
-  bool has_pending_record() const { return saw_row_data_ || skip_state_.saw_row_data; }
+  bool has_pending_record() const { return record_.has_record_data() || skip_state_.has_record_data(); }
   void set_validation(bool strict, bool capture_header, uint64_t max_record_bytes) {
     strict_quote_syntax_ = strict;
     capture_physical_header_ = capture_header;
@@ -1017,11 +1032,7 @@ public:
     parse_failed_ = false;
     strict_expected_columns_ = 0;
     strict_expected_columns_seen_ = false;
-    in_quotes_ = false;
-    pending_quote_ = false;
-    at_field_start_ = true;
-    saw_row_data_ = false;
-    previous_was_cr_ = false;
+    record_ = {};
     emitted_rows_ = 0;
     filtered_batch_input_len_ = 0;
     filtered_batch_data_size_ = 0;
@@ -1310,7 +1321,7 @@ private:
         return true;
       }
       consumed = static_cast<size_t>(end);
-      previous_was_cr_ = skip_state_.previous_was_cr;
+      record_ = skip_state_;
       return false;
     });
     data += consumed;
@@ -1370,14 +1381,14 @@ private:
     batch->reserve(len, csv_encoding::latin1);
     mode_ = output_mode::batch;
     batch_ = batch.get();
-    allow_direct_projection_ = final && !saw_row_data_;
+    allow_direct_projection_ = final && !record_.has_record_data();
     configure(nullptr, 0, row_filter{});
     strict_quote_syntax_ = strict;
     parse_failed_ = false;
     emitted_rows_ = 0;
     parse_latin1_batch(data, len, strict);
     if (!parse_failed_ && final && !limit_reached()) {
-      finish_latin1_batch_stream(strict);
+      finish_stream<true>();
     } else if (!parse_failed_) {
       spill_unfinished_batch_row();
     }
@@ -1395,7 +1406,7 @@ private:
     batch->reserve(len, encoding_);
     mode_ = output_mode::batch;
     batch_ = batch.get();
-    allow_direct_projection_ = final && !saw_row_data_;
+    allow_direct_projection_ = final && !record_.has_record_data();
     configure(nullptr, 0, row_filter{});
     strict_quote_syntax_ = strict;
     parse_failed_ = false;
@@ -1498,7 +1509,7 @@ private:
       if (projected_fields_.size() != selected_columns_len_) {
         projected_fields_.assign(selected_columns_len_, std::string{});
       }
-    } else if (!saw_row_data_) {
+    } else if (!record_.has_record_data()) {
       // A per-write mode change may still have deferred fields in the current row.
       projected_fields_.clear();
     }
@@ -1624,65 +1635,55 @@ private:
     size_t i = 0;
     unsigned misses_left = quoted_record_miss_limit;
     while (i < len) {
-      if (in_quotes_) {
-        if (pending_quote_) {
-          if (data[i] == '"') {
-            append_latin1_batch_byte('"');
-            pending_quote_ = false;
-            saw_row_data_ = true;
-            at_field_start_ = false;
+      if (record_.in_quotes()) {
+        if (record_.quote_pending()) {
+          switch (resolve_record_quote(data[i])) {
+          case csv_quote_transition::escaped:
+            field_.push_back('"');
             ++i;
             continue;
-          }
-          if (strict && !is_quoted_field_terminator(data[i], delimiter_)) {
-            fail_parse("strict CSV quote syntax error: unescaped quote in "
-                       "quoted field");
+          case csv_quote_transition::invalid:
             return;
+          case csv_quote_transition::closed:
+            break;
           }
-          pending_quote_ = false;
-          in_quotes_ = false;
+        } else {
+          const size_t quote = find_byte_simd(data + i, len - i, '"');
+          const size_t span = quote == npos ? len - i : quote;
+          append_latin1_batch_span(data + i, span);
+          i += span;
+
+          if (i < len && data[i] == '"') {
+            record_.defer_quote();
+            ++i;
+          }
           continue;
         }
-
-        const size_t quote = find_byte_simd(data + i, len - i, '"');
-        const size_t span = quote == npos ? len - i : quote;
-        append_latin1_batch_span(data + i, span);
-        i += span;
-
-        if (i < len && data[i] == '"') {
-          pending_quote_ = true;
-          ++i;
-        }
-        continue;
       }
 
       const uint8_t byte = data[i];
-      if (previous_was_cr_ && byte == '\n') {
-        previous_was_cr_ = false;
+      if (record_.after_cr() && record_.resolve_cr(byte)) {
         ++i;
         continue;
       }
-      previous_was_cr_ = false;
 
       if (byte == delimiter_) {
         finish_latin1_batch_field();
-        saw_row_data_ = true;
+        record_.start_next_field();
         ++i;
         continue;
       }
 
-      if (byte == '\n' || byte == '\r') {
-        finish_latin1_batch_row(strict);
-        if (limit_reached() || parse_failed_) {
+      if (is_record_terminator(byte)) {
+        if (!finish_latin1_batch_row(strict, byte)) {
           return;
         }
-        previous_was_cr_ = byte == '\r';
         ++i;
         continue;
       }
 
-      if (byte == '"' && at_field_start_) {
-        if (!saw_row_data_ && current_column_ == 0 && misses_left != 0) {
+      if (byte == '"' && record_.at_field_start()) {
+        if (!record_.has_record_data() && current_column_ == 0 && misses_left != 0) {
           const size_t consumed = try_quoted_record(data + i, len - i);
           if (consumed != 0) {
             if (parse_failed_ || limit_reached()) {
@@ -1701,16 +1702,14 @@ private:
           const uint8_t terminator = data[terminator_index];
           if (terminator == delimiter_) {
             finish_latin1_batch_field();
-            saw_row_data_ = true;
+            record_.start_next_field();
             i = terminator_index + 1;
             continue;
           }
-          if (terminator == '\n' || terminator == '\r') {
-            finish_latin1_batch_row(strict);
-            if (limit_reached() || parse_failed_) {
+          if (is_record_terminator(terminator)) {
+            if (!finish_latin1_batch_row(strict, terminator)) {
               return;
             }
-            previous_was_cr_ = terminator == '\r';
             i = terminator_index + 1;
             continue;
           }
@@ -1718,9 +1717,7 @@ private:
           continue;
         }
 
-        in_quotes_ = true;
-        at_field_start_ = false;
-        saw_row_data_ = true;
+        record_.open_quote();
         ++i;
         continue;
       }
@@ -1733,6 +1730,7 @@ private:
       const size_t found = strict ? find_strict_plain_special_simd(data + i, len - i, delimiter_)
                                   : find_plain_special_simd(data + i, len - i, delimiter_);
       const size_t span = found == npos ? len - i : found;
+      record_.consume_unquoted_span();
       append_latin1_batch_span(data + i, span);
       i += span;
     }
@@ -1880,7 +1878,8 @@ private:
     return 0;
   }
 
-  // Zero leaves all parser and batch state at the record start for the general parser.
+  // Success consumes a complete LF or CRLF terminator. A miss lets the general
+  // parser resume from the same record start.
   template <quoted_record_output output_fields = quoted_record_output::all_fields>
   HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
     if (capturing_header())
@@ -2286,8 +2285,7 @@ private:
     while (len != 0 && !parse_failed_ && !limit_reached()) {
       size_t span = std::min<uint64_t>(len, max_record_bytes_ - record_bytes_);
       if (span == 0) {
-        const bool record_end = *data == '\n' || (!lf_only_ && *data == '\r');
-        if (!record_end || *data == delimiter_ || (in_quotes_ && !pending_quote_)) {
+        if (!is_record_terminator(*data, lf_only_) || *data == delimiter_ || record_.in_quoted_text()) {
           fail_parse("maxRecordBytes exceeded");
           return;
         }
@@ -2299,6 +2297,14 @@ private:
       data += span;
       len -= span;
     }
+  }
+
+  csv_quote_transition resolve_record_quote(uint8_t next, bool lf_only = false) {
+    const auto result = record_.resolve_quote(next, delimiter_, strict_quote_syntax_, lf_only);
+    if (result == csv_quote_transition::invalid) {
+      fail_parse("strict CSV quote syntax error: unescaped quote in quoted field");
+    }
+    return result;
   }
 
   template <bool try_quoted_records, bool can_borrow_fields, bool lf_only = false, bool quotes = true,
@@ -2323,73 +2329,62 @@ private:
     unsigned misses_left = quoted_record_miss_limit;
     const auto finish_borrowed_field = [this, data, len](std::string_view field, size_t terminator_index,
                                                          bool can_skip_tail) -> size_t {
-      saw_row_data_ = true;
-      at_field_start_ = false;
+      record_.consume_unquoted_span();
       const uint8_t terminator = data[terminator_index];
       size_t next_index = terminator_index + 1;
       if (terminator == delimiter_) {
         finish_field(field);
+        record_.start_next_field();
         if (can_skip_tail && row_filter_rejected()) {
           next_index += skip_rejected_row_tail(data + next_index, len - next_index);
         }
         return next_index;
       }
 
-      finish_row(field);
-      if (!parse_failed_ && !limit_reached()) {
-        previous_was_cr_ = !lf_only && terminator == '\r';
-      }
+      finish_row(field, terminator);
       return next_index;
     };
     if (can_skip_rejected_tail && row_filter_rejected()) {
       i = skip_rejected_row_tail(data, len);
     }
     while (i < len) {
-      if (quotes && in_quotes_) {
-        if (pending_quote_) {
-          if (data[i] == '"') {
+      if (quotes && record_.in_quotes()) {
+        if (record_.quote_pending()) {
+          switch (resolve_record_quote(data[i], lf_only)) {
+          case csv_quote_transition::escaped:
             append_decoded_byte('"');
-            pending_quote_ = false;
-            saw_row_data_ = true;
-            at_field_start_ = false;
             ++i;
             continue;
-          }
-          if (strict_quote_syntax_ && !is_quoted_field_terminator<lf_only>(data[i], delimiter_)) {
-            fail_parse("strict CSV quote syntax error: unescaped quote in "
-                       "quoted field");
+          case csv_quote_transition::invalid:
             return;
+          case csv_quote_transition::closed:
+            break;
           }
-          pending_quote_ = false;
-          in_quotes_ = false;
+        } else {
+          const size_t quote = find_byte_simd(data + i, len - i, '"');
+          const size_t span = quote == npos ? len - i : quote;
+          append_decoded_span(data + i, span);
+          i += span;
+
+          if (i < len && data[i] == '"') {
+            record_.defer_quote();
+            ++i;
+          }
           continue;
         }
-
-        const size_t quote = find_byte_simd(data + i, len - i, '"');
-        const size_t span = quote == npos ? len - i : quote;
-        append_decoded_span(data + i, span);
-        i += span;
-
-        if (i < len && data[i] == '"') {
-          pending_quote_ = true;
-          ++i;
-        }
-        continue;
       }
 
       const uint8_t byte = data[i];
-      if (!lf_only && previous_was_cr_ && byte == '\n') {
-        previous_was_cr_ = false;
+      if (!lf_only && record_.after_cr() && record_.resolve_cr(byte)) {
         ++i;
         if (last_row_end != nullptr)
           *last_row_end = i;
         continue;
       }
-      previous_was_cr_ = false;
 
       if (byte == delimiter_) {
         finish_field(field_);
-        saw_row_data_ = true;
+        record_.start_next_field();
         ++i;
         if (can_skip_rejected_tail && row_filter_rejected()) {
           i += skip_rejected_row_tail(data + i, len - i);
@@ -2397,21 +2392,19 @@ private:
         continue;
       }
 
-      if (byte == '\n' || (!lf_only && byte == '\r')) {
+      if (is_record_terminator(byte, lf_only)) {
         if (last_row_end != nullptr)
           *last_row_end = i + 1;
-        finish_row(field_);
-        if (parse_failed_ || limit_reached()) {
+        if (!finish_row(field_, byte)) {
           return;
         }
-        previous_was_cr_ = byte == '\r';
         ++i;
         continue;
       }
 
-      if (quotes && byte == '"' && at_field_start_) {
+      if (quotes && byte == '"' && record_.at_field_start()) {
         if constexpr (try_quoted_records) {
-          if (!saw_row_data_ && current_column_ == 0) {
+          if (!record_.has_record_data() && current_column_ == 0) {
             const size_t consumed = try_quoted_record<output_fields>(data + i, len - i);
             if (consumed != 0) {
               if (parse_failed_ || limit_reached()) {
@@ -2444,21 +2437,19 @@ private:
           const uint8_t terminator = data[terminator_index];
           if (terminator == delimiter_) {
             finish_field(field_);
-            saw_row_data_ = true;
+            record_.start_next_field();
             i = terminator_index + 1;
             if (can_skip_rejected_tail && row_filter_rejected()) {
               i += skip_rejected_row_tail(data + i, len - i);
             }
             continue;
           }
-          if (terminator == '\n' || (!lf_only && terminator == '\r')) {
+          if (is_record_terminator(terminator, lf_only)) {
             if (last_row_end != nullptr)
               *last_row_end = terminator_index + 1;
-            finish_row(field_);
-            if (parse_failed_ || limit_reached()) {
+            if (!finish_row(field_, terminator)) {
               return;
             }
-            previous_was_cr_ = terminator == '\r';
             i = terminator_index + 1;
             continue;
           }
@@ -2466,9 +2457,7 @@ private:
           continue;
         }
 
-        in_quotes_ = true;
-        at_field_start_ = false;
-        saw_row_data_ = true;
+        record_.open_quote();
         ++i;
         continue;
       }
@@ -2480,7 +2469,7 @@ private:
 
       const size_t span = find_plain_span<lf_only>(data + i, len - i);
       if (can_borrow_fields && can_borrow_current_filter_field() && span < len - i &&
-          is_quoted_field_terminator<lf_only>(data[i + span], delimiter_)) {
+          is_quoted_field_terminator(data[i + span], delimiter_, lf_only)) {
         const std::string_view field(reinterpret_cast<const char*>(data + i), span);
         i = finish_borrowed_field(field, i + span, can_skip_rejected_tail);
         if (parse_failed_ || limit_reached()) {
@@ -2496,38 +2485,20 @@ private:
   size_t skip_rejected_row_tail(const uint8_t* data, size_t len) {
     // A definitive false result cannot be changed by later fields. Retain the tolerant
     // quote state while skipping their boundaries; strict syntax still uses parse().
-    csv_structural_state state{
-        .in_quotes = in_quotes_,
-        .pending_quote = pending_quote_,
-        .at_field_start = at_field_start_,
-        .previous_was_cr = previous_was_cr_,
-        .saw_row_data = saw_row_data_,
-    };
     size_t consumed = len;
-    const bool unfinished = scan_csv_row_ends<false>(data, len, delimiter_, 0, state, [&](uint64_t row_end) {
+    const bool unfinished = scan_csv_row_ends<false>(data, len, delimiter_, 0, record_, [&](uint64_t row_end) {
       consumed = static_cast<size_t>(row_end);
       return false;
     });
-    in_quotes_ = state.in_quotes;
-    pending_quote_ = state.pending_quote;
-    at_field_start_ = state.at_field_start;
-    previous_was_cr_ = state.previous_was_cr;
-    saw_row_data_ = state.saw_row_data;
     if (!unfinished) {
-      finish_row(field_);
+      finish_row(field_, record_.after_cr() ? '\r' : '\n');
     }
     return consumed;
   }
 
   void parse_count_only(const uint8_t* data, size_t len) {
     const uint64_t before = emitted_rows_;
-    csv_structural_state state{
-        .in_quotes = in_quotes_,
-        .pending_quote = pending_quote_,
-        .at_field_start = at_field_start_,
-        .previous_was_cr = previous_was_cr_,
-        .saw_row_data = saw_row_data_,
-    };
+    auto state = record_;
     if (fixed_columns_ != 0) {
       scan_csv_row_ends<false>(
           data, len, delimiter_, 0, state,
@@ -2558,11 +2529,7 @@ private:
     }
     if (fixed_columns_ == 0)
       physical_rows_ += emitted_rows_ - before;
-    in_quotes_ = state.in_quotes;
-    pending_quote_ = state.pending_quote;
-    at_field_start_ = state.at_field_start;
-    previous_was_cr_ = state.previous_was_cr;
-    saw_row_data_ = state.saw_row_data;
+    record_ = state;
   }
 
   template <bool lf_only = false> size_t find_plain_span(const uint8_t* data, size_t len) const {
@@ -2605,7 +2572,7 @@ private:
           quote_bits = clear_mask_bits_through(quote_bits, lane + 1);
           continue;
         }
-        if (is_quoted_field_terminator<lf_only>(next, delimiter_)) {
+        if (is_quoted_field_terminator(next, delimiter_, lf_only)) {
           return quote;
         }
         return npos;
@@ -2632,7 +2599,7 @@ private:
         i += 2;
         continue;
       }
-      if (is_quoted_field_terminator<lf_only>(next, delimiter_)) {
+      if (is_quoted_field_terminator(next, delimiter_, lf_only)) {
         return i;
       }
       return npos;
@@ -2642,23 +2609,13 @@ private:
   }
 
   void append_latin1_batch_span(const uint8_t* data, size_t len) {
-    if (len == 0) {
-      return;
+    if (len != 0) {
+      append_latin1(field_, data, len);
     }
-    saw_row_data_ = true;
-    at_field_start_ = false;
-    append_latin1(field_, data, len);
-  }
-
-  void append_latin1_batch_byte(uint8_t byte) {
-    saw_row_data_ = true;
-    at_field_start_ = false;
-    field_.push_back(static_cast<char>(byte));
   }
 
   void append_latin1_batch_quoted_field(const uint8_t* data, size_t close_quote) {
-    saw_row_data_ = true;
-    at_field_start_ = false;
+    record_.consume_unquoted_span();
 
     if (!complete_quoted_field_has_escape_) {
       append_latin1(field_, data + 1, close_quote - 1);
@@ -2680,12 +2637,17 @@ private:
   void append_decoded_byte(uint8_t byte) { append_decoded_span(&byte, 1); }
 
   bool can_borrow_current_filter_field() const {
-    return is_filter_column(current_column_) && encoding_ == csv_encoding::utf8 && at_field_start_ && field_.empty() &&
-           !field_in_arena_ && !row_filter_rejected();
+    return is_filter_column(current_column_) && encoding_ == csv_encoding::utf8 && record_.at_field_start() &&
+           field_.empty() && !field_in_arena_ && !row_filter_rejected();
   }
 
   void append_plain_span(const uint8_t* data, size_t len, size_t remaining) {
-    if (can_append_complete_plain_field_to_arena(len, remaining)) {
+    if (len == 0) {
+      return;
+    }
+    const bool to_arena = can_append_complete_plain_field_to_arena(len, remaining);
+    record_.consume_unquoted_span();
+    if (to_arena) {
       append_utf8_span_to_arena(data, len);
       return;
     }
@@ -2697,9 +2659,6 @@ private:
     if (len == 0) {
       return;
     }
-    saw_row_data_ = true;
-    at_field_start_ = false;
-
     if (!should_capture_current_field()) {
       return;
     }
@@ -2714,8 +2673,8 @@ private:
 
   bool can_append_complete_plain_field_to_arena(size_t len, size_t remaining) const {
     return !capturing_header() && mode_ == output_mode::batch && encoding_ == csv_encoding::utf8 && batch_ != nullptr &&
-           (!use_deferred_rows() || can_append_direct_projection_to_arena()) && at_field_start_ && field_.empty() &&
-           !field_in_arena_ && len < remaining;
+           (!use_deferred_rows() || can_append_direct_projection_to_arena()) && record_.at_field_start() &&
+           field_.empty() && !field_in_arena_ && len < remaining;
   }
 
   bool can_append_direct_projection_to_arena() const {
@@ -2724,17 +2683,12 @@ private:
   }
 
   void append_utf8_span_to_arena(const uint8_t* data, size_t len) {
-    saw_row_data_ = true;
-    at_field_start_ = false;
     field_in_arena_ = true;
-    if (len != 0) {
-      batch_->data.append(reinterpret_cast<const char*>(data), len);
-    }
+    batch_->data.append(reinterpret_cast<const char*>(data), len);
   }
 
   void append_complete_quoted_field(const uint8_t* data, size_t close_quote) {
-    saw_row_data_ = true;
-    at_field_start_ = false;
+    record_.consume_unquoted_span();
 
     if (!should_capture_current_field()) {
       return;
@@ -2795,7 +2749,6 @@ private:
     }
     field_.clear();
     field_in_arena_ = false;
-    at_field_start_ = true;
     ++current_column_;
   }
 
@@ -2806,13 +2759,11 @@ private:
     batch_->row_offsets.push_back(batch_->field_offsets.size() - 1);
   }
 
-  void finish_latin1_batch_row(bool strict) {
-    if (!saw_row_data_) {
-      if (skip_empty_lines_) {
-        skip_empty_record();
-        return;
-      }
-      at_field_start_ = true;
+  bool finish_latin1_batch_row(bool strict, uint8_t terminator) {
+    if (!record_.has_record_data() && skip_empty_lines_) {
+      skip_empty_record();
+      record_.finish_record(terminator);
+      return true;
     }
 
     finish_latin1_batch_field();
@@ -2824,7 +2775,10 @@ private:
     }
     finish_latin1_batch_offsets(strict);
     if (parse_failed_) {
-      return;
+      if (record_.has_record_data()) {
+        record_.start_next_field();
+      }
+      return false;
     }
     if (rows_to_skip_ != 0) {
       --rows_to_skip_;
@@ -2834,28 +2788,9 @@ private:
     }
     ++physical_rows_;
     reset_row_state();
-    saw_row_data_ = false;
-    at_field_start_ = true;
-  }
-
-  void finish_latin1_batch_stream(bool strict) {
-    if (pending_quote_) {
-      pending_quote_ = false;
-      in_quotes_ = false;
-    }
-    if (in_quotes_) {
-      if (strict) {
-        fail_parse("strict CSV quote syntax error: unterminated quoted field");
-        return;
-      }
-      in_quotes_ = false;
-    }
-    if (saw_row_data_) {
-      finish_latin1_batch_row(strict);
-    } else if (rows_to_skip_ != 0 && skip_state_.saw_row_data) {
-      --rows_to_skip_;
-      skip_state_ = {};
-    }
+    const bool more = !limit_reached();
+    record_.finish_record(more ? terminator : '\n');
+    return more;
   }
 
   template <typename Field> void finish_field(Field& field) {
@@ -2875,34 +2810,30 @@ private:
     }
     field_.clear();
     field_in_arena_ = false;
-    at_field_start_ = true;
     ++current_column_;
   }
 
-  template <typename Field> void finish_row(Field& field) {
-    if (!saw_row_data_) {
-      if (skip_empty_lines_) {
-        skip_empty_record();
-        return;
+  template <typename Field> bool finish_row(Field& field, uint8_t terminator) {
+    if (!record_.has_record_data() && skip_empty_lines_) {
+      skip_empty_record();
+    } else {
+      finish_field(field);
+      // Count every physical field before deciding whether to emit the row.
+      if (fixed_columns_ != 0 && current_column_ != fixed_columns_) {
+        fail_parse("fixed row column count mismatch", current_column_);
+      } else if (!strict_quote_syntax_ || valid_strict_width(current_column_)) {
+        if (capturing_header()) {
+          header_record_ = physical_rows_ + 1;
+          skipped_header_->row_offsets.push_back(current_column_);
+        }
+        emit_matching_row();
+        ++physical_rows_;
       }
-      at_field_start_ = true;
+      reset_row_state();
     }
-
-    finish_field(field);
-    // Count every physical field before deciding whether to emit the row.
-    if (fixed_columns_ != 0 && current_column_ != fixed_columns_) {
-      fail_parse("fixed row column count mismatch", current_column_);
-    } else if (!strict_quote_syntax_ || valid_strict_width(current_column_)) {
-      if (capturing_header()) {
-        header_record_ = physical_rows_ + 1;
-        skipped_header_->row_offsets.push_back(current_column_);
-      }
-      emit_matching_row();
-      ++physical_rows_;
-    }
-    reset_row_state();
-    saw_row_data_ = false;
-    at_field_start_ = true;
+    const bool more = !parse_failed_ && !limit_reached();
+    record_.finish_record(more ? terminator : '\n');
+    return more;
   }
 
   void emit_matching_row() {
@@ -3316,7 +3247,7 @@ private:
   }
 
   void spill_unfinished_direct_projection_row() {
-    if (batch_ == nullptr || !saw_row_data_ || !direct_projection_) {
+    if (batch_ == nullptr || !record_.has_record_data() || !direct_projection_) {
       return;
     }
     const size_t field_start = batch_->row_offsets.back() + 1;
@@ -3335,7 +3266,8 @@ private:
   }
 
   void spill_unfinished_batch_row() {
-    if (batch_ == nullptr || !saw_row_data_ || projection_enabled_ || !filters_.empty() || deferred_batch_row_) {
+    if (batch_ == nullptr || !record_.has_record_data() || projection_enabled_ || !filters_.empty() ||
+        deferred_batch_row_) {
       return;
     }
 
@@ -3384,23 +3316,24 @@ private:
     return true;
   }
 
-  void finish_stream() {
-    if (pending_quote_) {
-      pending_quote_ = false;
-      in_quotes_ = false;
-    }
-    if (in_quotes_) {
-      if (strict_quote_syntax_) {
-        fail_parse("strict CSV quote syntax error: unterminated quoted field");
-        return;
+  template <bool latin1_batch = false> void finish_stream() {
+    switch (record_.at_eof(strict_quote_syntax_)) {
+    case csv_eof_action::unterminated_quote:
+      fail_parse("strict CSV quote syntax error: unterminated quoted field");
+      break;
+    case csv_eof_action::finish_record:
+      if constexpr (latin1_batch) {
+        finish_latin1_batch_row(strict_quote_syntax_, '\n');
+      } else {
+        finish_row(field_, '\n');
       }
-      in_quotes_ = false;
-    }
-    if (saw_row_data_) {
-      finish_row(field_);
-    } else if (rows_to_skip_ != 0 && skip_state_.saw_row_data) {
-      --rows_to_skip_;
-      skip_state_ = {};
+      break;
+    case csv_eof_action::none:
+      if (rows_to_skip_ != 0 && skip_state_.has_record_data()) {
+        --rows_to_skip_;
+        skip_state_ = {};
+      }
+      break;
     }
   }
 
@@ -3474,11 +3407,7 @@ private:
   std::vector<in_filter_cache> in_filter_caches_;
   std::vector<regex_filter_cache> regex_filter_caches_;
   std::string error_;
-  bool in_quotes_ = false;
-  bool pending_quote_ = false;
-  bool at_field_start_ = true;
-  bool saw_row_data_ = false;
-  bool previous_was_cr_ = false;
+  csv_record_state record_;
   size_t current_column_ = 0;
   std::vector<bool> row_filter_seen_;
   std::vector<bool> row_filter_matched_;
@@ -3495,7 +3424,7 @@ private:
   uint64_t initial_limit_ = std::numeric_limits<uint64_t>::max();
   uint64_t rows_to_skip_ = 0;
   uint64_t rows_left_ = std::numeric_limits<uint64_t>::max();
-  csv_structural_state skip_state_;
+  csv_record_state skip_state_;
   bool capture_header_ = false;
   std::unique_ptr<csv_batch> skipped_header_;
 };

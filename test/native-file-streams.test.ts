@@ -4,7 +4,14 @@ import {
   test,
 } from 'bun:test';
 import {
+  mkdtemp,
+  rm,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
   csv,
+  NativeCsvParser,
   parseCsvBuffer,
 } from '../src/index.ts';
 import {
@@ -28,6 +35,77 @@ describe('NativeCsvParser file streams', () => {
     expect(csv.findCsvSafeSplitOffsets(crlfPath, 2, { delimiter: ';' })).toEqual([0, 15, 20]);
     expect(csv.findCsvSafeSplitOffsets(crlfPath, 4, { delimiter: ';' })).toEqual([0, 5, 15, 20]);
     expect(csv.findCsvSafeSplitOffsets(escapedPath, 2, { delimiter: ';' })).toEqual([0, 12, 18]);
+  });
+
+  test.each(['utf8', 'latin1'] as const)('parsing, counting, and sharding agree on %s record boundaries', async (encoding) => {
+    const records = [
+      { bytes: 'alpha;"one\r\ntwo"\r\n', fields: ['alpha', 'one\r\ntwo'] },
+      { bytes: '"a""b";"café"\r', fields: ['a"b', 'café'] },
+      { bytes: '"after";"cr"\n', fields: ['after', 'cr'] },
+      { bytes: '\r\n', fields: [''] },
+      { bytes: 'bare"quote;"prefix"suffix\n', fields: ['bare"quote', 'prefixsuffix'] },
+      { bytes: ';"end"', fields: ['', 'end'] },
+    ];
+    const chunks = records.map(({ bytes }) => Buffer.from(bytes, encoding));
+    const input = Buffer.concat(chunks);
+    const expected = records.map(({ fields }) => fields);
+    const options = { delimiter: ';', encoding } as const;
+    for (let split = 0; split <= input.length; ++split) {
+      const first = input.subarray(0, split);
+      const second = input.subarray(split);
+      using parser = new NativeCsvParser(options);
+      using counter = new NativeCsvParser(options);
+      expect([...parser.write(first), ...parser.write(second), ...parser.end()]).toEqual(expected);
+      expect(counter.writeCount(first) + counter.writeCount(second) + counter.endCount()).toBe(expected.length);
+    }
+
+    const directory = await mkdtemp(join(tmpdir(), 'csv-record-boundaries-'));
+    try {
+      const path = join(directory, 'records.csv');
+      await Bun.write(path, input);
+      const boundaries = [0];
+      let offset = 0;
+      for (const chunk of chunks) {
+        offset += chunk.length;
+        boundaries.push(offset);
+      }
+      const offsets = csv.findCsvSafeSplitOffsets(path, Number.MAX_SAFE_INTEGER, options);
+      expect(offsets).toEqual(boundaries);
+      const shards = csv.findCsvSafeShards(path, 3, options);
+      expect(shards.flatMap(({ start, end }) => parseCsvBuffer(input.subarray(start, end + 1), options))).toEqual(expected);
+      expect(await csv.count(path, options)).toBe(expected.length);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps a CRLF together across the native shard scanner read boundary', async () => {
+    const readSize = 8 * 1024 * 1024;
+    const field = 'a'.repeat(readSize - 1);
+    const input = Buffer.from(`${field}\r\nnext\rlast\n`);
+    const options = { delimiter: ';' } as const;
+    const directory = await mkdtemp(join(tmpdir(), 'csv-record-boundaries-'));
+    try {
+      const path = join(directory, 'records.csv');
+      await Bun.write(path, input);
+      expect(csv.findCsvSafeSplitOffsets(path, Number.MAX_SAFE_INTEGER, options)).toEqual([
+        0,
+        readSize + 1,
+        readSize + 6,
+        input.length,
+      ]);
+
+      const first = input.subarray(0, readSize);
+      const second = input.subarray(readSize);
+      using parser = new NativeCsvParser(options);
+      using counter = new NativeCsvParser(options);
+      expect(parser.write(first)).toEqual([[field]]);
+      expect(parser.write(second, true)).toEqual([['next'], ['last']]);
+      expect(counter.writeCount(first)).toBe(1);
+      expect(counter.writeCount(second, true)).toBe(2);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   test('shards BOM-prefixed UTF-8 without splitting the first record', async () => {
