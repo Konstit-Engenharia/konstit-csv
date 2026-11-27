@@ -6,11 +6,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { validateChunkSize } from './normalize.js';
 import type { CsvZipCompression } from './types.js';
 import {
   NativeZipReader,
   readZipDirectory,
-  validateZipChunkSize,
   type ZipSource,
 } from './zip-reader.js';
 
@@ -43,11 +43,11 @@ export async function* readZipEntryChunks(
   readAhead = false,
   onEntryName?: (name: string) => void,
 ): AsyncGenerator<Uint8Array, void> {
-  const outputSize = validateZipChunkSize(chunkSize);
+  validateChunkSize(chunkSize);
   await using resources = new AsyncDisposableStack();
   const reader = await withZipEntry(path, options, resources, (entry) => entry);
   onEntryName?.(reader.entryName);
-  yield* reader.chunks(outputSize, readAhead);
+  yield* reader.chunks(chunkSize, readAhead);
 }
 
 /** Resolve a selector and keep its staged archives and reader open in the caller's scope. */

@@ -332,7 +332,7 @@ export type CsvInput = string | AsyncIterable<Uint8Array>;
 export interface CsvFileOptions extends CsvParserOptions<CsvFileEncoding> {
   /** Defaults to `'auto'`, probing up to 64 KiB after decompression, independently of the delimiter. */
   readonly encoding?: CsvFileEncoding;
-  /** Read-stream chunk size in bytes. Defaults to 1 MiB. */
+  /** Read-stream chunk size from 1 byte through 64 MiB. Defaults to 1 MiB. */
   readonly chunkSize?: number;
   /** Compression format or ZIP entry selection. Defaults to `'auto'`; `'none'` skips detection. */
   readonly compression?: CsvCompression;
@@ -494,7 +494,7 @@ interface CsvOperationOptions extends CsvRowSelectionOptions {
   readonly requireHeader?: boolean;
   /** Minimum number of data rows after the header, checked in strict mode. */
   readonly minDataRows?: number;
-  /** Read-stream chunk size in bytes. Defaults to 1 MiB. Used by file operations only. */
+  /** Read-stream chunk size from 1 byte through 64 MiB for file and stream operations. Defaults to 1 MiB. */
   readonly chunkSize?: number;
 }
 

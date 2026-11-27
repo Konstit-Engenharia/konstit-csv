@@ -178,10 +178,6 @@ export function readZipDirectory(source: ZipSource): string[] {
   }
 }
 
-export function validateZipChunkSize(chunkSize: number): number {
-  return positiveUint32(chunkSize, 'ZIP output chunk size');
-}
-
 function positiveSafeInteger(value: number, label: string): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new RangeError(`${label} must be a positive safe integer`);

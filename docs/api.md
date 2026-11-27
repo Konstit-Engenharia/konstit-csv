@@ -152,7 +152,9 @@ for await (
 }
 ```
 
-`maxRecordBytes` accepts a positive safe integer. It counts parser-input bytes after decompression and any transcoding, including field separators, quotes, escaped quotes, and embedded newlines. It excludes the terminating LF, CR, or CRLF according to the selected dialect. The limit applies to skipped and rejected records across chunk boundaries. The default is unlimited. `chunkSize` controls file reads independently.
+`maxRecordBytes` accepts a positive safe integer. It counts parser-input bytes after decompression and any transcoding, including field separators, quotes, escaped quotes, and embedded newlines. It excludes the terminating LF, CR, or CRLF according to the selected dialect. The limit applies to skipped and rejected records across chunk boundaries. The default is unlimited.
+
+`chunkSize` accepts whole byte counts from 1 through 64 MiB (67,108,864 bytes) and defaults to 1 MiB.
 
 An explicit delimiter must fit in one parser byte. UTF-8 and transcoded input accept ASCII delimiters. Native Latin-1 also accepts single-byte values through U+00FF.
 

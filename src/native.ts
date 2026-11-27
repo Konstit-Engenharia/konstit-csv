@@ -34,6 +34,7 @@ export const EMPTY_BUFFER = EMPTY_BUFFER_STORAGE.subarray(0, 0);
 // Native projection and filter-offset APIs require a non-null pointer even when their element count is zero.
 export const EMPTY_U32 = new Uint32Array(1);
 export const DEFAULT_CHUNK_SIZE = 1024 * 1024;
+export const MAX_CHUNK_SIZE = 64 * 1024 * 1024;
 
 const CSV_SYMBOLS = {
   // C signature:

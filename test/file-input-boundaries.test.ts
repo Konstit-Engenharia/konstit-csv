@@ -25,6 +25,8 @@ import {
   probeCsvFileFormat,
   readCsvFileChunks,
 } from '../src/file-stream.ts';
+import { parseCsvFile } from '../src/files.ts';
+import { readGzipFileChunks } from '../src/gzip-reader.ts';
 import { inspectCsvFile } from '../src/inspect-file.ts';
 import { native } from '../src/native.ts';
 import { CsvStrictSchemaValidator } from '../src/strict-schema.ts';
@@ -230,17 +232,36 @@ test('explicit and detected gzip use the decompression stream for a FIFO', async
   expect(create).not.toHaveBeenCalled();
 });
 
+test('file APIs accept a 64 MiB chunk size and reject larger requests before reading', async () => {
+  const path = join(directory, 'chunk-size.csv');
+  await Bun.write(path, 'a,b\n1,2\n');
+  expect((await Array.fromAsync(csv.rows(path, { chunkSize: 67_108_864 }))).flat()).toEqual([['a', 'b'], ['1', '2']]);
+
+  const missingPath = join(directory, 'missing.csv');
+  const options = { chunkSize: 67_108_865, delimiter: ',', encoding: 'utf8' } as const;
+  const error = { name: 'RangeError', message: 'chunkSize must be at most 64 MiB' };
+  await assert.rejects(csv.rows(missingPath, { ...options, limit: 0 }).next(), error);
+  await assert.rejects(parseCsvFile(missingPath, { ...options, compression: 'none' }).next(), error);
+  await assert.rejects(csv.batches(missingPath, { ...options, compression: 'brotli' }).next(), error);
+  await assert.rejects(csv.count(missingPath, { ...options, compression: 'gzip' }), error);
+  await assert.rejects(csv.count(missingPath, { ...options, compression: zipOptions }), error);
+
+  const input = {
+    [Symbol.asyncIterator](): never {
+      throw new Error('stream must not be read');
+    },
+  };
+  await assert.rejects(csv.rows(input, options).next(), error);
+});
+
 test('native gzip validates chunk sizes before creating a reader', async () => {
   const path = join(directory, 'invalid-gzip-chunk-size.csv.gz');
   await Bun.write(path, Bun.gzipSync('a,b\n'));
+  await using file = await open(path, 'r');
   using create = spyOn(native.symbols, 'csv_gzip_reader_create');
   create.mockReturnValue(null);
-  for (const chunkSize of [0, 1.5, 2 ** 32]) {
-    const chunks = readCsvFileChunks(path, { compression: 'gzip', chunkSize });
-    await assert.rejects(chunks[Symbol.asyncIterator]().next(), {
-      name: 'RangeError',
-      message: 'gzip chunkSize must be a positive integer no larger than 4294967295',
-    });
+  for (const chunkSize of [0, 1.5, 67_108_865]) {
+    assert.throws(() => readGzipFileChunks(file.fd, chunkSize, false).next(), RangeError);
   }
   expect(create).not.toHaveBeenCalled();
 });
@@ -400,6 +421,7 @@ test('compressed probe stops at its sample limit without counting a partial CRLF
 });
 
 test('ZIP reader rejects invalid paths and limits before opening an archive', async () => {
+  await assert.rejects(readZipEntryChunks(zip, zipOptions, 67_108_865).next(), /chunkSize must be at most 64 MiB/);
   await assert.rejects(readZipEntryChunks('bad\0path', zipOptions, 8).next(), /null byte/);
   await assert.rejects(readZipEntryChunks(zip, { ...zipOptions, maxDecompressedBytes: 0 }, 8).next(), /positive safe integer/);
   await assert.rejects(readZipEntryChunks(zip, { ...zipOptions, maxCompressionRatio: 2 ** 32 }, 8).next(), /4294967295/);

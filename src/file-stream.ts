@@ -25,6 +25,7 @@ import {
   hasUtf8Bom,
   resolveInputEncoding,
   UTF8_BOM,
+  validateChunkSize,
   validateCsvDialect,
 } from './normalize.js';
 import { snapshotCsvOptions } from './options-snapshot.js';
@@ -104,8 +105,8 @@ function usesPlainFileReadAhead(mode: FileReadMode): boolean {
   return mode === 'read-ahead' || mode === 'count';
 }
 
-function usesSmallPlainFileRead(mode: FileReadMode, chunkSize: number): boolean {
-  return (mode === 'read-ahead' || mode === 'batches') && Number.isSafeInteger(chunkSize) && chunkSize > 0;
+function usesSmallPlainFileRead(mode: FileReadMode): boolean {
+  return mode === 'read-ahead' || mode === 'batches';
 }
 
 export async function prepareCsvFileInput(
@@ -116,6 +117,8 @@ export async function prepareCsvFileInput(
 ): Promise<CsvFileInput> {
   const options = snapshotCsvOptions(suppliedOptions);
   validateCsvDialect(options);
+  const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  validateChunkSize(chunkSize);
   const configuredDelimiter = options.delimiter ?? 'auto';
   const autoEncoding = options.encoding === undefined || options.encoding === 'auto';
   // The encoding probe needs the original bytes after decompression.
@@ -130,7 +133,7 @@ export async function prepareCsvFileInput(
   const source = (): AsyncIterable<Uint8Array> => {
     const chunks = typeof path === 'string'
       ? readCsvFileChunks(path, options, readMode, onZipEntryName)
-      : readCsvByteStream(path, options);
+      : readCsvByteStream(path, options, chunkSize);
     if (!autoEncoding && inputEncoding === 'utf8' && readMode !== 'raw-records') {
       return stripUtf8StreamBom(chunks);
     }
@@ -160,7 +163,7 @@ export async function prepareCsvFileInput(
   const reusesReadBuffer = typeof inputEncoding === 'string' && (
     typeof path !== 'string' || (readMode !== 'stream' && (compression === 'auto' || compression === 'gzip'))
     || (usesPlainFileReadAhead(readMode) && compression === 'none')
-    || (isZipCompression(compression) && useZipReadAhead(readMode, options.chunkSize ?? DEFAULT_CHUNK_SIZE))
+    || (isZipCompression(compression) && useZipReadAhead(readMode, chunkSize))
   );
   const bufferedChunks: Uint8Array[] = [];
   let bufferedByteLength = 0;
@@ -231,10 +234,9 @@ export async function prepareCsvFileInput(
 }
 
 async function* readPlainFileChunks(path: string, chunkSize: number, mode: FileReadMode): AsyncGenerator<Uint8Array, void> {
-  validateReadAheadChunkSize(chunkSize);
   await using file = await open(path, 'r');
   const stats = await file.stat();
-  const smallRead = usesSmallPlainFileRead(mode, chunkSize) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
+  const smallRead = usesSmallPlainFileRead(mode) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
   if (smallRead !== undefined) {
     const bytes = await smallRead;
     if (bytes.length <= stats.size) {
@@ -247,12 +249,6 @@ async function* readPlainFileChunks(path: string, chunkSize: number, mode: FileR
   yield* smallRead === undefined && usesPlainFileReadAhead(mode)
     ? readAheadOpenFileChunks(file, chunkSize, stats.isFile())
     : file.createReadStream({ highWaterMark: chunkSize, autoClose: false, start: smallRead === undefined ? undefined : 0 });
-}
-
-function validateReadAheadChunkSize(chunkSize: number): void {
-  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
-    throw new RangeError('chunkSize must be a positive safe integer');
-  }
 }
 
 async function* readAheadOpenFileChunks(
@@ -293,6 +289,7 @@ export function readCsvFileChunks(
 ): AsyncIterable<Uint8Array> {
   const options = snapshotCsvOptions(suppliedOptions);
   const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  validateChunkSize(chunkSize);
   const compression = options.compression ?? 'auto';
   const zipReadAhead = useZipReadAhead(readMode, chunkSize);
   if (isZipCompression(compression)) {
@@ -302,7 +299,7 @@ export function readCsvFileChunks(
     return readAutoDetectedCsvFileChunks(path, chunkSize, readMode, zipReadAhead);
   }
   if (compression === 'none') {
-    return usesPlainFileReadAhead(readMode) || usesSmallPlainFileRead(readMode, chunkSize)
+    return usesPlainFileReadAhead(readMode) || usesSmallPlainFileRead(readMode)
       ? readPlainFileChunks(path, chunkSize, readMode)
       : createReadStream(path, { highWaterMark: chunkSize });
   }
@@ -318,10 +315,9 @@ function isZipCompression(compression: CsvCompression): compression is CsvZipCom
 
 async function* readCsvByteStream(
   input: AsyncIterable<Uint8Array>,
-  options: Pick<CsvFileOptions, 'chunkSize' | 'compression'>,
+  options: Pick<CsvFileOptions, 'compression'>,
+  chunkSize: number,
 ): AsyncGenerator<Uint8Array, void> {
-  const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
-  validateReadAheadChunkSize(chunkSize);
   const compression = options.compression ?? 'auto';
   if (isZipCompression(compression)) {
     throw new Error('ZIP input requires a regular file');
@@ -839,13 +835,10 @@ async function* readAutoDetectedCsvFileChunks(
   zipReadAhead: boolean,
 ): AsyncGenerator<Uint8Array, void> {
   const reusesBuffer = readMode === 'read-ahead';
-  if (reusesBuffer) {
-    validateReadAheadChunkSize(chunkSize);
-  }
   await using file = await open(path, 'r');
   const stats = await file.stat();
   const regularFile = stats.isFile();
-  const smallRead = usesSmallPlainFileRead(readMode, chunkSize) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
+  const smallRead = usesSmallPlainFileRead(readMode) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
   const raw = (): AsyncIterable<Uint8Array<ArrayBuffer>> =>
     reusesBuffer && smallRead === undefined
       ? readAheadOpenFileChunks(file, chunkSize, regularFile)
@@ -878,7 +871,6 @@ async function* readAutoDetectedCsvFileChunks(
       );
     }
     if (regularFile && compression === undefined && readMode === 'count') {
-      validateReadAheadChunkSize(chunkSize);
       yield* readAheadOpenFileChunks(file, chunkSize, true);
       return;
     }

@@ -17,6 +17,7 @@ import {
   runProbe,
 } from './cli-command.js';
 import { MAX_INSPECTION_SAMPLE_SIZE } from './inspect-file.js';
+import { MAX_CHUNK_SIZE } from './native.js';
 import {
   MAX_COLUMN_INDEX,
   normalizeColumns,
@@ -82,7 +83,7 @@ const encodingParser = {
 const positiveUint32 = parsers.range(1, 0xffff_ffff, { integer: true });
 const rowCount = parsers.range(0, Number.MAX_SAFE_INTEGER, { integer: true });
 const positiveByteSize = parsers.refine(parsers.byteSize, (bytes) => bytes > 0, 'expected at least 1 byte');
-const chunkSize = parsers.refine(positiveByteSize, (bytes) => bytes <= 64 * 1024 * 1024, 'expected at most 64 MiB');
+const chunkSize = parsers.refine(positiveByteSize, (bytes) => bytes <= MAX_CHUNK_SIZE, 'expected at most 64 MiB');
 const sampleSize = parsers.refine(positiveByteSize, (bytes) => bytes <= MAX_INSPECTION_SAMPLE_SIZE, 'expected at most 1 MiB');
 const inputDelimiter = parsers.regex(/^(?:auto|[\p{ASCII}--["\r\n]])$/v);
 const linesDelimiter = parsers.regex(/^(?:auto|[[\p{ASCII}\u0080-\u00ff]--["\r\n]])$/v);
@@ -114,6 +115,7 @@ const compression = option('compression', parsers.enum(['auto', 'none', 'gzip', 
 
 const filePath = positional('path', parsers.string, { required: true, valueHint: 'file', describe: 'Input file path, or - for stdin' });
 const fileArgs = [
+  option('chunk-size', chunkSize, { describe: 'Read 1 B through 64 MiB per chunk (default: 1MiB). Example: 256KiB' }),
   option('skip-rows', rowCount, { valueName: 'N', describe: 'Skip the first N input records before filtering, including any header' }),
   flag('skip-empty-lines', { describe: 'Ignore records with no bytes before their terminator' }),
   zipEntry,
@@ -183,7 +185,6 @@ const count = command('count', {
     delimiter,
     encoding,
     compression,
-    option('chunk-size', chunkSize, { describe: 'Read 1 B through 64 MiB per chunk (default: 1MiB). Example: 256KiB' }),
     ...fileArgs,
   ],
   camelCaseArgs: true,
@@ -218,7 +219,6 @@ const lines = command('lines', {
     }),
     encoding,
     compression,
-    option('chunk-size', positiveByteSize, { describe: 'Input read size (default: 1MiB). Example: 256KiB' }),
     ...fileArgs,
     flag('headers', { describe: 'Read column names from the input header and omit that record' }),
     option(

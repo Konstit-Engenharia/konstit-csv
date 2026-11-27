@@ -2,6 +2,7 @@ import {
   native,
   type NativePointer,
 } from './native.js';
+import { validateChunkSize } from './normalize.js';
 
 const gzipReaderFinalizer = new FinalizationRegistry<NativePointer>(native.symbols.csv_gzip_reader_destroy);
 
@@ -12,9 +13,7 @@ export function* readGzipFileChunks(
   reuseBuffer: boolean,
   readAhead = true,
 ): Generator<Uint8Array, void> {
-  if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > 0xffff_ffff) {
-    throw new RangeError('gzip chunkSize must be a positive integer no larger than 4294967295');
-  }
+  validateChunkSize(chunkSize);
   const handle = native.symbols.csv_gzip_reader_create(fd);
   if (handle === null) {
     throw new Error('failed to create native gzip reader');

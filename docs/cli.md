@@ -367,7 +367,7 @@ diagnostic on stderr and exit with code 2 before opening the input file.
 | ---------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `--delimiter <value>`              | One single-byte input separator, or `auto` (the default) to infer it.                           |
 | `--encoding <value>`               | A `Bun.Encoding` label, `cp949`, or `auto` (the default) to infer the input encoding.           |
-| `--chunk-size <bytes>`             | Positive input chunk size. Defaults to 1 MiB. `count` accepts up to 64 MiB.                     |
+| `--chunk-size <bytes>`             | Input chunk size from 1 byte through 64 MiB. Defaults to 1 MiB.                                 |
 | `--skip-rows <N>`                  | Skip the first N input records, including any header, before filtering. Defaults to 0.          |
 | `--skip-empty-lines`               | Ignore records with no bytes before their terminator, including during strict validation.       |
 | `--compression <format>`           | `auto` (default), `none`, `gzip`, `deflate`, `deflate-raw`, `brotli`, `zstd`, or `zip`.         |

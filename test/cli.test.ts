@@ -231,12 +231,17 @@ describe('csv CLI', () => {
     );
   });
 
-  test('lines accepts chunk sizes above 64 MiB', async () => {
+  test('lines accepts 64 MiB and rejects larger chunk sizes', async () => {
     const path = csvFixturePath('rfc4180/simple-lf.csv');
-    const result = await runCli('lines', path, '--chunk-size', '65MiB', '--limit', '1');
+    const result = await runCli('lines', path, '--chunk-size', '64MiB', '--limit', '1');
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe('id,name,total\n');
     expect(result.stderr.toString()).toBe('');
+    expectUsageError(
+      await runCli('lines', path, '--chunk-size', '67108865'),
+      'invalid value \'67108865\' for \'--chunk-size\': expected at most 64 MiB',
+      'lines',
+    );
   });
 
   test('checks header, projection, output, and input dialect combinations', async () => {
@@ -392,7 +397,7 @@ describe('csv CLI', () => {
 
   test('accepts unitless, SI, and IEC chunk sizes and enforces the byte limit after conversion', async () => {
     const path = csvFixturePath('rfc4180/simple-lf.csv');
-    for (const [size, bytes,] of [['1024', 1024], ['1.5KB', 1500], ['1.5KiB', 1536]] as const) {
+    for (const [size, bytes,] of [['1024', 1024], ['1.5KB', 1500], ['1.5KiB', 1536], ['64MiB', 67_108_864]] as const) {
       const argv = ['count', path, '--chunk-size', size];
       expect(csvCommand.tryParse(argv)).toMatchObject({
         type: 'value',

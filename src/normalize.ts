@@ -1,6 +1,7 @@
 import {
   EMPTY_BUFFER,
   EMPTY_U32,
+  MAX_CHUNK_SIZE,
   native,
 } from './native.js';
 import type {
@@ -159,6 +160,15 @@ export function prepareCsvBufferInput(
 
 export function normalizeChunk(chunk: NodeJS.TypedArray | DataView): NodeJS.TypedArray | DataView {
   return chunk.byteLength === 0 ? EMPTY_BUFFER : chunk;
+}
+
+export function validateChunkSize(chunkSize: number): void {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new RangeError('chunkSize must be a positive safe integer');
+  }
+  if (chunkSize > MAX_CHUNK_SIZE) {
+    throw new RangeError('chunkSize must be at most 64 MiB');
+  }
 }
 
 export function validateCsvDialect({ quote, recordDelimiter }: Pick<CsvParserOptions, 'quote' | 'recordDelimiter'>): void {
