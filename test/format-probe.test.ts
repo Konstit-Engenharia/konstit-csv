@@ -10,11 +10,17 @@ import {
   highwayProbe,
   referenceProbe,
 } from '../bench/probe/probes.ts';
-import { iterateRows } from '../src/api.ts';
+import {
+  count,
+  iterateRows,
+} from '../src/api.ts';
+import { FILE_PROBE_SIZE } from '../src/file-stream.ts';
 import type { CsvFileProbe } from '../src/file-stream.ts';
 
 const probes = [referenceProbe, highwayProbe];
 const prefix = Buffer.from('1,2\n'.repeat(128));
+const colonRow = 'x:"line\n""\r\nnext"\r\n';
+const unconfirmedColon = 'delimiter auto-detection could not confirm ":"; specify delimiter explicitly';
 
 // Let the platform decoder independently decide whether a possibly truncated
 // UTF-8 suffix is legal. Prefix rows isolate encoding from delimiter scoring.
@@ -100,6 +106,48 @@ test('combined delimiter scoring matches delimiter-only scoring across truncated
   ) {
     const bytes = Buffer.from(input, 'latin1');
     assert.deepEqual(outcome(highwayProbe, path, bytes, true), outcome(referenceProbe, path, bytes, true));
+  }
+});
+
+test('weak separators consider later quote evidence from candidates with incompatible widths', async () => {
+  for (const delimiter of [':', '^', '~', '@'] as const) {
+    // Other candidates see an empty quoted field inside the multiline field.
+    const bytes = Buffer.from(`a:b\r\n${'c'.repeat(128)}:d\r\n${colonRow}`.replaceAll(':', delimiter));
+    const stream = () => new Blob([bytes]).stream();
+    const message = `delimiter auto-detection could not confirm ${JSON.stringify(delimiter)}; specify delimiter explicitly`;
+
+    assert.equal(await count(stream(), { delimiter }), 3);
+    for (const encoding of ['utf8', 'auto'] as const) {
+      await assert.rejects(count(stream(), { delimiter: 'auto', encoding }), { message });
+    }
+  }
+});
+
+test('probe decisions agree when the sample ends within a multiline quoted record', () => {
+  const first = 'a:b\r\n';
+  const secondEnd = ':d\r\n';
+  for (const tail of [colonRow, 'x:"line ""quoted""\r\nnext"\r\n']) {
+    for (let end = 0; end <= tail.length; ++end) {
+      const padding = 'c'.repeat(FILE_PROBE_SIZE - first.length - secondEnd.length - end);
+      const sample = Buffer.from(first + padding + secondEnd + tail.slice(0, end));
+      for (const eof of [false, true]) {
+        assert.deepEqual(
+          outcome(highwayProbe, 'file.txt', sample, eof),
+          outcome(referenceProbe, 'file.txt', sample, eof),
+          `end=${String(end)}, eof=${String(eof)}, tail=${JSON.stringify(tail)}`,
+        );
+      }
+    }
+  }
+});
+
+test('each candidate collects quote evidence through its own 128th complete record', () => {
+  for (const probe of probes) {
+    const lastEvidence = Buffer.from('a:b\n'.repeat(126) + colonRow);
+    assert.equal(outcome(probe, 'file.txt', lastEvidence, true), unconfirmedColon);
+
+    const pastLimit = Buffer.from('a:b\n'.repeat(127) + colonRow);
+    assert.deepEqual(outcome(probe, 'file.txt', pastLimit, true), { delimiter: ':', encoding: 'utf8', skipBytes: 0 });
   }
 });
 

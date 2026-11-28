@@ -8,85 +8,168 @@
 
 namespace {
 namespace hn = hwy::HWY_NAMESPACE;
+using ProbeTag = hn::CappedTag<uint8_t, 32>;
 constexpr size_t row_limit = 128;
 constexpr auto candidates = std::to_array<uint8_t>({',', '\t', ';', '|', ':', '^', '~', '@'});
 struct DelimiterScore {
+  enum class Phase : uint8_t { measuring_width, width_disqualified, complete };
+  enum class QuotePhase : uint8_t { unquoted, quoted, escaped_quote, at_sample_end };
+
+  size_t next_offset = 0;
   size_t row_start = 0;
   uint32_t rows = 0;
   uint32_t separators = 0;
   uint32_t stable = 0;
   uint32_t quoted_fields = 0;
   uint32_t complete_quoted_fields = 0;
+  Phase phase = Phase::measuring_width;
+  QuotePhase quote = QuotePhase::unquoted;
   bool saw_separator = false;
-  bool quoted = false;
-  bool escaped_quote = false;
 
-  bool needs_scoring(bool saw_any_separator) const {
-    // Once the width is disqualified, the only remaining evidence is whether
-    // any candidate saw a separator in a completed record.
-    return rows < row_limit && (rows == 0 || stable != 0 || !saw_any_separator);
+  bool complete() const { return phase == Phase::complete; }
+
+  bool needs_width_pass(bool saw_any_separator) const {
+    return !complete() && (phase == Phase::measuring_width || !saw_any_separator);
   }
 
-  void finish() {
-    if (rows == 0)
-      stable = separators;
-    else if (stable != separators)
-      stable = 0;
-    ++rows;
+  void finish_record() {
+    if (phase == Phase::measuring_width) {
+      if (rows == 0)
+        stable = separators;
+      if (stable == 0 || stable != separators) {
+        stable = 0;
+        phase = Phase::width_disqualified;
+      }
+    }
+    if (++rows == row_limit)
+      phase = Phase::complete;
     saw_separator |= separators != 0;
     complete_quoted_fields += quoted_fields;
     separators = 0;
     quoted_fields = 0;
   }
 
-  void scan(const uint8_t* bytes, size_t size, bool eof, size_t offset, uint8_t delimiter, uint64_t events) {
+  void finish_sample(size_t size, bool eof) {
+    if (complete() || next_offset != size)
+      return;
+    if (eof && row_start < size && (quote == QuotePhase::unquoted || quote == QuotePhase::at_sample_end)) {
+      quoted_fields += quote == QuotePhase::at_sample_end;
+      finish_record();
+    }
+    phase = Phase::complete;
+  }
+
+  void scan(const uint8_t* bytes, size_t size, size_t offset, uint8_t delimiter, uint64_t events) {
     while (events != 0) {
       const size_t i = offset + std::countr_zero(events);
       events &= events - 1;
       const uint8_t byte = bytes[i];
       if (byte == '"') {
-        if (escaped_quote) {
-          escaped_quote = false;
-        } else if (quoted) {
-          if (i + 1 == size) {
-            quoted_fields += eof;
-            quoted = false;
-          } else if (const uint8_t next = bytes[i + 1]; next == '"') {
-            escaped_quote = true;
-          } else {
-            quoted_fields += next == delimiter || next == '\n' || next == '\r';
-            quoted = false;
-          }
-        } else if (i == row_start || bytes[i - 1] == delimiter) {
-          quoted = true;
-        }
-      } else if (!quoted) {
-        if (byte == delimiter) {
-          ++separators;
-        } else {
-          if (i > row_start)
-            finish();
-          row_start = i + 1;
-          if (rows == row_limit)
-            break;
-        }
+        observe_quote(bytes, size, i, delimiter);
+        continue;
       }
+      if (quote != QuotePhase::unquoted)
+        continue;
+      if (byte == delimiter) {
+        ++separators;
+        continue;
+      }
+      if (i > row_start)
+        finish_record();
+      row_start = i + 1;
+      if (complete())
+        break;
+    }
+  }
+
+private:
+  void observe_quote(const uint8_t* bytes, size_t size, size_t i, uint8_t delimiter) {
+    switch (quote) {
+    case QuotePhase::unquoted:
+      if (i == row_start || bytes[i - 1] == delimiter)
+        quote = QuotePhase::quoted;
+      break;
+    case QuotePhase::quoted:
+      if (i + 1 == size) {
+        quote = QuotePhase::at_sample_end;
+      } else if (const uint8_t next = bytes[i + 1]; next == '"') {
+        quote = QuotePhase::escaped_quote;
+      } else {
+        quoted_fields += next == delimiter || next == '\n' || next == '\r';
+        quote = QuotePhase::unquoted;
+      }
+      break;
+    case QuotePhase::escaped_quote:
+      quote = QuotePhase::quoted;
+      break;
+    case QuotePhase::at_sample_end:
+      break;
     }
   }
 };
+
+using DelimiterScores = std::array<DelimiterScore, candidates.size()>;
+
+HWY_ATTR uint64_t quote_and_record_events(ProbeTag d, hn::Vec<ProbeTag> v) {
+  const auto eq = [&](uint8_t b) HWY_ATTR { return hn::Eq(v, hn::Set(d, b)); };
+  return hn::BitsFromMask(d, hn::Or(eq('"'), hn::Or(eq('\n'), eq('\r'))));
+}
+
+HWY_ATTR void finish_delimiter_scores(const uint8_t* bytes, size_t size, bool eof, DelimiterScores& scores) {
+  bool need_quote_evidence = false;
+  size_t resume_at = size;
+  for (size_t i = 0; i < scores.size(); ++i) {
+    auto& score = scores[i];
+    score.finish_sample(size, eof);
+    if (!score.complete())
+      resume_at = std::min(resume_at, score.next_offset);
+    const uint8_t delimiter = candidates[i];
+    // A weak single separator can only win with stronger quote evidence
+    // than every alternative, even ones with disqualified widths.
+    need_quote_evidence |= score.stable == 1 && score.complete_quoted_fields != 0 &&
+                           (delimiter == ':' || delimiter == '^' || delimiter == '~' || delimiter == '@');
+  }
+  if (!need_quote_evidence)
+    return;
+
+  const ProbeTag d;
+  const size_t width = hn::Lanes(d);
+  for (size_t offset = resume_at; offset < size; offset += width) {
+    const size_t n = std::min(width, size - offset);
+    const auto v = n == width ? hn::LoadU(d, bytes + offset) : hn::LoadN(d, bytes + offset, n);
+    const auto events = quote_and_record_events(d, v) & ((uint64_t{1} << n) - 1);
+    bool more = false;
+    for (size_t i = 0; i < scores.size(); ++i) {
+      auto& score = scores[i];
+      if (score.complete())
+        continue;
+      if (score.next_offset == offset) {
+        // Opening quotes still use the candidate delimiter via byte lookbehind.
+        score.scan(bytes, size, offset, candidates[i], events);
+        score.next_offset = offset + n;
+      }
+      more |= !score.complete();
+    }
+    if (!more)
+      break;
+  }
+  for (auto& score : scores)
+    score.finish_sample(size, eof);
+}
 
 enum Encoding : uint32_t { utf8, latin1, windows1252, contains_nul };
 } // namespace
 
 // Output holds stable counts, then valid quoted-field counts, then the largest
-// complete row count and an indicator for a separator in any complete row.
+// scored row count and an indicator for a separator in any complete row. A
+// disqualified candidate's quote count is complete when a weak choice needs it.
 extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_format_v3(const uint8_t* bytes,
                                                                                         uint32_t size, bool eof,
                                                                                         bool infer_encoding,
                                                                                         uint32_t* output) {
-  const hn::CappedTag<uint8_t, 32> d;
+  const ProbeTag d;
   const size_t width = hn::Lanes(d);
-  std::array<DelimiterScore, candidates.size()> scores{};
+  DelimiterScores scores{};
   bool score_delimiters = output != nullptr;
   bool saw_separator = false;
   bool valid_utf8 = true;
@@ -134,23 +217,23 @@ extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_fo
         break;
       continue;
     }
-    const auto structural = bits(hn::Or(eq('"'), hn::Or(eq('\n'), eq('\r'))));
+    const auto structural = quote_and_record_events(d, v) & active;
     score_delimiters = false;
     for (size_t i = 0; i < candidates.size(); ++i) {
       auto& score = scores[i];
-      if (!score.needs_scoring(saw_separator))
+      if (!score.needs_width_pass(saw_separator))
         continue;
-      score.scan(bytes, size, eof, offset, candidates[i], structural | bits(eq(candidates[i])));
+      score.scan(bytes, size, offset, candidates[i], structural | bits(eq(candidates[i])));
+      score.next_offset = offset + n;
       saw_separator |= score.saw_separator;
-      score_delimiters |= score.needs_scoring(saw_separator);
+      score_delimiters |= score.needs_width_pass(saw_separator);
     }
   }
   if (output != nullptr) {
+    finish_delimiter_scores(bytes, size, eof, scores);
     uint32_t complete_rows = 0;
     for (size_t i = 0; i < candidates.size(); ++i) {
       auto& score = scores[i];
-      if (eof && !score.quoted && score.row_start < size && score.needs_scoring(saw_separator))
-        score.finish();
       output[i] = score.stable;
       output[i + candidates.size()] = score.complete_quoted_fields;
       complete_rows = std::max(complete_rows, score.rows);
