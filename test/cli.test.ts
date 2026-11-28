@@ -13,6 +13,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { csv } from '../src/api.ts';
 import {
   csvCommand,
   runCli as runCommand,
@@ -516,6 +517,43 @@ describe('csv CLI', () => {
     expect(result.stdout.toString()).toContain(
       'Encoding: windows-1252\nDelimiter: ","\nLine endings: mixed\nCompression: none\nFirst record columns: 2',
     );
+  });
+
+  test('path reads, split streams, and probe agree on printable zlib headers', async () => {
+    const path = join(temporaryDirectory, 'printable-zlib.csv');
+    const cases = [
+      { bytes: Buffer.from('H,'), compression: 'none', rows: [['H', '']] },
+      { bytes: Buffer.from('H,name\n1,Ada\n'), compression: 'none', rows: [['H', 'name'], ['1', 'Ada']] },
+      // Both the zlib header and the first DEFLATE bytes are printable.
+      { bytes: Buffer.from('785e4b4cd449e2020004c0015b', 'hex'), compression: 'deflate', rows: [['aa', 'b']] },
+    ];
+    const options = { delimiter: ',', encoding: 'utf8', chunkSize: 1 } as const;
+    for (const { bytes, compression, rows } of cases) {
+      await Bun.write(path, bytes);
+      async function* splitBytes() {
+        const chunk = new Uint8Array(1);
+        for (const byte of bytes) {
+          chunk[0] = byte;
+          yield chunk;
+        }
+      }
+      expect((await Array.fromAsync(csv.rows(path, options))).flat()).toEqual(rows);
+      expect((await Array.fromAsync(csv.rows(splitBytes(), options))).flat()).toEqual(rows);
+      const result = await runCli('probe', path, '--delimiter', ',', '--json');
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout.toString())).toMatchObject({ compression, sampledRecords: rows.length });
+    }
+  });
+
+  test('probe uses the same compression prefix for every inspection sample size', async () => {
+    const path = join(temporaryDirectory, 'unmarked-zlib-lookalike');
+    await Bun.write(path, `H,name\n1,${'a'.repeat(80)}\v\n`);
+    for (const sampleSize of ['8', '128']) {
+      const result = await runCli('probe', path, '--sample-size', sampleSize, '--delimiter', ',', '--json');
+      expect(result.stderr.toString()).toBe('');
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout.toString())).toMatchObject({ compression: 'none' });
+    }
   });
 
   test('probe counts records and columns when quotes are literal or escaped', async () => {

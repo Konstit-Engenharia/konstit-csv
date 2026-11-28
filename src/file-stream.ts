@@ -39,8 +39,8 @@ import type {
 import { readZipEntryChunks } from './zip-entry.js';
 
 export const FILE_PROBE_SIZE = 64 * 1024;
+export const COMPRESSION_PROBE_SIZE = 64;
 const SMALL_PLAIN_FILE_MAX_BYTES = 64 * 1024;
-const COMPRESSION_PROBE_SIZE = 64;
 const PROBED_BYTE_ENCODINGS = ['utf8', 'latin1', 'windows-1252'] as const;
 const MAX_DELIMITER_PROBE_ROWS = 128;
 export const DELIMITER_CANDIDATES = [
@@ -70,6 +70,11 @@ interface CompressionExtensionHint {
   format: Bun.CompressionFormat;
   signatureRequired: boolean;
 }
+
+export type ResolvedCompression = Bun.CompressionFormat | 'none' | 'zip';
+type CompressionProbeSource =
+  | { readonly kind: 'stream'; }
+  | { readonly kind: 'file' | 'inspection'; readonly path: string; };
 
 export interface CsvFileInput extends AsyncDisposable {
   readonly delimiter: CsvDelimiter;
@@ -448,13 +453,12 @@ async function* readCsvByteStream(
   const iterator = bytes();
   try {
     const buffered: Uint8Array[] = [];
-    const prefix = await peekStreamSignature(iterator, buffered, true);
-    if (isZipSignature(prefix)) {
+    const detected = await probeStreamCompression(iterator, buffered, true, { kind: 'stream' });
+    if (detected === 'zip') {
       throw new Error('ZIP input requires a regular file');
     }
-    const format = compressionFromPrefix(undefined, prefix);
     const replay = replayCsvFileChunks(buffered, iterator);
-    yield* format === undefined ? replay : decompressByteStream(replay, format, chunkSize);
+    yield* detected === 'none' ? replay : decompressByteStream(replay, detected, chunkSize);
   } finally {
     await closeCsvFileIterator(iterator);
   }
@@ -469,17 +473,18 @@ function decompressByteStream(
   return decompressChunks(copyChunks(input), format, Math.max(64, Math.min(chunkSize, DEFAULT_CHUNK_SIZE)));
 }
 
-async function peekStreamSignature<T extends ArrayBufferLike>(
+async function probeStreamCompression<T extends ArrayBufferLike>(
   iterator: AsyncIterator<Uint8Array<T>>,
   buffered: Uint8Array<T | ArrayBuffer>[],
   reusesBuffer: boolean,
-): Promise<Uint8Array> {
-  const prefix = new Uint8Array(64);
+  source: CompressionProbeSource,
+): Promise<ResolvedCompression> {
+  const prefix = new Uint8Array(COMPRESSION_PROBE_SIZE);
   let length = 0;
   while (true) {
     const next = await iterator.next();
     if (next.done === true) {
-      break;
+      return probeCompression(prefix.subarray(0, length), true, source);
     }
     const chunk = next.value;
     if (chunk.length === 0) {
@@ -488,16 +493,13 @@ async function peekStreamSignature<T extends ArrayBufferLike>(
     const take = Math.min(prefix.length - length, chunk.length);
     prefix.set(chunk.subarray(0, take), length);
     length += take;
-    const sample = prefix.subarray(0, length);
-    const needsMore = compressionSignature(sample) === 'partial'
-      || (length === 1 && isZlibMethod(sample[0]))
-      || (length < prefix.length && isZlibHeader(sample) && isPrintableZlibHeader(sample));
+    const result = probeCompression(prefix.subarray(0, length), false, source);
+    const needsMore = result === 'need-more';
     buffered.push(reusesBuffer && needsMore ? new Uint8Array(chunk) : chunk);
     if (!needsMore) {
-      return sample;
+      return result;
     }
   }
-  return prefix.subarray(0, length);
 }
 
 function useZipReadAhead(mode: FileReadMode, chunkSize: number): boolean {
@@ -948,10 +950,11 @@ async function* readAutoDetectedCsvFileChunks(
   try {
     const bytes = smallRead === undefined ? undefined : await smallRead;
     const smallFile = bytes !== undefined && bytes.length <= stats.size ? bytes : undefined;
-    const sample = smallFile?.subarray(0, COMPRESSION_PROBE_SIZE) ?? (iterator === undefined
-      ? await readRegularFilePrefix(file, COMPRESSION_PROBE_SIZE)
-      : await peekStreamSignature(iterator, buffered, reusesBuffer));
-    if (isZipSignature(sample)) {
+    const probeSource = { kind: 'file', path } as const;
+    const compression = iterator === undefined
+      ? probeCompression(smallFile ?? await readRegularFilePrefix(file, COMPRESSION_PROBE_SIZE), true, probeSource)
+      : await probeStreamCompression(iterator, buffered, reusesBuffer, probeSource);
+    if (compression === 'zip') {
       if (!regularFile || !(await stat(path)).isFile()) {
         throw new Error('ZIP input requires a regular file; save the archive before reading it');
       }
@@ -960,26 +963,25 @@ async function* readAutoDetectedCsvFileChunks(
       yield* readZipEntryChunks(path, { format: 'zip', entry: '*' }, chunkSize, zipReadAhead);
       return;
     }
-    const compression = compressionFromPrefix(path, sample);
     if (compression === 'gzip' && regularFile) {
       yield* readGzipFileChunks(file.fd, chunkSize, readMode !== 'stream');
       return;
     }
-    if (compression === undefined && !isPlainCsvFile(path)) {
+    if (compression === 'none' && !isPlainCsvFile(path)) {
       throw new Error(
         'compression auto-detection failed: no supported signature or extension and no delimited-text MIME type; specify compression explicitly (none for plain input)',
       );
     }
-    if (regularFile && compression === undefined && readMode === 'count') {
+    if (compression === 'none' && regularFile && readMode === 'count') {
       yield* readAheadOpenFileChunks(file, chunkSize, true);
       return;
     }
-    if (compression === undefined && smallFile !== undefined) {
+    if (compression === 'none' && smallFile !== undefined) {
       yield* closeWhileYielding(file, smallFile);
       return;
     }
     const source = iterator === undefined ? raw() : replayCsvFileChunks(buffered, iterator);
-    if (compression === undefined) {
+    if (compression === 'none') {
       yield* source;
       return;
     }
@@ -1079,20 +1081,43 @@ function decompressedCsvFileChunks(
   );
 }
 
-export function compressionFromPrefix(path: string | undefined, prefix: Uint8Array): Bun.CompressionFormat | undefined {
-  const extensionHint = path === undefined ? undefined : compressionFromExtension(path);
-  const strongSignature = compressionSignature(prefix);
-
-  if (strongSignature === 'gzip' || strongSignature === 'zstd') {
-    if (extensionHint !== undefined && extensionHint.format !== strongSignature) {
-      throw new Error(
-        `compression auto-detection mismatch: extension ${extensionHint.extension} indicates ${extensionHint.format}, but the file signature indicates ${strongSignature}`,
-      );
-    }
-    return strongSignature;
+/** Select a reader from a bounded prefix. A live source can continue supplying evidence. */
+export function probeCompression(prefix: Uint8Array, sourceEnded: true, source: CompressionProbeSource): ResolvedCompression;
+export function probeCompression(
+  prefix: Uint8Array,
+  sourceEnded: boolean,
+  source: CompressionProbeSource,
+): ResolvedCompression | 'need-more';
+export function probeCompression(
+  prefix: Uint8Array,
+  sourceEnded: boolean,
+  source: CompressionProbeSource,
+): ResolvedCompression | 'need-more' {
+  const sample = prefix.length > COMPRESSION_PROBE_SIZE ? prefix.subarray(0, COMPRESSION_PROBE_SIZE) : prefix;
+  const signature = compressionSignature(sample);
+  const hasZlibHeader = isZlibHeader(sample);
+  const printableZlib = hasZlibHeader && isPrintableZlibHeader(sample);
+  if (
+    !sourceEnded && (sample.length === 0 || signature === 'partial' || (sample.length === 1 && isZlibMethod(sample[0]))
+      || (sample.length < COMPRESSION_PROBE_SIZE && printableZlib))
+  ) {
+    return 'need-more';
+  }
+  if (signature === 'zip') {
+    return 'zip';
   }
 
-  const hasZlibHeader = isZlibHeader(prefix);
+  const path = source.kind === 'stream' ? undefined : source.path;
+  const extensionHint = path === undefined ? undefined : compressionFromExtension(path);
+  if (signature === 'gzip' || signature === 'zstd') {
+    if (extensionHint !== undefined && extensionHint.format !== signature) {
+      throw new Error(
+        `compression auto-detection mismatch: extension ${extensionHint.extension} indicates ${extensionHint.format}, but the file signature indicates ${signature}`,
+      );
+    }
+    return signature;
+  }
+
   if (extensionHint !== undefined) {
     if (extensionHint.signatureRequired) {
       if (extensionHint.format === 'deflate' && hasZlibHeader) {
@@ -1110,30 +1135,31 @@ export function compressionFromPrefix(path: string | undefined, prefix: Uint8Arr
     return extensionHint.format;
   }
 
-  if (hasZlibHeader) {
-    // Plain headers such as "H,name" satisfy the two-byte zlib check.
-    // Validate the deflate prefix when the source could be delimited text.
-    const sample = prefix.subarray(0, 64);
-    if (isPrintableZlibHeader(sample) && (path === undefined || isPlainCsvFile(path))) {
-      try {
-        inflateSync(sample, { finishFlush: sample.length < 64 ? constants.Z_FINISH : constants.Z_SYNC_FLUSH });
-      } catch (error) {
-        if (
-          error instanceof Error && 'code' in error
-          && (error.code === 'Z_DATA_ERROR' || error.code === 'Z_NEED_DICT' || error.code === 'Z_BUF_ERROR')
-        ) {
-          return undefined;
-        }
-        throw error;
-      }
-    }
-    return 'deflate';
+  if (!hasZlibHeader) {
+    return 'none';
   }
-
-  return undefined;
+  // Plain headers such as "H,name" satisfy the two-byte zlib check.
+  // Inspection also accepts text-like prefixes from unmarked files.
+  if (
+    (printableZlib && (path === undefined || isPlainCsvFile(path)))
+    || (source.kind === 'inspection' && !sample.some((byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 13))
+  ) {
+    try {
+      inflateSync(sample, { finishFlush: sample.length < COMPRESSION_PROBE_SIZE ? constants.Z_FINISH : constants.Z_SYNC_FLUSH });
+    } catch (error) {
+      if (
+        error instanceof Error && 'code' in error
+        && (error.code === 'Z_DATA_ERROR' || error.code === 'Z_NEED_DICT' || error.code === 'Z_BUF_ERROR')
+      ) {
+        return 'none';
+      }
+      throw error;
+    }
+  }
+  return 'deflate';
 }
 
-export function compressionFromExtension(path: string): CompressionExtensionHint | undefined {
+function compressionFromExtension(path: string): CompressionExtensionHint | undefined {
   const lowerPath = path.toLowerCase();
   if (lowerPath.endsWith('.deflate-raw')) {
     return { extension: '.deflate-raw', format: 'deflate-raw', signatureRequired: false };

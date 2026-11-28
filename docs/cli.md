@@ -81,6 +81,7 @@ bunx @konstit/csv probe data.csv
 File size is the size of the regular file on disk. By default, the probe samples up to 64 KiB after decompression
 and reports whether the sample covers the whole payload. Use `--sample-size 1MiB` for a wider sample.
 `--sample-size` accepts a base-10 byte count or a decimal size with a unit, from 1 byte through 1 MiB.
+Compression detection uses a separate prefix of up to 64 bytes from the file on disk.
 
 The probe recognizes the same stream compression signatures and filename hints as `--compression auto`,
 plus plain files and ZIP archives. It reads the only file in a ZIP automatically after

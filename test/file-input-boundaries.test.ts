@@ -19,9 +19,9 @@ import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 import { csv } from '../src/api.ts';
 import {
-  compressionFromPrefix,
   FILE_PROBE_SIZE,
   prepareCsvFileInput,
+  probeCompression,
   probeCsvFileFormat,
   readCsvFileChunks,
 } from '../src/file-stream.ts';
@@ -320,6 +320,34 @@ test('the UTF-8 probe reads past its limit only for a possibly incomplete sequen
   }
 });
 
+test('live compression sniffing stops once the prefix resolves or reaches 64 bytes', async () => {
+  const lookalike = Buffer.from(`H,name\n${'x'.repeat(57)}`);
+  for (
+    const { chunks, firstRow } of [
+      { chunks: [Buffer.from('id,name\n')], firstRow: ['id', 'name'] },
+      { chunks: Array.from(lookalike, (byte) => Uint8Array.of(byte)), firstRow: ['H', 'name'] },
+    ]
+  ) {
+    let reads = 0;
+    let closed = false;
+    async function* input() {
+      try {
+        for (const chunk of chunks) {
+          reads++;
+          yield chunk;
+        }
+        throw new Error('read beyond the compression prefix');
+      } finally {
+        closed = true;
+      }
+    }
+    const rows = await Array.fromAsync(csv.rows(input(), { delimiter: ',', encoding: 'utf8', limit: 1 }));
+    expect(rows.flat()).toEqual([firstRow]);
+    expect(reads).toBe(chunks.length);
+    expect(closed).toBe(true);
+  }
+});
+
 test('read-ahead streams a FIFO and detects compressed input', async () => {
   const pipe = join(directory, 'rows.csv');
   const mkfifo = Bun.spawnSync(['mkfifo', pipe]);
@@ -462,7 +490,7 @@ test('the .tab extension breaks a delimiter tie and unexpected inflation errors 
   inflate.mockImplementationOnce(() => {
     throw failure;
   });
-  expect(() => compressionFromPrefix('header.csv', Buffer.from('H,name\n'))).toThrow(failure);
+  expect(() => probeCompression(Buffer.from('H,name\n'), true, { kind: 'file', path: 'header.csv' })).toThrow(failure);
 });
 
 test('file inspection distinguishes false deflate signatures from corrupt binary data', async () => {

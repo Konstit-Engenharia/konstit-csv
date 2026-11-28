@@ -1,12 +1,12 @@
 import { stat } from 'node:fs/promises';
 import {
-  compressionFromExtension,
-  compressionFromPrefix,
+  COMPRESSION_PROBE_SIZE,
   delimiterAmbiguityError,
   FILE_PROBE_SIZE,
   isDelimiterCandidate,
-  isZipSignature,
+  probeCompression,
   readCsvFileChunks,
+  type ResolvedCompression,
   scanCsvFileFormat,
   scanDelimiterScores,
   selectDelimiter,
@@ -25,14 +25,13 @@ import {
 } from './normalize.js';
 
 export const MAX_INSPECTION_SAMPLE_SIZE = 1024 * 1024;
-type InspectionCompression = Bun.CompressionFormat | 'zip' | 'none';
 type FormatSource = 'explicit' | 'inferred';
 
 interface InspectionOptions {
   readonly zipEntry?: string;
   readonly delimiter?: string;
   readonly encoding?: string;
-  readonly compression?: InspectionCompression | 'auto';
+  readonly compression?: ResolvedCompression | 'auto';
   readonly sampleSize?: number;
   readonly explain?: boolean;
 }
@@ -46,7 +45,7 @@ interface FileInspection {
   fileSizeBytes: number;
   sampleBytes: number;
   sampleReachedEof: boolean;
-  compression: InspectionCompression;
+  compression: ResolvedCompression;
   compressionSource: FormatSource;
   zipEntry: string | null;
   zipEntries?: readonly string[];
@@ -88,19 +87,16 @@ export async function inspectCsvFile(path: string, options: InspectionOptions = 
   const compressionSource = configuredCompression === 'auto' ? 'inferred' : 'explicit';
   const readSize = sampleSize + 1;
   // Compression detection can use a longer prefix than a small CSV sample.
-  const chunkSize = Math.max(64, Math.min(readSize, FILE_PROBE_SIZE + 1));
+  const chunkSize = Math.max(COMPRESSION_PROBE_SIZE, Math.min(readSize, FILE_PROBE_SIZE + 1));
   const raw = configuredCompression === 'auto' || configuredCompression === 'none'
-    ? await Bun.file(path).slice(0, configuredCompression === 'auto' ? Math.max(64, readSize) : readSize).bytes()
+    ? await Bun.file(path).slice(0, configuredCompression === 'auto' ? Math.max(COMPRESSION_PROBE_SIZE, readSize) : readSize).bytes()
     : new Uint8Array(0);
-  const zip = configuredCompression === 'zip' || (configuredCompression === 'auto' && isZipSignature(raw));
-  if (options.zipEntry !== undefined && !zip) {
+  const compression = configuredCompression === 'auto'
+    ? probeCompression(raw, true, { kind: 'inspection', path })
+    : configuredCompression;
+  if (options.zipEntry !== undefined && compression !== 'zip') {
     throw new Error('--zip-entry requires a ZIP archive');
   }
-  let compression: InspectionCompression = zip
-    ? 'zip'
-    : configuredCompression === 'auto'
-    ? compressionFromPrefix(path, raw) ?? 'none'
-    : configuredCompression;
   const zipInspection = compression === 'zip'
     ? await inspectZipArchive(path, {
       entry: options.zipEntry,
@@ -120,20 +116,7 @@ export async function inspectCsvFile(path: string, options: InspectionOptions = 
       zipEntry = selection.zipEntry;
       sample = selection.sample;
     } else if (compression !== 'none' && compression !== 'zip') {
-      try {
-        sample = await readCompressedSample(readCsvFileChunks(path, { compression, chunkSize }), readSize);
-      } catch (error) {
-        // Two printable bytes (e.g. "H,") can satisfy the zlib header check.
-        // Without a compression extension, accept plain text if inflation rejects it.
-        if (
-          configuredCompression !== 'auto' || compression !== 'deflate' || compressionFromExtension(path) !== undefined
-          || !(error instanceof TypeError)
-          || raw.some((b) => b < 32 && b !== 9 && b !== 10 && b !== 13)
-        ) {
-          throw error;
-        }
-        compression = 'none';
-      }
+      sample = await readCompressedSample(readCsvFileChunks(path, { compression, chunkSize }), readSize);
     }
     const eof = sample.length <= sampleSize;
     const prefix = sample.subarray(0, sampleSize);
