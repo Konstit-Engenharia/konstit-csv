@@ -223,10 +223,10 @@ test('batch field ranges retain both words of valid 64-bit byte offsets', () => 
   expect(batch.fieldRange(0, 1)).toEqual({ start, end });
 });
 
-test('Latin-1 materialization rejects invalid delimiters and truncated quoted spans', async () => {
+test('Latin-1 materialization rejects invalid delimiters, truncated quoted spans, and descending packed UTF-8 offsets', async () => {
   const create = latin1RowsParser(undefined);
-  async function* chunks() {
-    yield Buffer.from('"abc","def"\n');
+  async function* chunks(record = '"abc","def"\n') {
+    yield Buffer.from(record, 'latin1');
   }
   for (
     const [delimiter, message,] of [
@@ -252,4 +252,14 @@ test('Latin-1 materialization rejects invalid delimiters and truncated quoted sp
     return batch;
   });
   await assert.rejects(latin1Rows(chunks(), ',', undefined, undefined, create).next(), /field span exceeds/);
+
+  // Uppercasing µ produces a packed UTF-8 row.
+  invalid.set([0, 3, 2]);
+  const packed = csv.rows(chunks('"ok","µ"\n'), {
+    delimiter: ',',
+    encoding: 'latin1',
+    where: csv.column(0).equals('ok'),
+    transform: [csv.column(1).trim().upper().unaccent()],
+  });
+  await assert.rejects(packed.next(), { name: 'RangeError', message: 'CSV field span exceeds its backing range' });
 });

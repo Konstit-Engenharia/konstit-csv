@@ -339,6 +339,9 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[], compa
     if (storage === RowStorage.PackedUtf8) {
       for (let column = 0; column < width; ++column) {
         const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength, offsetWords);
+        if (end < start) {
+          throw new RangeError('CSV field span exceeds its backing range');
+        }
         row[column] = decodeMaterializedField(bytes, start, end, 'utf8');
         start = end;
       }
