@@ -1,7 +1,7 @@
 import { bench } from 'mitata';
 import {
   csv,
-  type CsvFilter,
+  type CsvRowsOptions,
 } from '../src/index.ts';
 
 // Use the same fields for plain and quoted records. Both filters select the same two states.
@@ -35,8 +35,12 @@ const plainBytes = Buffer.from(`${plain.join('\r\n')}\r\n`.repeat(repeats), 'lat
 const quotedBytes = Buffer.from(`${quoted.join('\r\n')}\r\n`.repeat(repeats), 'latin1');
 registerRows('Latin-1 csv.rows / unquoted', plainBytes, plain.length, allChars);
 registerRows('Latin-1 csv.rows / quoted', quotedBytes, quoted.length, allChars);
-registerRows('Latin-1 csv.rows / quoted membership', quotedBytes, selectedRows, selectedChars, csv.column(19).isOneOf(['SP', 'SC']));
-registerRows('Latin-1 csv.rows / quoted prefix', quotedBytes, selectedRows, selectedChars, csv.column(19).startsWith('S'));
+registerRows('Latin-1 csv.rows / quoted membership', quotedBytes, selectedRows, selectedChars, {
+  where: csv.column(19).isOneOf(['SP', 'SC']),
+});
+registerRows('Latin-1 csv.rows / quoted prefix', quotedBytes, selectedRows, selectedChars, { where: csv.column(19).startsWith('S') });
+registerRows('Latin-1 csv.rows / quoted strict', quotedBytes, quoted.length, allChars, { strict: true });
+registerRows('Latin-1 csv.rows / quoted maxRecordBytes 4 KiB', quotedBytes, quoted.length, allChars, { maxRecordBytes: 4096 });
 
 async function* chunks(input: Buffer): AsyncGenerator<Uint8Array> {
   for (let start = 0; start < input.length; start += chunkSize) {
@@ -44,10 +48,16 @@ async function* chunks(input: Buffer): AsyncGenerator<Uint8Array> {
   }
 }
 
-function registerRows(name: string, input: Buffer, seedRows: number, seedChars: number, where?: CsvFilter): void {
+function registerRows(
+  name: string,
+  input: Buffer,
+  seedRows: number,
+  seedChars: number,
+  validationAndFilter: Pick<CsvRowsOptions, 'where' | 'strict' | 'maxRecordBytes'> = {},
+): void {
   const expectedRows = seedRows * repeats;
   const expectedChars = seedChars * repeats;
-  const options = { chunkSize, delimiter: ';', encoding: 'latin1', fixedColumns, reuseArrays: true, where } as const;
+  const options = { chunkSize, delimiter: ';', encoding: 'latin1', fixedColumns, reuseArrays: true, ...validationAndFilter } as const;
   bench(name, async () => {
     let rows = 0;
     let fields = 0;

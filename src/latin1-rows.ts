@@ -26,8 +26,10 @@ import {
 import {
   nativeCsvParserFinalizer,
   prepareNativeParser,
+  prepareNativeValidation,
   setRowSelection,
 } from './parser.js';
+import { strictSchemaValidator } from './strict-schema.js';
 import {
   hasLatin1SpanTransforms,
   prepareTransforms,
@@ -46,6 +48,13 @@ import type {
 // Bound the backing string retained by a single sliced field.
 const WINDOW_BYTES = 1024;
 const MAX_WINDOW_FIELD_BYTES = 64;
+
+type Latin1RowsOptions =
+  & Pick<
+    CsvParserOptions,
+    'limit' | 'skipRows' | 'skipEmptyLines' | 'strict' | 'maxRecordBytes' | 'expectedHeaders' | 'requireHeader' | 'minDataRows'
+  >
+  & CsvTransformOptions;
 
 // Use the Latin-1 cleanup materializer for whole rows with conjunctive ASCII equality or inequality predicates.
 export function canUseFilteredLatin1Cleanup(
@@ -70,7 +79,7 @@ export function latin1Rows(
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   createParser: (delimiter: number) => NativePointer | null,
   layout: MappedRowLayout,
-  options?: Pick<CsvParserOptions, 'limit' | 'skipRows' | 'skipEmptyLines'> & CsvTransformOptions,
+  options?: Latin1RowsOptions,
 ): AsyncGenerator<CsvMappedRow[], void>;
 export function latin1Rows(
   chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
@@ -79,7 +88,7 @@ export function latin1Rows(
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   createParser: (delimiter: number) => NativePointer | null,
   reusableRows?: CsvRow[],
-  options?: Pick<CsvParserOptions, 'limit' | 'skipRows' | 'skipEmptyLines'> & CsvTransformOptions,
+  options?: Latin1RowsOptions,
 ): AsyncGenerator<CsvRow[], void>;
 export async function* latin1Rows(
   chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
@@ -88,12 +97,15 @@ export async function* latin1Rows(
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
   createParser: (delimiter: number) => NativePointer | null,
   output?: CsvRow[] | MappedRowLayout,
-  options: Pick<CsvParserOptions, 'limit' | 'skipRows' | 'skipEmptyLines'> & CsvTransformOptions = {},
+  options: Latin1RowsOptions = {},
 ): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
   if (delimiter === 'auto') {
     throw new Error('automatic delimiter detection is only supported by file APIs');
   }
-  const parser = createParser(delimiterByte(delimiter, 'latin1'));
+  const validator = strictSchemaValidator(options);
+  const separator = delimiterByte(delimiter, 'latin1');
+  const applyValidation = prepareNativeValidation(options);
+  const parser = createParser(separator);
   if (parser === null) {
     throw new Error('failed to create native CSV parser');
   }
@@ -108,21 +120,39 @@ export async function* latin1Rows(
     };
   try {
     setRowSelection(parser, options);
+    applyValidation?.(parser);
     if (options.transform?.length) {
       prepareTransforms(parser, options.transform, columns);
     }
     const prepared = prepareNativeParser(parser, columns, filters);
+    const writeBatch = (input: NodeJS.TypedArray | DataView, final: boolean): NativePointer => {
+      const batch = requireLatin1Batch(parser, prepared.writeBatch(input, final));
+      if (validator !== undefined) {
+        try {
+          validator.validateNative(parser, final, 'latin1');
+        } catch (error) {
+          native.symbols.csv_batch_destroy(batch);
+          throw error;
+        }
+      }
+      return batch;
+    };
     let remaining = options.limit;
-    if (remaining === 0) {
+    if (remaining === 0 && validator === undefined) {
       return;
     }
-    for await (const chunk of chunks) {
-      const input = normalizeChunk(chunk);
-      const batch = prepared.writeBatch(input, false);
-      const rows = consume(requireLatin1Batch(parser, batch));
-      if (rows.length > 0) {
+    if (remaining !== 0) {
+      for await (const chunk of chunks) {
+        const rows = consume(writeBatch(normalizeChunk(chunk), false));
+        if (rows.length === 0) {
+          continue;
+        }
         if (remaining !== undefined) {
           remaining -= rows.length;
+        }
+        // Check the schema for the consumed prefix before yielding the last batch.
+        if (remaining === 0 && validator !== undefined) {
+          native.symbols.csv_batch_destroy(writeBatch(EMPTY_BUFFER, true));
         }
         yield rows;
         if (remaining === 0) {
@@ -130,8 +160,7 @@ export async function* latin1Rows(
         }
       }
     }
-    const batch = prepared.writeBatch(EMPTY_BUFFER, true);
-    const rows = consume(requireLatin1Batch(parser, batch));
+    const rows = consume(writeBatch(EMPTY_BUFFER, true));
     if (rows.length > 0) {
       yield rows;
     }

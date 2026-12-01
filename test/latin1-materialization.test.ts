@@ -193,6 +193,93 @@ describe('private Latin1 row materialization compatibility', () => {
     expect(await collect(path, { chunkSize: 256 * 1024 })).toEqual(expected);
   });
 
+  test('strict Latin-1 rows validate the physical header and consumed records', async () => {
+    const path = join(directory, 'strict-latin1.csv');
+    const records = ['', '"café";"nome"', 'PT;Lisboa', '"SP";"São\nPaulo"', '"RJ";"A""B"', '"EX";"fora"'];
+    const text = `${records.join('\r\n')}\r\n`;
+    await Bun.write(path, Buffer.from(text, 'latin1'));
+    const expectedHeaders = ['café', 'nome'];
+    const options = {
+      strict: true,
+      expectedHeaders,
+      minDataRows: 4,
+      skipEmptyLines: true,
+      skipRows: 3,
+      where: csv.column(0).isOneOf(['SP', 'RJ']),
+      columns: [1],
+    } as const;
+    using create = spyOn(native.symbols, 'csv_parser_create_latin1_quoted_rows');
+    for (const chunkSize of [1, 17, 4096]) {
+      expect(await collect(path, { ...options, chunkSize })).toEqual([['São\nPaulo'], ['A"B']]);
+    }
+    expect(create).toHaveBeenCalledTimes(3);
+
+    const named = csv.rows(path, {
+      delimiter: ';',
+      encoding: 'latin1',
+      expectedHeaders,
+      headers: true,
+      limit: 1,
+      mapped: true,
+      skipEmptyLines: true,
+      strict: true,
+    });
+    expect((await Array.fromAsync(named)).flat()).toEqual([{ café: 'PT', nome: 'Lisboa' }]);
+    await rejects(collect(path, { ...options, expectedHeaders: ['café', 'Nom'] }), /header mismatch.*record 2, field 2/);
+    await rejects(collect(path, { strict: true, requireHeader: true, limit: 0 }), /missing header row/);
+    await rejects(
+      csv.rows(path, { ...options, delimiter: ';', encoding: 'latin1', limit: 1 }).next(),
+      /expected at least 4 data row\(s\), got 2/,
+    );
+
+    await Bun.write(path, Buffer.from(`${text}"EX"\n`, 'latin1'));
+    await rejects(collect(path, options), /strict CSV row column count mismatch at record 7, field 1/);
+    expect(await collect(path, { ...options, minDataRows: 2, limit: 1 })).toEqual([['São\nPaulo']]);
+    await Bun.write(path, Buffer.from(text.replace('PT;Lisboa', 'PT;Li"sboa'), 'latin1'));
+    await rejects(collect(path, options), /strict CSV quote syntax error.*record 3, field 2/);
+    await Bun.write(path, Buffer.from('café;nome\nLisboa\n', 'latin1'));
+    await rejects(collect(path, { strict: true }), /strict CSV row column count mismatch at record 2, field 1/);
+  });
+
+  test('bounded Latin-1 rows count record bytes across fast paths and chunk boundaries', async () => {
+    const path = join(directory, 'bounded-latin1.csv');
+    const short = '"RJ";"é"';
+    const quoted = '"SP";"a""b\r\né"';
+    const maxRecordBytes = quoted.length;
+    const city = 'é'.repeat(maxRecordBytes - 3);
+    const sample = `${short}\r\n${quoted}\r\nMG;${city}\r${short}\n${quoted}`;
+    await Bun.write(path, Buffer.from(sample, 'latin1'));
+    const expected = [['RJ', 'é'], ['SP', 'a"b\r\né'], ['MG', city], ['RJ', 'é'], ['SP', 'a"b\r\né']];
+    const options = { maxRecordBytes, fixedColumns: 2 };
+    using create = spyOn(native.symbols, 'csv_parser_create_latin1_quoted_rows');
+    for (const chunkSize of [1, 7, maxRecordBytes + 1, 4096]) {
+      expect(await collect(path, { ...options, chunkSize })).toEqual(expected);
+      expect(await collect(path, { ...options, chunkSize, strict: true })).toEqual(expected);
+    }
+    expect(create).toHaveBeenCalledTimes(8);
+
+    await Bun.write(path, Buffer.from(`${short}\r\nEX;${city}é\r\n`, 'latin1'));
+    for (const selection of [{ where: csv.column(0).equals('RJ') }, { skipRows: 2 }]) {
+      for (const chunkSize of [3, 4096]) {
+        await rejects(collect(path, { ...options, ...selection, chunkSize }), /maxRecordBytes exceeded at record 2, field 2/);
+      }
+    }
+    expect(await collect(path, { ...options, limit: 1 })).toEqual([['RJ', 'é']]);
+    await rejects(collect(path, { limit: 0, maxRecordBytes: 0 }), /maxRecordBytes must be a positive safe integer/);
+
+    // Several escaped records exhaust quote speculation within one bounded span.
+    const escaped = '"SP";"a""b"';
+    const repeated = `${escaped}\r\n`.repeat(6);
+    const tail = 'ñ'.repeat(93);
+    await Bun.write(path, Buffer.from(`${repeated}${short}\rMG;${tail}\r\n${short}`, 'latin1'));
+    expect(await collect(path, { maxRecordBytes: 96, chunkSize: 4096 })).toEqual([
+      ...Array.from({ length: 6 }, () => ['SP', 'a"b']),
+      ['RJ', 'é'],
+      ['MG', tail],
+      ['RJ', 'é'],
+    ]);
+  });
+
   test('filtered cleanup preserves Latin-1 spans and decodes Unicode fallback across chunk boundaries', async () => {
     const path = join(directory, 'filtered-cleanup.csv');
     const text = '"ok";"aBc";"ÿ"\n"no";"drop";"ñ"\n"ok";" ^çß^ ";"é"\n'

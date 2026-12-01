@@ -331,16 +331,27 @@ export function setRowSelection(handle: NativePointer, options: CsvParserOptions
   }
 }
 
+export function prepareNativeValidation(
+  { strict, expectedHeaders, maxRecordBytes }: Pick<CsvParserOptions, 'strict' | 'expectedHeaders' | 'maxRecordBytes'>,
+): ((handle: NativePointer) => void) | undefined {
+  if (maxRecordBytes !== undefined && (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes <= 0)) {
+    throw new RangeError('maxRecordBytes must be a positive safe integer');
+  }
+  if (strict !== true && maxRecordBytes === undefined) {
+    return undefined;
+  }
+  const captureHeader = strict === true && expectedHeaders !== undefined;
+  const limit = BigInt(maxRecordBytes ?? 0);
+  return (handle) => native.symbols.csv_parser_set_validation(handle, strict === true, captureHeader, limit);
+}
+
 function createNativeCsvParser(options: CsvParserOptions, delimiter: CsvDelimiter, prepared: boolean): NativePointer {
   const { quote, recordDelimiter } = options;
   validateRowSelection(options);
   validateCsvDialect(options);
   const encoding = encodingCode(options.encoding);
   const separator = delimiterByte(delimiter, encoding === 1 ? 'latin1' : 'utf8');
-  const maxRecordBytes = options.maxRecordBytes;
-  if (maxRecordBytes !== undefined && (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes <= 0)) {
-    throw new RangeError('maxRecordBytes must be a positive safe integer');
-  }
+  const applyValidation = prepareNativeValidation(options);
   const handle = quote === false || recordDelimiter !== undefined
     ? native.symbols.csv_parser_create_dialect(
       encoding,
@@ -356,14 +367,7 @@ function createNativeCsvParser(options: CsvParserOptions, delimiter: CsvDelimite
     throw new Error('failed to create native CSV parser');
   }
   setRowSelection(handle, options);
-  if (options.strict || maxRecordBytes !== undefined) {
-    native.symbols.csv_parser_set_validation(
-      handle,
-      options.strict === true,
-      options.strict === true && options.expectedHeaders !== undefined,
-      BigInt(maxRecordBytes ?? 0),
-    );
-  }
+  applyValidation?.(handle);
   return handle;
 }
 
@@ -732,15 +736,7 @@ export class NativeCsvParser {
     }
     const handle = this.#requireHandle();
     try {
-      const header = native.symbols.csv_parser_take_skipped_header(handle);
-      if (header !== null) {
-        using first = new NativeCsvBatch(header);
-        const record = u64ToSafeNumber(native.symbols.csv_parser_header_record(handle), 'CSV header record number');
-        this.#validator.validateHeader(first, record);
-      }
-      if (final) {
-        this.#validator.finish(u64ToSafeNumber(native.symbols.csv_parser_schema_rows(handle), 'CSV schema row count'));
-      }
+      this.#validator.validateNative(handle, final);
     } catch (error) {
       this.#schemaFailure = { error };
       throw error;

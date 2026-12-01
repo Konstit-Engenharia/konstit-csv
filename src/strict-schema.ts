@@ -1,4 +1,9 @@
-import type { NativeCsvBatch } from './batches.js';
+import { NativeCsvBatch } from './batches.js';
+import {
+  native,
+  type NativePointer,
+  u64ToSafeNumber,
+} from './native.js';
 import type { CsvParserOptions } from './types.js';
 
 type StrictSchemaOptions = Pick<CsvParserOptions, 'strict' | 'expectedHeaders' | 'requireHeader' | 'minDataRows'>;
@@ -18,7 +23,19 @@ export class CsvStrictSchemaValidator {
     this.#requireHeader = options.requireHeader === true || this.#expectedHeaders !== undefined;
   }
 
-  validateHeader(batch: NativeCsvBatch, record: number): void {
+  validateNative(handle: NativePointer, final: boolean, encoding: 'utf8' | 'latin1' = 'utf8'): void {
+    const header = native.symbols.csv_parser_take_skipped_header(handle);
+    if (header !== null) {
+      using first = new NativeCsvBatch(header);
+      const record = u64ToSafeNumber(native.symbols.csv_parser_header_record(handle), 'CSV header record number');
+      this.validateHeader(first, record, encoding);
+    }
+    if (final) {
+      this.finish(u64ToSafeNumber(native.symbols.csv_parser_schema_rows(handle), 'CSV schema row count'));
+    }
+  }
+
+  validateHeader(batch: NativeCsvBatch, record: number, encoding: 'utf8' | 'latin1' = 'utf8'): void {
     const expected = this.#expectedHeaders;
     if (expected === undefined) {
       return;
@@ -31,7 +48,7 @@ export class CsvStrictSchemaValidator {
       );
     }
     for (const [column, value,] of expected.entries()) {
-      const actual = batch.fieldString(0, column);
+      const actual = encoding === 'latin1' ? batch.fieldBuffer(0, column)?.toString('latin1') ?? null : batch.fieldString(0, column);
       if (value !== actual) {
         throw new Error(
           `strict CSV schema error: header mismatch at column ${column}: expected ${JSON.stringify(value)}, got ${

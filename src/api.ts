@@ -366,14 +366,15 @@ async function* iteratePreparedRows(
   const columns = options.columns;
   const projected = filters !== undefined || columns !== undefined;
   const reusableRows: CsvRow[] | undefined = options.reuseArrays === true ? [] : undefined;
+  const transforms = options.transform;
   if (
-    options.strict !== true && options.maxRecordBytes === undefined && input.parserEncoding === 'latin1' && options.quote !== false
-    && options.recordDelimiter === undefined
-    && (!options.transform?.length || canUseFilteredLatin1Cleanup(columns, filters, options.transform))
+    input.parserEncoding === 'latin1' && options.quote !== false && options.recordDelimiter === undefined
+    && (!transforms?.length || (options.strict !== true && options.maxRecordBytes === undefined
+      && canUseFilteredLatin1Cleanup(columns, filters, transforms)))
   ) {
     validateRowSelection(options);
     const fixedColumns = normalizeFixedColumnsCount(options.fixedColumns, 'fixed column count');
-    const createParser = latin1RowsParser(fixedColumns, Boolean(options.transform?.length));
+    const createParser = latin1RowsParser(fixedColumns, Boolean(transforms?.length));
     const chunks = options.limit === 0 ? [] : input.chunks();
     if (layout === undefined) {
       yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, reusableRows, options);

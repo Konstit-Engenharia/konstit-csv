@@ -2066,6 +2066,8 @@ private:
     if (row_end == npos || (fixed_columns_ != 0 && field_count + 1 != fixed_columns_))
       return 0;
     ends[field_count++] = static_cast<uint16_t>(row_end);
+    if (strict_quote_syntax_ && !valid_strict_width(field_count))
+      return row_end + 1;
     append_packed_record<false>(data, ends, field_count);
     finish_batch_row();
     record_emitted_row();
@@ -2357,6 +2359,12 @@ private:
   template <bool try_quoted_records = false, quoted_record_output output_fields = quoted_record_output::all_fields>
   void parse(const uint8_t* data, size_t len) {
     if (max_record_bytes_ != 0) {
+      if constexpr (try_quoted_records) {
+        if (layout_ == batch_layout::latin1_quoted_spans && mode_ == output_mode::batch && quotes_ && !lf_only_) {
+          parse_bounded<true, output_fields>(data, len);
+          return;
+        }
+      }
       parse_bounded(data, len);
       return;
     }
@@ -2391,6 +2399,7 @@ private:
 
   // Feed at most the remaining record budget to the normal dialect parser. Its actual
   // row boundaries account for escapes, embedded newlines and split CRLF terminators.
+  template <bool try_quoted_records = false, quoted_record_output output_fields = quoted_record_output::all_fields>
   void parse_bounded(const uint8_t* data, size_t len) {
     while (len != 0 && !parse_failed_ && !limit_reached()) {
       size_t span = std::min<uint64_t>(len, max_record_bytes_ - record_bytes_);
@@ -2402,7 +2411,11 @@ private:
         span = 1;
       }
       size_t last_row_end = 0;
-      parse_dialect_fields<false>(data, span, &last_row_end);
+      if constexpr (try_quoted_records) {
+        parse_fields<true, false, false, true, output_fields>(data, span, &last_row_end);
+      } else {
+        parse_dialect_fields<false>(data, span, &last_row_end);
+      }
       record_bytes_ = last_row_end == 0 ? record_bytes_ + span : span - last_row_end;
       data += span;
       len -= span;
@@ -2440,8 +2453,7 @@ private:
     const bool try_unquoted_records =
         try_quoted_records && !can_borrow_fields && output_fields == quoted_record_output::all_fields &&
         layout_ == batch_layout::latin1_quoted_spans && mode_ == output_mode::batch && !projection_enabled_ &&
-        filters_.empty() && !transform_matched_rows_ && !strict_quote_syntax_ && !capture_physical_header_ &&
-        fixed_columns_ <= max_fast_record_fields;
+        filters_.empty() && !transform_matched_rows_ && fixed_columns_ <= max_fast_record_fields;
     unsigned unquoted_misses_left = record_fast_path_miss_limit;
     const auto finish_borrowed_field = [this, data, len](std::string_view field, size_t terminator_index,
                                                          bool can_skip_tail) -> size_t {
@@ -2499,12 +2511,14 @@ private:
       }
 
       if (byte != '"' && try_unquoted_records && unquoted_misses_left != 0 && !record_.has_record_data() &&
-          current_column_ == 0 && rows_to_skip_ == 0 && !is_record_terminator(byte, lf_only)) {
+          current_column_ == 0 && rows_to_skip_ == 0 && !is_record_terminator(byte, lf_only) && !capturing_header()) {
         if (const size_t consumed = try_unquoted_record(data + i, len - i)) {
-          if (limit_reached())
+          i += consumed;
+          if (last_row_end != nullptr)
+            *last_row_end = i;
+          if (parse_failed_ || limit_reached())
             return;
           unquoted_misses_left = record_fast_path_miss_limit;
-          i += consumed;
           continue;
         }
         --unquoted_misses_left;
@@ -2532,19 +2546,21 @@ private:
 
       if (quotes && byte == '"' && record_.at_field_start()) {
         if constexpr (try_quoted_records) {
-          if (!record_.has_record_data() && current_column_ == 0) {
+          if (misses_left != 0 && !record_.has_record_data() && current_column_ == 0) {
             const size_t consumed = try_quoted_record<output_fields>(data + i, len - i);
             if (consumed != 0) {
+              i += consumed;
+              if (last_row_end != nullptr)
+                *last_row_end = i;
               if (parse_failed_ || limit_reached()) {
                 return;
               }
               misses_left = record_fast_path_miss_limit;
-              i += consumed;
               continue;
             }
             // Repeated misses would scan escaped or mixed-format records twice.
-            // Resume at this record in the general loop until the next chunk.
-            if (--misses_left == 0) {
+            // Keep the original coordinates when recording the boundary of a bounded span.
+            if (--misses_left == 0 && last_row_end == nullptr) {
               return parse_fields<false, can_borrow_fields>(data + i, len - i);
             }
           }
