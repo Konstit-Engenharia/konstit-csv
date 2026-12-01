@@ -321,8 +321,11 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[], compa
   const fieldOffsets = new Uint32Array(toArrayBuffer(offsetPointer, 0, (totalFields + 1) * offsetWords * 4));
   const flags = native.symbols.csv_batch_quoted_rows_ptr(batch);
   const quotedRows = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
-  const rows: CsvRow[] = reusableRows ?? [];
-  rows.length = rowCount;
+  // oxlint-disable-next-line unicorn/no-new-array -- Allocate the batch at its final row count.
+  const rows = reusableRows ?? new Array<CsvRow>(rowCount);
+  if (reusableRows !== undefined) {
+    reusableRows.length = rowCount;
+  }
   let fieldIndex = checkedOffset(rowOffsets, 0, totalFields);
   let start = checkedOffset(fieldOffsets, fieldIndex, dataLength, offsetWords);
   let windowStart = 0;
