@@ -113,6 +113,26 @@ Both means rounded to 10.09 s at 1 MiB. At 256 KiB, the ZIP mean was 0.10 s lowe
 at both chunk sizes.
 The native ZIP reader inflates and CRC-checks the next chunk while the current chunk is parsed and materialized.
 
+## Materialize validated Latin-1 rows
+
+```sh
+bun run bench -- latin1-rows-corpus.bench.ts
+```
+
+The benchmark scans the complete `example.csv` through `csv.rows()` in default mode, strict mode, and with
+`maxRecordBytes` set to 1 MiB or 4 KiB. All four cases use 1 MiB chunks by default, reuse row arrays, and
+check the row, field, and character totals. Use `--filter` to select a case or set `CSV_BENCH_FILE` to point
+to another copy of the corpus.
+
+Run a single timed scan in a fresh process when comparing revisions. Use the same corpus and the native library
+built from each checkout. For older revisions, copy `bench/latin1-rows-corpus.bench.ts` and
+`bench/example/latin1-rows.ts` into the matching paths. The mode argument can be `default`, `strict`,
+`cap-1mib`, or `cap-4kib`.
+
+```sh
+bun run with:native-build bun bench/latin1-rows-corpus.bench.ts strict
+```
+
 ## Full-file filtered materialization
 
 Each command reads the complete ISO-8859-1 file at `corpus/large/example.csv` and materializes every field in rows

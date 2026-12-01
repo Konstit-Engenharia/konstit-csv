@@ -1,3 +1,4 @@
+#include "csv_field_offsets.hpp"
 #include "field_copy.hpp"
 #include "field_transforms.hpp"
 #include "regex.hpp"
@@ -17,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #if defined(__aarch64__)
@@ -90,11 +92,37 @@ struct row_filter {
   size_t value_count = 0;
 };
 
+struct contiguous_record_run {
+  std::string_view bytes;
+
+  size_t append(std::string& output, std::string_view record) {
+    if (bytes.empty() || bytes.data() + bytes.size() != record.data()) {
+      flush(output);
+      bytes = record;
+      return output.size();
+    }
+    const size_t start = output.size() + bytes.size();
+    bytes = {bytes.data(), bytes.size() + record.size()};
+    return start;
+  }
+
+  void flush(std::string& output) {
+    if (!bytes.empty()) {
+      output.append(bytes);
+      bytes = {};
+    }
+  }
+};
+
 struct csv_batch {
+  explicit csv_batch(bool compact_offsets = false) : field_offsets(compact_offsets) {}
+
   std::vector<uint64_t> row_offsets{0};
-  std::vector<uint64_t> field_offsets{0};
+  csv_field_offsets field_offsets;
   std::vector<uint8_t> quoted_rows;
   std::string data;
+  // Accepted LF records can stay in the current input span until a run is complete.
+  contiguous_record_run quoted_run;
 
   void reserve(size_t input_len, csv_encoding encoding) {
     const size_t data_capacity = encoding == csv_encoding::latin1 ? input_len * 2 : input_len;
@@ -117,33 +145,22 @@ struct csv_batch {
   void truncate_pending_fields() {
     const size_t committed = committed_field_count();
     data.resize(field_offsets[committed]);
-    field_offsets.resize(committed + 1);
+    field_offsets.truncate(committed + 1);
   }
 };
 
 struct raw_record_output {
   csv_batch& batch;
-  std::string_view run;
+  contiguous_record_run run;
 
   void append(std::string_view record, size_t field_count) {
-    // Copy adjacent accepted records together when the run ends.
-    if (!run.empty() && run.data() + run.size() == record.data()) {
-      run = {run.data(), run.size() + record.size()};
-    } else {
-      flush();
-      run = record;
-    }
+    run.append(batch.data, record);
     // Raw batches store cumulative physical field counts and one byte boundary per record.
     batch.row_offsets.push_back(batch.row_offsets.back() + field_count);
     batch.field_offsets.push_back(batch.field_offsets.back() + record.size());
   }
 
-  void flush() {
-    if (!run.empty()) {
-      batch.data.append(run);
-      run = {};
-    }
-  }
+  void flush() { run.flush(batch.data); }
 };
 
 struct csv_split_offsets_batch {
@@ -232,15 +249,15 @@ public:
 
   void spill_packed_fields(const csv_batch& batch) {
     const size_t first = batch.committed_field_count();
-    const auto ends = std::span(batch.field_offsets).subspan(first + 1);
-    if (ends.empty()) {
+    const auto& offsets = batch.field_offsets;
+    if (first + 1 == offsets.size()) {
       return;
     }
-    const size_t start = batch.field_offsets[first];
+    const size_t start = offsets[first];
     const size_t prefix_size = prefix_data_.size();
-    prefix_data_.append(batch.data.data() + start, ends.back() - start);
-    for (const auto end : ends) {
-      prefix_offsets_.push_back(prefix_size + (end - start));
+    prefix_data_.append(batch.data.data() + start, offsets.back() - start);
+    for (size_t index = first + 1; index < offsets.size(); ++index) {
+      prefix_offsets_.push_back(prefix_size + (offsets[index] - start));
     }
   }
 
@@ -269,10 +286,11 @@ public:
     }
     // A row carried from an earlier write is the first row in this batch.
     batch.data.insert(0, prefix_data_);
-    for (size_t index = 1; index < batch.field_offsets.size(); ++index) {
-      batch.field_offsets[index] += prefix_data_.size();
+    auto& offsets = batch.field_offsets.widen();
+    for (size_t index = 1; index < offsets.size(); ++index) {
+      offsets[index] += prefix_data_.size();
     }
-    batch.field_offsets.insert(batch.field_offsets.begin() + 1, prefix_offsets_.begin(), prefix_offsets_.end());
+    offsets.insert(offsets.begin() + 1, prefix_offsets_.begin(), prefix_offsets_.end());
     discard_packed_prefix();
   }
 
@@ -871,14 +889,16 @@ public:
     return true;
   }
 
-  csv_batch* write_prepared_batch(const uint8_t* data, size_t len, bool final) {
+  csv_batch* write_prepared_batch(const uint8_t* data, size_t len, bool final, bool compact_offsets) {
     if (parse_failed_)
       return nullptr;
     if (!prepared_configuration_) {
       set_error("parser has no prepared configuration");
       return nullptr;
     }
-    auto batch = std::make_unique<csv_batch>();
+    const bool can_compact = compact_offsets && layout_ == batch_layout::latin1_quoted_spans && !projection_enabled_ &&
+                             !transform_matched_rows_;
+    auto batch = std::make_unique<csv_batch>(can_compact);
     select_input(data, len, false);
     const size_t reserve_len = max_record_bytes_ == 0 ? len : std::min<uint64_t>(len, max_record_bytes_);
     if (filters_.empty()) {
@@ -1402,6 +1422,7 @@ private:
     if (parse_failed_) {
       return;
     }
+    batch_->quoted_run.flush(batch_->data);
     if (final && !limit_reached()) {
       finish_stream();
     } else {
@@ -1914,7 +1935,7 @@ private:
 
   // Success consumes a complete LF or CRLF terminator. A miss lets the general
   // parser resume from the same record start.
-  template <quoted_record_output output_fields = quoted_record_output::all_fields>
+  template <quoted_record_output output_fields = quoted_record_output::all_fields, bool defer_quoted_copy = false>
   HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
     if (capturing_header())
       return 0;
@@ -1972,7 +1993,6 @@ private:
       masks.expand(ends);
 
     const size_t cursor = ends[field_count - 1] + 2;
-    const size_t row_start = batch_->data.size();
     if constexpr (output_fields == quoted_record_output::projection) {
       const bool transcode = layout_ == batch_layout::utf8 && encoding_ == csv_encoding::latin1;
       for (size_t index = 0; index < selected_columns_len_; ++index) {
@@ -1995,8 +2015,17 @@ private:
         return consumed;
       }
     } else if (layout_ == batch_layout::latin1_quoted_spans && prepared_configuration_) {
-      batch_->data.append(reinterpret_cast<const char*>(data), cursor);
-      finish_quoted_spans(row_start, ends, field_count);
+      const std::string_view record(reinterpret_cast<const char*>(data), cursor);
+      const bool append_to_run = defer_quoted_copy && cursor == consumed;
+      size_t row_start;
+      if (append_to_run) {
+        row_start = batch_->quoted_run.append(batch_->data, record);
+      } else {
+        batch_->quoted_run.flush(batch_->data);
+        row_start = batch_->data.size();
+        batch_->data.append(record);
+      }
+      finish_quoted_spans(row_start, ends, field_count, !append_to_run);
     } else if (encoding_ == csv_encoding::latin1 && !is_ascii(data, cursor)) {
       for (size_t column = 0; column < field_count; ++column) {
         const auto field = field_at(column);
@@ -2083,38 +2112,42 @@ private:
     constexpr size_t first_payload = quoted ? 1 : 0;
     const size_t payload_size = ends[field_count - 1] - separator_bytes * (field_count - 1) - first_payload;
     const size_t row_start = batch_->data.size();
-    const size_t first = batch_->field_offsets.size();
-    batch_->field_offsets.resize(first + field_count);
-    uint64_t* const offsets = batch_->field_offsets.data() + first;
-    batch_->data.resize_and_overwrite(row_start + payload_size, [&](char* data_out, size_t) noexcept {
-      const auto* source = reinterpret_cast<const char*>(data);
-      size_t start = first_payload;
-      size_t output = row_start;
-      for (size_t column = 0; column < field_count; ++column) {
-        const size_t end = ends[column];
-        const size_t size = end - start;
-        if (size != 0)
-          copy_field_bytes(data_out + output, source + start, size);
-        output += size;
-        offsets[column] = output;
-        start = end + separator_bytes;
-      }
-      return output;
+    const size_t row_end = row_start + payload_size;
+    batch_->field_offsets.append(field_count, row_end, [&](auto* offsets) {
+      using offset_type = std::remove_pointer_t<decltype(offsets)>;
+      batch_->data.resize_and_overwrite(row_end, [&](char* data_out, size_t) noexcept {
+        const auto* source = reinterpret_cast<const char*>(data);
+        size_t start = first_payload;
+        size_t output = row_start;
+        for (size_t column = 0; column < field_count; ++column) {
+          const size_t end = ends[column];
+          const size_t size = end - start;
+          if (size != 0)
+            copy_field_bytes(data_out + output, source + start, size);
+          output += size;
+          offsets[column] = static_cast<offset_type>(output);
+          start = end + separator_bytes;
+        }
+        return output;
+      });
     });
   }
 
-  void finish_quoted_spans(size_t output, const record_field_ends& ends, size_t field_count) {
+  void finish_quoted_spans(size_t output, const record_field_ends& ends, size_t field_count,
+                           bool normalize_terminator = true) {
     // Each span includes its opening quote, closing quote and one terminator.
-    const size_t first = batch_->field_offsets.size();
-    batch_->field_offsets.resize(first + field_count);
-    for (size_t column = 0; column < field_count; ++column) {
-      batch_->field_offsets[first + column] = output + ends[column] + 2;
-    }
-    mark_quoted_spans();
+    batch_->field_offsets.append(field_count, output + ends[field_count - 1] + 2, [&](auto* offsets) {
+      const auto base = static_cast<std::remove_pointer_t<decltype(offsets)>>(output + 2);
+      for (size_t column = 0; column < field_count; ++column) {
+        offsets[column] = base + ends[column];
+      }
+    });
+    mark_quoted_spans(normalize_terminator);
   }
 
-  void mark_quoted_spans() {
-    batch_->data.back() = '\n'; // Store LF for both record endings.
+  void mark_quoted_spans(bool normalize_terminator = true) {
+    if (normalize_terminator)
+      batch_->data.back() = '\n'; // Store LF for both record endings.
     batch_->quoted_rows.resize(batch_->row_offsets.size(), 0);
     batch_->quoted_rows.back() = row_storage::quoted_span;
   }
@@ -2158,9 +2191,10 @@ private:
                                     std::optional<transform_kind> casing) {
     // Reserve for the untrimmed payload. The fields' two quotes and terminators are omitted.
     const size_t start = batch_->data.size();
-    const size_t first = batch_->field_offsets.size();
-    batch_->field_offsets.resize(first + field_count);
-    uint64_t* const offsets = batch_->field_offsets.data() + first;
+    auto& field_offsets = batch_->field_offsets.widen();
+    const size_t first = field_offsets.size();
+    field_offsets.resize(first + field_count);
+    uint64_t* const offsets = field_offsets.data() + first;
     batch_->data.resize_and_overwrite(start + (len - 3 * field_count), [&](char* data_out, size_t) noexcept {
       size_t output = start;
       for (size_t column = 0; column < field_count; ++column) {
@@ -2261,9 +2295,10 @@ private:
     if (plain_ascii && transforms_.only_ascii_cleanup()) {
       // Each field has two quotes and a terminator. Trim and ASCII casing fit in the original payload.
       const size_t start = batch_->data.size();
-      const size_t first = batch_->field_offsets.size();
-      batch_->field_offsets.resize(first + field_count);
-      uint64_t* const offsets = batch_->field_offsets.data() + first;
+      auto& field_offsets = batch_->field_offsets.widen();
+      const size_t first = field_offsets.size();
+      field_offsets.resize(first + field_count);
+      uint64_t* const offsets = field_offsets.data() + first;
       batch_->data.resize_and_overwrite(start + (len - 3 * field_count), [&](char* data_out, size_t) noexcept {
         size_t output = start;
         for (size_t column = 0; column < field_count; ++column) {
@@ -2450,6 +2485,11 @@ private:
     const bool can_skip_rejected_tail = last_row_end == nullptr && quotes && !lf_only && !strict_quote_syntax_ &&
                                         !skip_empty_lines_ && fixed_columns_ == 0;
     unsigned misses_left = record_fast_path_miss_limit;
+    csv_batch* const quoted_batch = try_quoted_records && output_fields == quoted_record_output::all_fields &&
+                                            layout_ == batch_layout::latin1_quoted_spans && prepared_configuration_ &&
+                                            !transform_matched_rows_
+                                        ? batch_
+                                        : nullptr;
     const bool try_unquoted_records =
         try_quoted_records && !can_borrow_fields && output_fields == quoted_record_output::all_fields &&
         layout_ == batch_layout::latin1_quoted_spans && mode_ == output_mode::batch && !projection_enabled_ &&
@@ -2510,6 +2550,10 @@ private:
         continue;
       }
 
+      if (byte != '"' && quoted_batch != nullptr) {
+        quoted_batch->quoted_run.flush(quoted_batch->data);
+      }
+
       if (byte != '"' && try_unquoted_records && unquoted_misses_left != 0 && !record_.has_record_data() &&
           current_column_ == 0 && rows_to_skip_ == 0 && !is_record_terminator(byte, lf_only) && !capturing_header()) {
         if (const size_t consumed = try_unquoted_record(data + i, len - i)) {
@@ -2547,7 +2591,7 @@ private:
       if (quotes && byte == '"' && record_.at_field_start()) {
         if constexpr (try_quoted_records) {
           if (misses_left != 0 && !record_.has_record_data() && current_column_ == 0) {
-            const size_t consumed = try_quoted_record<output_fields>(data + i, len - i);
+            const size_t consumed = try_quoted_record<output_fields, true>(data + i, len - i);
             if (consumed != 0) {
               i += consumed;
               if (last_row_end != nullptr)
@@ -2557,6 +2601,9 @@ private:
               }
               misses_left = record_fast_path_miss_limit;
               continue;
+            }
+            if (quoted_batch != nullptr) {
+              quoted_batch->quoted_run.flush(quoted_batch->data);
             }
             // Repeated misses would scan escaped or mixed-format records twice.
             // Keep the original coordinates when recording the boundary of a bounded span.
@@ -3035,7 +3082,7 @@ private:
       skipped_header_ = std::make_unique<csv_batch>();
       skipped_header_->data.swap(batch_->data);
       skipped_header_->row_offsets.swap(batch_->row_offsets);
-      skipped_header_->field_offsets.swap(batch_->field_offsets);
+      skipped_header_->field_offsets.widen().swap(batch_->field_offsets.widen());
       return;
     }
     batch_->row_offsets.pop_back();
@@ -3409,17 +3456,18 @@ private:
       fail_parse("CSV batch exceeds the maximum output field count");
       return false;
     }
-    batch_->field_offsets.resize(first + fields.size());
-    uint64_t* const offsets = batch_->field_offsets.data() + first;
-    batch_->data.resize_and_overwrite(end, [&](char* output, size_t) noexcept {
-      size_t cursor = start;
-      for (size_t i = 0; i < fields.size(); ++i) {
-        const auto& field = fields[i];
-        copy_field_bytes(output + cursor, field.data(), field.size());
-        cursor += field.size();
-        offsets[i] = cursor;
-      }
-      return cursor;
+    batch_->field_offsets.append(fields.size(), end, [&](auto* offsets) {
+      using offset_type = std::remove_pointer_t<decltype(offsets)>;
+      batch_->data.resize_and_overwrite(end, [&](char* output, size_t) noexcept {
+        size_t cursor = start;
+        for (size_t i = 0; i < fields.size(); ++i) {
+          const auto& field = fields[i];
+          copy_field_bytes(output + cursor, field.data(), field.size());
+          cursor += field.size();
+          offsets[i] = static_cast<offset_type>(cursor);
+        }
+        return cursor;
+      });
     });
     return true;
   }
@@ -3578,6 +3626,18 @@ private:
 csv_parser* checked_parser(void* parser) { return static_cast<csv_parser*>(parser); }
 
 csv_batch* checked_batch(void* batch) { return static_cast<csv_batch*>(batch); }
+
+csv_batch* write_prepared_batch(void* parser, const uint8_t* data, uint64_t len, bool final, bool compact_offsets) {
+  if (parser == nullptr) {
+    return nullptr;
+  }
+  auto* typed = checked_parser(parser);
+  if (len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) || (data == nullptr && len != 0)) {
+    typed->set_error("prepared parser input is invalid");
+    return nullptr;
+  }
+  return typed->write_prepared_batch(data, static_cast<size_t>(len), final, compact_offsets);
+}
 
 csv_split_offsets_batch* checked_split_offsets_batch(void* batch) {
   return static_cast<csv_split_offsets_batch*>(batch);
@@ -3935,15 +3995,19 @@ CSV_EXPORT bool csv_parser_prepare(void* parser, bool has_projection, const uint
 }
 
 CSV_EXPORT void* csv_parser_write_prepared_batch(void* parser, const uint8_t* data, uint64_t len, bool final) {
-  if (parser == nullptr) {
+  return csv_native::write_prepared_batch(parser, data, len, final, false);
+}
+
+// The offset table belongs to the returned batch. A null table selects the wide
+// accessor.
+CSV_EXPORT void* csv_parser_write_prepared_compact_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
+                                                         const uint32_t** offsets) {
+  if (offsets == nullptr) {
     return nullptr;
   }
-  auto* typed = csv_native::checked_parser(parser);
-  if (len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) || (data == nullptr && len != 0)) {
-    typed->set_error("prepared parser input is invalid");
-    return nullptr;
-  }
-  return typed->write_prepared_batch(data, static_cast<size_t>(len), final);
+  auto* batch = csv_native::write_prepared_batch(parser, data, len, final, true);
+  *offsets = batch == nullptr ? nullptr : batch->field_offsets.narrow_data();
+  return batch;
 }
 
 CSV_EXPORT void* csv_parser_write_raw_records(void* parser, const uint8_t* data, uint64_t len, bool final) {
@@ -4102,7 +4166,7 @@ CSV_EXPORT uint64_t csv_batch_total_fields(void* batch) {
     return 0;
   }
   const auto* typed = static_cast<const csv_native::csv_batch*>(batch);
-  return typed->field_offsets.empty() ? 0 : typed->field_offsets.size() - 1;
+  return typed->field_offsets.size() - 1;
 }
 
 CSV_EXPORT uint64_t csv_batch_data_len(void* batch) {
@@ -4131,7 +4195,7 @@ CSV_EXPORT const uint64_t* csv_batch_field_offsets_ptr(void* batch) {
   if (batch == nullptr) {
     return nullptr;
   }
-  return static_cast<const csv_native::csv_batch*>(batch)->field_offsets.data();
+  return static_cast<const csv_native::csv_batch*>(batch)->field_offsets.wide_data();
 }
 
 // Null for an all-decoded batch. Otherwise there is one 0/1 flag per output row.

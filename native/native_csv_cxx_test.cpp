@@ -1,3 +1,4 @@
+#include "csv_field_offsets.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -33,6 +34,8 @@ bool csv_parser_prepare(void* parser, bool has_projection, const uint32_t* selec
                         const uint8_t* values_data, uint64_t values_data_len, const uint32_t* value_offsets,
                         uint64_t total_value_count);
 void* csv_parser_write_prepared_batch(void* parser, const uint8_t* data, uint64_t len, bool final);
+void* csv_parser_write_prepared_compact_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
+                                              const uint32_t** offsets);
 uint64_t csv_parser_write_prepared_count(void* parser, const uint8_t* data, uint64_t len, bool final);
 void* csv_parser_write_batch(void* parser, const uint8_t* data, uint64_t len, bool final);
 void* csv_parser_finish_batch(void* parser);
@@ -1184,6 +1187,65 @@ TEST_CASE("prepared Latin-1 rows match ASCII predicates across quoted records, f
       }
     }
   }
+}
+
+TEST_CASE("private Latin-1 compact batches expose field offsets for quoted and packed rows") {
+  const uint8_t input[] = "\"a\";\"\xe9\"\n\"b\";\"\"\nplain;z\n";
+  const uint32_t values[] = {0};
+  const uint32_t expected[] = {0, 4, 8, 12, 15, 20, 21};
+  void* parser = csv_parser_create_latin1_quoted_rows(';', 2);
+  REQUIRE(parser != nullptr);
+  REQUIRE(csv_parser_prepare(parser, false, nullptr, 0, nullptr, 0, nullptr, 0, values, 0));
+  const uint32_t* compact = nullptr;
+  void* batch = csv_parser_write_prepared_compact_batch(parser, input, sizeof(input) - 1, true, &compact);
+  REQUIRE(batch != nullptr);
+  REQUIRE(csv_batch_row_count(batch) == 3);
+  REQUIRE(csv_batch_total_fields(batch) == 6);
+  REQUIRE(csv_batch_field_offsets_ptr(batch) == nullptr);
+  REQUIRE(compact != nullptr);
+  REQUIRE(std::equal(std::begin(expected), std::end(expected), compact));
+  REQUIRE(csv_batch_data_len(batch) == expected[6]);
+  csv_batch_destroy(batch);
+  csv_parser_destroy(parser);
+
+  parser = csv_parser_create_latin1_quoted_rows(';', 2);
+  const uint32_t projection[] = {1};
+  REQUIRE(parser != nullptr);
+  REQUIRE(csv_parser_prepare(parser, true, projection, 1, nullptr, 0, nullptr, 0, values, 0));
+  compact = expected;
+  batch = csv_parser_write_prepared_compact_batch(parser, input, sizeof(input) - 1, true, &compact);
+  REQUIRE(batch != nullptr);
+  REQUIRE(compact == nullptr);
+  REQUIRE(csv_batch_field_offsets_ptr(batch) != nullptr);
+  REQUIRE(csv_batch_total_fields(batch) == 3);
+  csv_batch_destroy(batch);
+  csv_parser_destroy(parser);
+}
+
+TEST_CASE("compact field offsets promote without truncating their previous values") {
+  const uint64_t maximum = std::numeric_limits<uint32_t>::max();
+  csv_native::csv_field_offsets offsets(true);
+  offsets.push_back(maximum - 1);
+  offsets.append(1, maximum,
+                 [&](auto* ends) { ends[0] = static_cast<std::remove_pointer_t<decltype(ends)>>(maximum); });
+  REQUIRE(offsets.narrow_data() != nullptr);
+  REQUIRE(offsets.wide_data() == nullptr);
+  REQUIRE(offsets.back() == maximum);
+
+  const uint64_t beyond = maximum + 1;
+  if (GENERATE(false, true)) {
+    offsets.push_back(beyond);
+  } else {
+    offsets.append(1, beyond,
+                   [&](auto* ends) { ends[0] = static_cast<std::remove_pointer_t<decltype(ends)>>(beyond); });
+  }
+  REQUIRE(offsets.narrow_data() == nullptr);
+  REQUIRE(offsets.wide_data() != nullptr);
+  REQUIRE(offsets.size() == 4);
+  REQUIRE(offsets[0] == 0);
+  REQUIRE(offsets[1] == maximum - 1);
+  REQUIRE(offsets[2] == maximum);
+  REQUIRE(offsets[3] == beyond);
 }
 
 TEST_CASE("filtered Latin-1 cleanup copies quoted spans only when the bound fields keep their widths") {

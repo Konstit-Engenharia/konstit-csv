@@ -10,6 +10,7 @@ const requiredSymbols = [
   'csv_parser_write_raw_records',
   'csv_parser_reset_stream',
   'csv_parser_write_prepared_batch',
+  'csv_parser_write_prepared_compact_batch',
   'csv_parser_write_prepared_count',
   'csv_parser_create_latin1_rows',
   'csv_parser_create_latin1_rows_with_quoted_spans',

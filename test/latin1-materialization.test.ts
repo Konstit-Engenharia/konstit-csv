@@ -126,6 +126,31 @@ async function collect(path: string, options: CsvRowsOptions<readonly number[] |
 }
 
 describe('private Latin1 row materialization compatibility', () => {
+  test('copies quoted LF runs across gaps in input without changing row boundaries', async () => {
+    const path = join(directory, 'quoted-runs.csv');
+    const prefix = '"drop";"skip"\n"keep";"é"\n"keep";"\0ÿ"\n"drop";"gap"\n"keep";"CRLF"\r';
+    const text = `${prefix}\n"keep";"line\nbreak"\n"keep";"a""b"\nkeep;plain\n"keep";"next"\n"keep";"last"`;
+    await Bun.write(path, Buffer.from(text, 'latin1'));
+    const expected = [
+      ['keep', 'é'],
+      ['keep', '\0ÿ'],
+      ['keep', 'CRLF'],
+      ['keep', 'line\nbreak'],
+      ['keep', 'a"b'],
+      ['keep', 'plain'],
+      ['keep', 'next'],
+      ['keep', 'last'],
+    ];
+    const where = csv.column(0).equals('keep');
+    for (const chunkSize of [1, prefix.length, text.length]) {
+      const options = { chunkSize, fixedColumns: 2, where };
+      expect(await collect(path, options)).toEqual(expected);
+      expect(await collect(path, { ...options, strict: true, maxRecordBytes: 24, skipRows: 1, limit: 6 })).toEqual(
+        expected.slice(0, 6),
+      );
+    }
+  });
+
   test('filters quoted records by ASCII membership, exclusion and prefix', async () => {
     const path = join(directory, 'quoted-membership.csv');
     const source = [

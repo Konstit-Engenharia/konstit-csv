@@ -40,7 +40,7 @@ import { csvFixturePath } from './fixtures.ts';
 
 // The callbacks keep each test's offset array alive while the parser borrows its address.
 type OffsetReader = (handle: NativePointer) => NativePointer | null;
-const offsetReaders: Record<'csv_split_offsets_batch_ptr' | 'csv_batch_field_offsets_ptr', OffsetReader> = native.symbols;
+const offsetReaders: Record<'csv_split_offsets_batch_ptr', OffsetReader> = native.symbols;
 
 test('csv.rows releases each native batch before yielding its rows', async () => {
   using destroy = spyOn(native.symbols, 'csv_batch_destroy');
@@ -204,6 +204,13 @@ test('Latin-1 offsets support wide values within the backing range', () => {
   expect(() => checkedOffset(new Uint32Array([0, 0x200000]), 0, Number.MAX_SAFE_INTEGER)).toThrow('out of range');
 });
 
+test('Latin-1 compact offsets still check storage bounds', () => {
+  const offsets = new Uint32Array([0, 0xffff_ffff]);
+  expect(checkedOffset(offsets, 1, 0xffff_ffff, 1)).toBe(0xffff_ffff);
+  expect(() => checkedOffset(offsets, 1, 0xffff_fffe, 1)).toThrow('exceeds backing storage');
+  expect(() => checkedOffset(offsets, 2, 0xffff_ffff, 1)).toThrow('out of range');
+});
+
 test('batch field ranges retain both words of valid 64-bit byte offsets', () => {
   using parser = new NativeCsvParser();
   using batch = parser.writeBatch(Buffer.from('a,b'), true);
@@ -230,8 +237,19 @@ test('Latin-1 materialization rejects invalid delimiters and truncated quoted sp
   ) {
     await assert.rejects(latin1Rows(chunks(), delimiter, undefined, undefined, create).next(), message);
   }
-  const invalid = new BigUint64Array([0n, 1n, 12n]);
-  using offsets = spyOn(offsetReaders, 'csv_batch_field_offsets_ptr');
-  offsets.mockImplementation(() => ptr(invalid));
+  const invalid = new Uint32Array([0, 1, 12]);
+  const symbol = 'csv_parser_write_prepared_compact_batch';
+  const writeCompact = native.symbols[symbol];
+  type CompactWriter = (...args: Parameters<typeof writeCompact>) => ReturnType<typeof writeCompact>;
+  const writers: Record<typeof symbol, CompactWriter> = native.symbols;
+  using writer = spyOn(writers, symbol);
+  writer.mockImplementation((parser, input, length, final, offsets) => {
+    const batch = writeCompact(parser, input, length, final, offsets);
+    if (!(offsets instanceof BigUint64Array)) {
+      throw new Error('expected a writable offset address');
+    }
+    offsets[0] = BigInt(ptr(invalid));
+    return batch;
+  });
   await assert.rejects(latin1Rows(chunks(), ',', undefined, undefined, create).next(), /field span exceeds/);
 });

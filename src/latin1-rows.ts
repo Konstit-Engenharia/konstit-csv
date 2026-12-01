@@ -112,8 +112,10 @@ export async function* latin1Rows(
   // A suspended iterator can be abandoned before its finally block runs.
   const lifetime = {};
   nativeCsvParserFinalizer.register(lifetime, parser, lifetime);
-  const consume = output === undefined || Array.isArray(output)
-    ? (batch: NativePointer) => consumeLatin1Batch(batch, output)
+  const arrayOutput = output === undefined || Array.isArray(output);
+  const compactOffsets = arrayOutput && columns === undefined && !options.transform?.length ? new BigUint64Array(1) : undefined;
+  const consume = arrayOutput
+    ? (batch: NativePointer) => consumeLatin1Batch(batch, output, compactOffsets?.[0])
     : (batch: NativePointer) => {
       using wrapper = new NativeCsvBatch(batch);
       return wrapper[mappedBatchRows](output, 'latin1');
@@ -126,7 +128,10 @@ export async function* latin1Rows(
     }
     const prepared = prepareNativeParser(parser, columns, filters);
     const writeBatch = (input: NodeJS.TypedArray | DataView, final: boolean): NativePointer => {
-      const batch = requireLatin1Batch(parser, prepared.writeBatch(input, final));
+      const result = compactOffsets === undefined
+        ? prepared.writeBatch(input, final)
+        : native.symbols.csv_parser_write_prepared_compact_batch(parser, input, input, final, compactOffsets);
+      const batch = requireLatin1Batch(parser, result);
       if (validator !== undefined) {
         try {
           validator.validateNative(parser, final, 'latin1');
@@ -177,7 +182,7 @@ function requireLatin1Batch(parser: NativePointer, batch: NativePointer | null):
   return batch;
 }
 
-function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvRow[] {
+function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[], compactOffsets?: bigint): CsvRow[] {
   try {
     const rowCount = u64ToSafeNumber(native.symbols.csv_batch_row_count(batch), 'CSV batch row count');
     if (rowCount === 0) {
@@ -192,15 +197,16 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvR
     const rowOffsets = new Uint32Array(
       toArrayBuffer(requirePtr(native.symbols.csv_batch_row_offsets_ptr(batch)), 0, (rowCount + 1) * 8),
     );
-    const fieldOffsets = new Uint32Array(
-      toArrayBuffer(requirePtr(native.symbols.csv_batch_field_offsets_ptr(batch)), 0, (totalFields + 1) * 8),
-    );
+    const compact = compactOffsets !== undefined && compactOffsets !== 0n;
+    const offsetWords = compact ? 1 : 2;
+    const offsetPointer = compact ? compactOffsets : requirePtr(native.symbols.csv_batch_field_offsets_ptr(batch));
+    const fieldOffsets = new Uint32Array(toArrayBuffer(offsetPointer, 0, (totalFields + 1) * offsetWords * 4));
     const flags = native.symbols.csv_batch_quoted_rows_ptr(batch);
     const quotedRows = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
     const rows: CsvRow[] = reusableRows ?? [];
     rows.length = rowCount;
     let fieldIndex = checkedOffset(rowOffsets, 0, totalFields);
-    let start = checkedOffset(fieldOffsets, fieldIndex, dataLength);
+    let start = checkedOffset(fieldOffsets, fieldIndex, dataLength, offsetWords);
     let windowStart = 0;
     let text = '';
     for (let rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
@@ -214,7 +220,7 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvR
       }
       if (storage === RowStorage.PackedUtf8) {
         for (let column = 0; column < width; ++column) {
-          const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength);
+          const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength, offsetWords);
           row[column] = decodeMaterializedField(bytes, start, end, 'utf8');
           start = end;
         }
@@ -227,7 +233,7 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvR
       const leading = storage === RowStorage.QuotedSpan ? 1 : 0;
       const padding = leading * 3;
       for (let column = 0; column < width; ++column) {
-        const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength);
+        const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength, offsetWords);
         const payload = start + leading;
         const length = end - start - padding;
         start = end;
@@ -271,10 +277,11 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvR
   }
 }
 
-export function checkedOffset(words: Uint32Array, index: number, upperBound: number): number {
-  // Offsets are little-endian. Keep the common single-word read small enough to inline in the field loop.
-  const low = words[index * 2];
-  const high = words[index * 2 + 1];
+export function checkedOffset(words: Uint32Array, index: number, upperBound: number, wordsPerOffset: 1 | 2 = 2): number {
+  // Offsets are little-endian. Read the high word only for a wide table.
+  const word = index * wordsPerOffset;
+  const low = words[word];
+  const high = wordsPerOffset === 1 ? 0 : words[word + 1];
   if (low !== undefined && high === 0 && low <= upperBound) {
     return low;
   }

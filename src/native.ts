@@ -334,6 +334,10 @@ const CSV_SYMBOLS = {
     returns: 'ptr',
   },
   // C signature:
+  // void* csv_parser_write_prepared_compact_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
+  //                                              const uint32_t** offsets);
+  csv_parser_write_prepared_compact_batch: { args: ['ptr', 'buffer', 'buffer_length', 'bool', 'buffer'], returns: 'ptr' },
+  // C signature:
   // uint64_t csv_parser_write_prepared_count(void* parser, const uint8_t* data, uint64_t len, bool final);
   csv_parser_write_prepared_count: {
     args: ['ptr', 'buffer', 'buffer_length', 'bool'],
