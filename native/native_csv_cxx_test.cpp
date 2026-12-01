@@ -34,6 +34,7 @@ bool csv_parser_prepare(void* parser, bool has_projection, const uint32_t* selec
                         const uint8_t* values_data, uint64_t values_data_len, const uint32_t* value_offsets,
                         uint64_t total_value_count);
 void* csv_parser_write_prepared_batch(void* parser, const uint8_t* data, uint64_t len, bool final);
+void csv_parser_set_validation(void* parser, bool strict, bool capture_header, uint64_t max_record_bytes);
 void* csv_parser_write_prepared_compact_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
                                               const uint32_t** offsets);
 uint64_t csv_parser_write_prepared_count(void* parser, const uint8_t* data, uint64_t len, bool final);
@@ -1220,6 +1221,36 @@ TEST_CASE("private Latin-1 compact batches expose field offsets for quoted and p
   REQUIRE(csv_batch_total_fields(batch) == 3);
   csv_batch_destroy(batch);
   csv_parser_destroy(parser);
+}
+
+TEST_CASE("bounded Latin-1 rows use the record budget at each complete quoted record") {
+  const size_t cap = 12;
+  const std::string prefix = "\"a\";\"b\"\n\"c\";\"123456\"\r";
+  const std::string input = prefix + "\n\"n\";\"o\"\r\"k\";\"v\"\n\"m\";\"d\"\"e\"\n\"p\";\"abcdef\"\n";
+  const auto* data = reinterpret_cast<const uint8_t*>(input.data());
+  const uint32_t values[] = {0};
+  const std::vector<std::vector<std::string>> expected = {
+      {"a", "b"}, {"c", "123456"}, {"n", "o"}, {"k", "v"}, {"m", "d\"e"}, {"p", "abcdef"},
+  };
+  for (bool strict : {false, true}) {
+    for (size_t split : {size_t{0}, prefix.size() - 1, prefix.size()}) {
+      CAPTURE(strict, split);
+      void* parser = csv_parser_create_latin1_quoted_rows(';', 2);
+      REQUIRE(parser != nullptr);
+      csv_parser_set_validation(parser, strict, false, cap);
+      REQUIRE(csv_parser_prepare(parser, false, nullptr, 0, nullptr, 0, nullptr, 0, values, 0));
+      std::vector<std::vector<std::string>> actual;
+      std::vector<uint8_t> flags;
+      append_batch_rows(csv_parser_write_prepared_batch(parser, data, split, false), actual, &flags);
+      append_batch_rows(csv_parser_write_prepared_batch(parser, data + split, input.size() - split, true), actual,
+                        &flags);
+      csv_parser_destroy(parser);
+      REQUIRE(actual == expected);
+      if (split == 0) {
+        REQUIRE(flags == std::vector<uint8_t>{1, 1, 0, 1, 0, 1});
+      }
+    }
+  }
 }
 
 TEST_CASE("compact field offsets promote without truncating their previous values") {

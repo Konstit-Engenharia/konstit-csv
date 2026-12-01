@@ -2391,12 +2391,17 @@ private:
     return true;
   }
 
+  bool supports_unquoted_batch_records() const {
+    return layout_ == batch_layout::latin1_quoted_spans && mode_ == output_mode::batch && !projection_enabled_ &&
+           filters_.empty() && !transform_matched_rows_ && fixed_columns_ <= max_fast_record_fields;
+  }
+
   template <bool try_quoted_records = false, quoted_record_output output_fields = quoted_record_output::all_fields>
   void parse(const uint8_t* data, size_t len) {
     if (max_record_bytes_ != 0) {
       if constexpr (try_quoted_records) {
         if (layout_ == batch_layout::latin1_quoted_spans && mode_ == output_mode::batch && quotes_ && !lf_only_) {
-          parse_bounded<true, output_fields>(data, len);
+          parse_bounded_latin1<output_fields>(data, len);
           return;
         }
       }
@@ -2432,19 +2437,24 @@ private:
     }
   }
 
+  size_t bounded_input_span(const uint8_t* data, size_t len) {
+    const size_t span = std::min<uint64_t>(len, max_record_bytes_ - record_bytes_);
+    if (span != 0)
+      return span;
+    if (is_record_terminator(*data, lf_only_) && *data != delimiter_ && !record_.in_quoted_text())
+      return 1;
+    fail_parse("maxRecordBytes exceeded");
+    return 0;
+  }
+
   // Feed at most the remaining record budget to the normal dialect parser. Its actual
   // row boundaries account for escapes, embedded newlines and split CRLF terminators.
   template <bool try_quoted_records = false, quoted_record_output output_fields = quoted_record_output::all_fields>
   void parse_bounded(const uint8_t* data, size_t len) {
     while (len != 0 && !parse_failed_ && !limit_reached()) {
-      size_t span = std::min<uint64_t>(len, max_record_bytes_ - record_bytes_);
-      if (span == 0) {
-        if (!is_record_terminator(*data, lf_only_) || *data == delimiter_ || record_.in_quoted_text()) {
-          fail_parse("maxRecordBytes exceeded");
-          return;
-        }
-        span = 1;
-      }
+      const size_t span = bounded_input_span(data, len);
+      if (span == 0)
+        return;
       size_t last_row_end = 0;
       if constexpr (try_quoted_records) {
         parse_fields<true, false, false, true, output_fields>(data, span, &last_row_end);
@@ -2457,6 +2467,62 @@ private:
     }
   }
 
+  template <quoted_record_output output_fields> void parse_bounded_latin1(const uint8_t* data, size_t len) {
+    if (data == nullptr)
+      return;
+    const bool try_unquoted_records =
+        output_fields == quoted_record_output::all_fields && supports_unquoted_batch_records();
+    unsigned misses_left = record_fast_path_miss_limit;
+    while (len != 0 && !parse_failed_ && !limit_reached()) {
+      const uint8_t first = *data;
+      if (record_.after_cr() && record_.resolve_cr(first)) {
+        ++data;
+        --len;
+        continue;
+      }
+
+      const bool quoted = first == '"';
+      if (record_bytes_ == 0 && !record_.has_record_data() && current_column_ == 0 &&
+          (quoted ||
+           (try_unquoted_records && rows_to_skip_ == 0 && !is_record_terminator(first) && !capturing_header()))) {
+        const size_t payload = std::min<uint64_t>(len, max_record_bytes_);
+        size_t available = payload + (payload < len);
+        size_t consumed;
+        if (quoted) {
+          // Only CR at the budget boundary can add a second terminator byte.
+          available += available < len && data[payload] == '\r';
+          consumed = try_quoted_record<output_fields, true>(data, available);
+        } else {
+          batch_->quoted_run.flush(batch_->data);
+          consumed = try_unquoted_record(data, available);
+        }
+        if (consumed != 0) {
+          data += consumed;
+          len -= consumed;
+          misses_left = record_fast_path_miss_limit;
+          continue;
+        }
+        if (--misses_left == 0) {
+          batch_->quoted_run.flush(batch_->data);
+          parse_bounded<true, output_fields>(data, len);
+          return;
+        }
+      }
+
+      // Resume speculation at the next actual record boundary after a fallback.
+      batch_->quoted_run.flush(batch_->data);
+      const size_t span = bounded_input_span(data, len);
+      if (span == 0)
+        return;
+      size_t row_end = 0;
+      parse_fields<false, false, false, true, quoted_record_output::all_fields, true>(data, span, &row_end);
+      const size_t consumed = row_end == 0 ? span : row_end;
+      record_bytes_ = row_end == 0 ? record_bytes_ + span : 0;
+      data += consumed;
+      len -= consumed;
+    }
+  }
+
   csv_quote_transition resolve_record_quote(uint8_t next, bool lf_only = false) {
     const auto result = record_.resolve_quote(next, delimiter_, strict_quote_syntax_, lf_only);
     if (result == csv_quote_transition::invalid) {
@@ -2466,7 +2532,7 @@ private:
   }
 
   template <bool try_quoted_records, bool can_borrow_fields, bool lf_only = false, bool quotes = true,
-            quoted_record_output output_fields = quoted_record_output::all_fields>
+            quoted_record_output output_fields = quoted_record_output::all_fields, bool stop_after_record = false>
   void parse_fields(const uint8_t* data, size_t len, size_t* last_row_end = nullptr) {
     if (data == nullptr || len == 0) {
       return;
@@ -2490,10 +2556,9 @@ private:
                                             !transform_matched_rows_
                                         ? batch_
                                         : nullptr;
-    const bool try_unquoted_records =
-        try_quoted_records && !can_borrow_fields && output_fields == quoted_record_output::all_fields &&
-        layout_ == batch_layout::latin1_quoted_spans && mode_ == output_mode::batch && !projection_enabled_ &&
-        filters_.empty() && !transform_matched_rows_ && fixed_columns_ <= max_fast_record_fields;
+    const bool try_unquoted_records = try_quoted_records && !can_borrow_fields &&
+                                      output_fields == quoted_record_output::all_fields &&
+                                      supports_unquoted_batch_records();
     unsigned unquoted_misses_left = record_fast_path_miss_limit;
     const auto finish_borrowed_field = [this, data, len](std::string_view field, size_t terminator_index,
                                                          bool can_skip_tail) -> size_t {
@@ -2581,7 +2646,7 @@ private:
       if (is_record_terminator(byte, lf_only)) {
         if (last_row_end != nullptr)
           *last_row_end = i + 1;
-        if (!finish_row(pending_row_.field, byte)) {
+        if (!finish_row(pending_row_.field, byte) || stop_after_record) {
           return;
         }
         ++i;
@@ -2640,7 +2705,7 @@ private:
           if (is_record_terminator(terminator, lf_only)) {
             if (last_row_end != nullptr)
               *last_row_end = terminator_index + 1;
-            if (!finish_row(pending_row_.field, terminator)) {
+            if (!finish_row(pending_row_.field, terminator) || stop_after_record) {
               return;
             }
             i = terminator_index + 1;

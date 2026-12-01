@@ -305,6 +305,20 @@ describe('private Latin1 row materialization compatibility', () => {
     ]);
   });
 
+  test('rejects quoted Latin-1 records that exceed the cap before their terminator', async () => {
+    const path = join(directory, 'bounded-quoted-overflow.csv');
+    const exact = '"ok";"éÿabc"';
+    const options = { maxRecordBytes: exact.length, fixedColumns: 2, where: csv.column(0).equals('ok') };
+    for (const oversized of ['"no";"éÿabcd"\n', '"no";"éÿabcd"\r\n', '"no";"éÿabcd\r\nfin"\n']) {
+      await Bun.write(path, Buffer.from(`${exact}\r\n${oversized}`, 'latin1'));
+      for (const chunkSize of [1, exact.length + 1, 4096]) {
+        await rejects(collect(path, { ...options, chunkSize }), /maxRecordBytes exceeded at record 2, field 2/);
+        await rejects(collect(path, { ...options, chunkSize, strict: true }), /maxRecordBytes exceeded at record 2, field 2/);
+      }
+      expect(await collect(path, { ...options, limit: 1 })).toEqual([['ok', 'éÿabc']]);
+    }
+  });
+
   test('filtered cleanup preserves Latin-1 spans and decodes Unicode fallback across chunk boundaries', async () => {
     const path = join(directory, 'filtered-cleanup.csv');
     const text = '"ok";"aBc";"ÿ"\n"no";"drop";"ñ"\n"ok";" ^çß^ ";"é"\n'
