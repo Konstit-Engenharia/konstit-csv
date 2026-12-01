@@ -62,6 +62,7 @@ afterAll(async () => {
 test('pipelines auto-detected Latin-1 files through filtered transforms and the final record', async () => {
   using start = spyOn(native.symbols, 'csv_parser_batch_pipeline_start');
   using destroy = spyOn(native.symbols, 'csv_parser_batch_pipeline_destroy');
+  using wideOffsets = spyOn(native.symbols, 'csv_batch_field_offsets_ptr');
   const rows = (await Array.fromAsync(csv.rows(completePath, { ...options, where, transform }))).flat();
   expect(rows).toEqual([
     ['SAO', '02', '17', 'with "quotes"\r\nand a newline'],
@@ -69,6 +70,7 @@ test('pipelines auto-detected Latin-1 files through filtered transforms and the 
   ]);
   expect(start).toHaveBeenCalledTimes(1);
   expect(destroy).toHaveBeenCalledTimes(1);
+  expect(wideOffsets).not.toHaveBeenCalled();
 });
 
 test('yields the current batch before reporting an error from the next native write', async () => {

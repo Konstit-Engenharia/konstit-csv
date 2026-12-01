@@ -1402,6 +1402,7 @@ TEST_CASE("compact field offsets promote without truncating their previous value
 }
 
 TEST_CASE("filtered Latin-1 cleanup copies quoted spans only when the bound fields keep their widths") {
+  const bool compact = GENERATE(false, true);
   void* parser = csv_parser_create_latin1_cleanup_rows(';', 3);
   REQUIRE(parser != nullptr);
   REQUIRE(csv_parser_add_transform(parser, 1, 0)); // trim
@@ -1414,10 +1415,23 @@ TEST_CASE("filtered Latin-1 cleanup copies quoted spans only when the bound fiel
                             "\"no\";\"aBc\";\"\xe9\"\n"
                             "\"ok\";\" a \";\"b\"\n"
                             "\"ok\";\"\xb5\";\"\xe9\"\n";
-  void* batch =
-      csv_parser_write_prepared_batch(parser, reinterpret_cast<const uint8_t*>(input.data()), input.size(), true);
+  const auto* data = reinterpret_cast<const uint8_t*>(input.data());
+  const uint32_t* narrow = nullptr;
+  void* batch = compact ? csv_parser_write_prepared_compact_batch(parser, data, input.size(), true, &narrow)
+                        : csv_parser_write_prepared_batch(parser, data, input.size(), true);
   REQUIRE(batch != nullptr);
   REQUIRE(csv_batch_row_count(batch) == 3);
+  REQUIRE(csv_batch_total_fields(batch) == 9);
+  const uint32_t expected_offsets[] = {0, 5, 11, 15, 17, 18, 19, 21, 23, 25};
+  const auto* wide = csv_batch_field_offsets_ptr(batch);
+  if (compact) {
+    REQUIRE(wide == nullptr);
+    REQUIRE(narrow != nullptr);
+    REQUIRE(std::equal(std::begin(expected_offsets), std::end(expected_offsets), narrow));
+  } else {
+    REQUIRE(wide != nullptr);
+    REQUIRE(std::equal(std::begin(expected_offsets), std::end(expected_offsets), wide));
+  }
   const auto* flags = csv_batch_quoted_rows_ptr(batch);
   REQUIRE(flags != nullptr);
   REQUIRE(std::vector<uint8_t>(flags, flags + 3) == std::vector<uint8_t>{1, 0, 2});

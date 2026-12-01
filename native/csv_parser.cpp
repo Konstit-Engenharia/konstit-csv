@@ -914,8 +914,9 @@ public:
       set_error("parser has no prepared configuration");
       return nullptr;
     }
-    const bool can_compact = compact_offsets && layout_ == batch_layout::latin1_quoted_spans && !projection_enabled_ &&
-                             !transform_matched_rows_;
+    const bool can_compact = compact_offsets && !projection_enabled_ &&
+                             (layout_ == batch_layout::latin1_cleanup ||
+                              (layout_ == batch_layout::latin1_quoted_spans && !transform_matched_rows_));
     auto batch = std::move(recycled_batch_);
     if (!batch || batch->field_offsets.compact() != can_compact) {
       batch = std::make_unique<csv_batch>(can_compact);
@@ -2334,20 +2335,20 @@ private:
     if (plain_ascii && transforms_.only_ascii_cleanup()) {
       // Each field has two quotes and a terminator. Trim and ASCII casing fit in the original payload.
       const size_t start = batch_->data.size();
-      auto& field_offsets = batch_->field_offsets.widen();
-      const size_t first = field_offsets.size();
-      field_offsets.resize(first + field_count);
-      uint64_t* const offsets = field_offsets.data() + first;
-      batch_->data.resize_and_overwrite(start + (len - 3 * field_count), [&](char* data_out, size_t) noexcept {
-        size_t output = start;
-        for (size_t column = 0; column < field_count; ++column) {
-          const auto field = field_at(column);
-          if (!field.empty()) {
-            output += transforms_.write_ascii(data_out + output, column, field);
+      const size_t end_bound = start + (len - 3 * field_count);
+      batch_->field_offsets.append(field_count, end_bound, [&](auto* offsets) {
+        using offset_type = std::remove_pointer_t<decltype(offsets)>;
+        batch_->data.resize_and_overwrite(end_bound, [&](char* data_out, size_t) noexcept {
+          size_t output = start;
+          for (size_t column = 0; column < field_count; ++column) {
+            const auto field = field_at(column);
+            if (!field.empty()) {
+              output += transforms_.write_ascii(data_out + output, column, field);
+            }
+            offsets[column] = static_cast<offset_type>(output);
           }
-          offsets[column] = output;
-        }
-        return output;
+          return output;
+        });
       });
       return true;
     }

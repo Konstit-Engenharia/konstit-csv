@@ -367,6 +367,7 @@ describe('private Latin1 row materialization compatibility', () => {
       ['ok', 'EOF', 'é'],
     ];
     using create = spyOn(native.symbols, 'csv_parser_create_latin1_cleanup_rows');
+    using wideOffsets = spyOn(native.symbols, 'csv_batch_field_offsets_ptr');
     for (const chunkSize of [1, 17, 4096]) {
       for (const reuseArrays of [false, true]) {
         const rows = [];
@@ -379,6 +380,7 @@ describe('private Latin1 row materialization compatibility', () => {
       }
     }
     expect(create).toHaveBeenCalledTimes(6);
+    expect(wideOffsets).not.toHaveBeenCalled();
   });
 
   test('mixed transform chains, projected rows and unsupported filters use the generic materializer', async () => {

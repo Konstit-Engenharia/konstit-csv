@@ -126,7 +126,7 @@ export async function* latin1Rows(
   const lifetime = {};
   nativeCsvParserFinalizer.register(lifetime, parser, lifetime);
   const arrayOutput = output === undefined || Array.isArray(output);
-  const compactOffsets = arrayOutput && columns === undefined && !options.transform?.length ? new BigUint64Array(1) : undefined;
+  const compactOffsets = arrayOutput && columns === undefined ? new BigUint64Array(1) : undefined;
   let pipeline: BatchPipeline | undefined;
   const recycle = (batch: NativePointer): void => {
     if (pipeline === undefined) {
