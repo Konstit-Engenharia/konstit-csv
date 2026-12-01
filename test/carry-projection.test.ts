@@ -19,7 +19,44 @@ function completedRows(batch: NativeCsvBatch): string[][] {
   return rows;
 }
 
+function expectPackedRows(batch: NativeCsvBatch, rows: string[][]): void {
+  expect(completedRows(batch)).toEqual(rows);
+  const offsets = [0n];
+  let offset = 0n;
+  for (const field of rows.flat()) {
+    offset += BigInt(Buffer.byteLength(field));
+    offsets.push(offset);
+  }
+  expect([...batch.fieldOffsets()]).toEqual(offsets);
+}
+
 describe('partial rows carried across batches', () => {
+  test.each(['utf8', 'latin1'] as const)('packs wide %s rows carried across writes', (encoding) => {
+    const fields = Array.from({ length: 513 }, (_, index) => index % 3 === 0 ? '' : index % 3 === 1 ? 'café' : 'x\0y');
+    const tail = ['next', '', 'end'];
+    const prefix = Buffer.from(`${fields.slice(0, 401).join(',')},`, encoding);
+    const suffix = Buffer.from(`${fields.slice(401).join(',')}\n${tail.join(',')}\n`, encoding);
+    using parser = new NativeCsvParser({ delimiter: ',', encoding });
+    using pending = parser.writeBatch(prefix);
+    expectPackedRows(pending, []);
+    prefix.fill(0);
+    using batch = parser.writeBatch(suffix, true);
+    expectPackedRows(batch, [fields, tail]);
+  });
+
+  test('packs reordered wide rows with missing columns and an empty payload', () => {
+    const width = 128;
+    const columns = Array.from({ length: width }, (_, index) => width - index - 1);
+    const first = Array.from({ length: width }, (_, index) => index % 2 === 0 ? '' : String(index));
+    const second = ['é', '', 'last'];
+    const third = ['', ''];
+    const rows = [first, second, third];
+    const input = Buffer.from(`${rows.map((row) => row.join(',')).join('\n')}\n`);
+    using parser = new NativeCsvParser({ delimiter: ',', columns });
+    using batch = parser.writeBatch(input, true);
+    expectPackedRows(batch, rows.map((row) => columns.map((column) => row[column] ?? '')));
+  });
+
   test.each(['utf8', 'latin1'] as const)('spills and commits an unprojected %s row across writes', (encoding) => {
     using parser = new NativeCsvParser({ delimiter: ',', encoding });
     const input = Buffer.from('first,,row\r\ncafé,,sta', encoding);

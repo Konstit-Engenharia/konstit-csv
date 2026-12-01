@@ -2827,11 +2827,9 @@ private:
     }
 
     finish_latin1_batch_field();
-    if (pending_row_.unprojected_fields_owner == field_owner::parser) {
-      for (const auto& field : pending_row_.deferred_fields.active()) {
-        batch_->data.append(field);
-        batch_->field_offsets.push_back(batch_->data.size());
-      }
+    if (pending_row_.unprojected_fields_owner == field_owner::parser &&
+        !append_deferred_fields(pending_row_.deferred_fields.active())) {
+      return false;
     }
     finish_latin1_batch_offsets(strict);
     if (parse_failed_) {
@@ -3264,13 +3262,56 @@ private:
       if (layout_ == batch_layout::latin1_cleanup) {
         mark_utf8_output(row_start);
       }
-    } else {
-      for (const auto& field : fields) {
-        batch_->data.append(field);
-        batch_->field_offsets.push_back(batch_->data.size());
-      }
+    } else if (!append_deferred_fields(fields)) {
+      return;
     }
     finish_batch_row();
+  }
+
+  [[clang::always_inline]] bool append_deferred_fields(std::span<const std::string> fields) {
+    // For narrow rows, another pass over the fields costs more than the individual appends.
+    constexpr size_t max_append_fields = 8;
+    if (fields.size() > max_append_fields) {
+      return pack_deferred_fields(fields);
+    }
+    for (const auto& field : fields) {
+      batch_->data.append(field);
+      batch_->field_offsets.push_back(batch_->data.size());
+    }
+    return true;
+  }
+
+  // Keep the bulk path out of the narrow append loop's callers.
+  [[clang::noinline]] bool pack_deferred_fields(std::span<const std::string> fields) {
+    const size_t start = batch_->data.size();
+    const size_t maximum = batch_->data.max_size();
+    size_t end = start;
+    for (const auto& field : fields) {
+      if (field.size() > maximum - end) {
+        fail_parse("CSV batch exceeds the maximum output size");
+        return false;
+      }
+      end += field.size();
+    }
+
+    const size_t first = batch_->field_offsets.size();
+    if (fields.size() > batch_->field_offsets.max_size() - first) {
+      fail_parse("CSV batch exceeds the maximum output field count");
+      return false;
+    }
+    batch_->field_offsets.resize(first + fields.size());
+    uint64_t* const offsets = batch_->field_offsets.data() + first;
+    batch_->data.resize_and_overwrite(end, [&](char* output, size_t) noexcept {
+      size_t cursor = start;
+      for (size_t i = 0; i < fields.size(); ++i) {
+        const auto& field = fields[i];
+        copy_field_bytes(output + cursor, field.data(), field.size());
+        cursor += field.size();
+        offsets[i] = cursor;
+      }
+      return cursor;
+    });
+    return true;
   }
 
   void reset_row_state() {
