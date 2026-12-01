@@ -37,6 +37,7 @@ void* csv_parser_write_prepared_batch(void* parser, const uint8_t* data, uint64_
 void csv_parser_set_validation(void* parser, bool strict, bool capture_header, uint64_t max_record_bytes);
 void* csv_parser_write_prepared_compact_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
                                               const uint32_t** offsets);
+bool csv_parser_recycle_batch(void* parser, void* batch);
 uint64_t csv_parser_write_prepared_count(void* parser, const uint8_t* data, uint64_t len, bool final);
 void* csv_parser_write_batch(void* parser, const uint8_t* data, uint64_t len, bool final);
 void* csv_parser_finish_batch(void* parser);
@@ -1220,6 +1221,87 @@ TEST_CASE("private Latin-1 compact batches expose field offsets for quoted and p
   REQUIRE(csv_batch_field_offsets_ptr(batch) != nullptr);
   REQUIRE(csv_batch_total_fields(batch) == 3);
   csv_batch_destroy(batch);
+  csv_parser_destroy(parser);
+}
+
+TEST_CASE("prepared Latin-1 writes reuse released buffers and reset their contents") {
+  const uint32_t values[] = {0};
+  const uint8_t quoted[] = "\"long first field\";\"another field\"\n\"a\";\"b\"\n";
+  const uint8_t packed[] = "other;row\n";
+  const uint8_t short_row[] = "x;\n";
+  void* parser = csv_parser_create_latin1_quoted_rows(';', 2);
+  REQUIRE(parser != nullptr);
+  REQUIRE(csv_parser_prepare(parser, false, nullptr, 0, nullptr, 0, nullptr, 0, values, 0));
+
+  const uint32_t* offsets = nullptr;
+  void* first = csv_parser_write_prepared_compact_batch(parser, quoted, sizeof(quoted) - 1, false, &offsets);
+  REQUIRE(first != nullptr);
+  REQUIRE(offsets != nullptr);
+  REQUIRE(csv_batch_row_count(first) == 2);
+  REQUIRE(csv_batch_quoted_rows_ptr(first) != nullptr);
+  const auto data_address = reinterpret_cast<uintptr_t>(csv_batch_data_ptr(first));
+  const auto field_address = reinterpret_cast<uintptr_t>(offsets);
+  const auto row_address = reinterpret_cast<uintptr_t>(csv_batch_row_offsets_ptr(first));
+
+  void* outstanding = csv_parser_write_prepared_compact_batch(parser, packed, sizeof(packed) - 1, false, &offsets);
+  REQUIRE(outstanding != nullptr);
+  REQUIRE(outstanding != first);
+  REQUIRE(csv_batch_row_count(first) == 2);
+  REQUIRE(csv_parser_recycle_batch(parser, first));
+
+  void* reused = csv_parser_write_prepared_compact_batch(parser, short_row, sizeof(short_row) - 1, false, &offsets);
+  REQUIRE(reused != nullptr);
+  REQUIRE(reinterpret_cast<uintptr_t>(csv_batch_data_ptr(reused)) == data_address);
+  REQUIRE(reinterpret_cast<uintptr_t>(offsets) == field_address);
+  REQUIRE(reinterpret_cast<uintptr_t>(csv_batch_row_offsets_ptr(reused)) == row_address);
+  REQUIRE(csv_batch_quoted_rows_ptr(reused) == nullptr);
+  REQUIRE(csv_batch_row_count(reused) == 1);
+  REQUIRE(csv_batch_total_fields(reused) == 2);
+  REQUIRE(csv_batch_row_offsets_ptr(reused)[0] == 0);
+  REQUIRE(offsets[0] == 0);
+  REQUIRE(offsets[1] == 1);
+  REQUIRE(offsets[2] == 1);
+  REQUIRE(csv_batch_data_len(reused) == 1);
+  REQUIRE(*csv_batch_data_ptr(reused) == 'x');
+  REQUIRE(std::string_view(reinterpret_cast<const char*>(csv_batch_data_ptr(outstanding)),
+                           csv_batch_data_len(outstanding)) == "otherrow");
+  csv_batch_destroy(outstanding);
+  REQUIRE(csv_parser_recycle_batch(parser, reused));
+  csv_parser_destroy(parser);
+}
+
+TEST_CASE("prepared Latin-1 writes release oversized batch buffers") {
+  const uint32_t values[] = {0};
+  const uint8_t newline[] = "\n";
+  void* parser = csv_parser_create_latin1_quoted_rows(';', 1);
+  REQUIRE(parser != nullptr);
+  REQUIRE(csv_parser_prepare(parser, false, nullptr, 0, nullptr, 0, nullptr, 0, values, 0));
+  const uint32_t* offsets = nullptr;
+
+  SECTION("a carried record outgrows the current input chunk") {
+    const std::string input(256 * 1024, 'a');
+    void* pending = csv_parser_write_prepared_compact_batch(parser, reinterpret_cast<const uint8_t*>(input.data()),
+                                                            input.size(), false, &offsets);
+    REQUIRE(pending != nullptr);
+    REQUIRE(csv_batch_row_count(pending) == 0);
+    REQUIRE(csv_parser_recycle_batch(parser, pending));
+    void* batch = csv_parser_write_prepared_compact_batch(parser, newline, sizeof(newline) - 1, true, &offsets);
+    REQUIRE(batch != nullptr);
+    REQUIRE(csv_batch_row_count(batch) == 1);
+    REQUIRE(csv_batch_data_len(batch) == input.size());
+    REQUIRE_FALSE(csv_parser_recycle_batch(parser, batch));
+  }
+
+  SECTION("a large chunk exceeds the absolute retention limit") {
+    std::string input(9 * 1024 * 1024, 'b');
+    input.push_back('\n');
+    void* batch = csv_parser_write_prepared_compact_batch(parser, reinterpret_cast<const uint8_t*>(input.data()),
+                                                          input.size(), true, &offsets);
+    REQUIRE(batch != nullptr);
+    REQUIRE(csv_batch_row_count(batch) == 1);
+    REQUIRE(csv_batch_data_len(batch) == input.size() - 1);
+    REQUIRE_FALSE(csv_parser_recycle_batch(parser, batch));
+  }
   csv_parser_destroy(parser);
 }
 

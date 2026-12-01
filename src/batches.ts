@@ -32,6 +32,7 @@ import type {
 
 const visitBatchRows = Symbol('visitBatchRows');
 export const mappedBatchRows = Symbol('mappedBatchRows');
+export const recycleBatch = Symbol('recycleBatch');
 
 export interface MappedRowLayout {
   readonly keys: readonly string[];
@@ -821,8 +822,20 @@ export class NativeCsvBatch {
    * Calling `close()` more than once is safe.
    */
   close(): void {
+    this.#release();
+  }
+
+  [recycleBatch](parser: NativePointer): void {
+    this.#release(parser);
+  }
+
+  #release(parser?: NativePointer): void {
     if (this.#handle !== null) {
-      native.symbols.csv_batch_destroy(this.#handle);
+      if (parser === undefined) {
+        native.symbols.csv_batch_destroy(this.#handle);
+      } else {
+        native.symbols.csv_parser_recycle_batch(parser, this.#handle);
+      }
       this.#handle = null;
       this.#data = undefined;
       this.#dataView = undefined;

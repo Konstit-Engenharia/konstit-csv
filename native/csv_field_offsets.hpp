@@ -13,8 +13,10 @@ class csv_field_offsets {
 public:
   explicit csv_field_offsets(bool compact = false) : narrow_(compact ? 1 : 0), wide_(compact ? 0 : 1) {}
 
+  bool compact() const { return !narrow_.empty(); }
   size_t size() const { return compact() ? narrow_.size() : wide_.size(); }
   size_t max_size() const { return wide_.max_size(); }
+  size_t capacity_bytes() const { return narrow_.capacity() * sizeof(uint32_t) + wide_.capacity() * sizeof(uint64_t); }
   uint64_t operator[](size_t index) const { return compact() ? narrow_[index] : wide_[index]; }
   uint64_t back() const { return compact() ? narrow_.back() : wide_.back(); }
   const uint32_t* narrow_data() const { return compact() ? narrow_.data() : nullptr; }
@@ -67,7 +69,6 @@ public:
 
 private:
   static constexpr uint32_t narrow_limit = std::numeric_limits<uint32_t>::max();
-  bool compact() const { return !narrow_.empty(); }
 
   std::vector<uint32_t> narrow_;
   std::vector<uint64_t> wide_;

@@ -51,6 +51,37 @@ afterAll(async () => {
 });
 
 describe('serial csv.rows array ownership', () => {
+  test('recycles Latin-1 batch storage before yielding arrays and mapped rows', async () => {
+    const first = 'São Paulo';
+    const second = 'João Pessoa';
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      yield Buffer.from(`"one";"${first}"\n`, 'latin1');
+      yield Buffer.from(`two;${second}\n`, 'latin1');
+      yield Buffer.from('three;unused\n', 'latin1');
+    }
+    const options = { delimiter: ';', encoding: 'latin1', maxRecordBytes: 32, strict: true } as const;
+    for (const mapped of [false, true]) {
+      using recycle = spyOn(native.symbols, 'csv_parser_recycle_batch');
+      using destroy = spyOn(native.symbols, 'csv_parser_destroy');
+      const batches = mapped
+        ? csv.rows(chunks(), { ...options, headers: ['id', 'city'], mapped: true })
+        : csv.rows(chunks(), options);
+      try {
+        const head = await batches.next();
+        expect(recycle).toHaveBeenCalledTimes(1);
+        expect(recycle.mock.results[0]?.value).toBe(true);
+        const next = await batches.next();
+        expect(recycle).toHaveBeenCalledTimes(2);
+        expect(recycle.mock.results[1]?.value).toBe(true);
+        expect(head.value).toEqual(mapped ? [{ id: 'one', city: first }] : [['one', first]]);
+        expect(next.value).toEqual(mapped ? [{ id: 'two', city: second }] : [['two', second]]);
+      } finally {
+        await batches.return();
+      }
+      expect(destroy).toHaveBeenCalledTimes(1);
+    }
+  });
+
   test('rejects invalid read-ahead sizes before reading the file', async () => {
     for (const chunkSize of [0, -1, 1.5, NaN, Infinity]) {
       await rejects(csv.rows(bytesPath, { chunkSize }).next(), /chunkSize must be a positive safe integer/);

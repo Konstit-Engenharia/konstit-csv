@@ -3,6 +3,7 @@ import {
   mappedBatchRows,
   type MappedRowLayout,
   NativeCsvBatch,
+  recycleBatch,
 } from './batches.js';
 import {
   copyLatin1Range,
@@ -115,10 +116,20 @@ export async function* latin1Rows(
   const arrayOutput = output === undefined || Array.isArray(output);
   const compactOffsets = arrayOutput && columns === undefined && !options.transform?.length ? new BigUint64Array(1) : undefined;
   const consume = arrayOutput
-    ? (batch: NativePointer) => consumeLatin1Batch(batch, output, compactOffsets?.[0])
+    ? (batch: NativePointer) => {
+      try {
+        return consumeLatin1Batch(batch, output, compactOffsets?.[0]);
+      } finally {
+        native.symbols.csv_parser_recycle_batch(parser, batch);
+      }
+    }
     : (batch: NativePointer) => {
-      using wrapper = new NativeCsvBatch(batch);
-      return wrapper[mappedBatchRows](output, 'latin1');
+      const wrapper = new NativeCsvBatch(batch);
+      try {
+        return wrapper[mappedBatchRows](output, 'latin1');
+      } finally {
+        wrapper[recycleBatch](parser);
+      }
     };
   try {
     setRowSelection(parser, options);
@@ -183,98 +194,94 @@ function requireLatin1Batch(parser: NativePointer, batch: NativePointer | null):
 }
 
 function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[], compactOffsets?: bigint): CsvRow[] {
-  try {
-    const rowCount = u64ToSafeNumber(native.symbols.csv_batch_row_count(batch), 'CSV batch row count');
-    if (rowCount === 0) {
-      return [];
+  const rowCount = u64ToSafeNumber(native.symbols.csv_batch_row_count(batch), 'CSV batch row count');
+  if (rowCount === 0) {
+    return [];
+  }
+  const totalFields = u64ToSafeNumber(native.symbols.csv_batch_total_fields(batch), 'CSV batch field count');
+  const dataLength = u64ToSafeNumber(native.symbols.csv_batch_data_len(batch), 'CSV batch data length');
+  const bytes = dataLength === 0
+    ? Buffer.alloc(0)
+    : Buffer.from(toArrayBuffer(requirePtr(native.symbols.csv_batch_data_ptr(batch)), 0, dataLength));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const rowOffsets = new Uint32Array(
+    toArrayBuffer(requirePtr(native.symbols.csv_batch_row_offsets_ptr(batch)), 0, (rowCount + 1) * 8),
+  );
+  const compact = compactOffsets !== undefined && compactOffsets !== 0n;
+  const offsetWords = compact ? 1 : 2;
+  const offsetPointer = compact ? compactOffsets : requirePtr(native.symbols.csv_batch_field_offsets_ptr(batch));
+  const fieldOffsets = new Uint32Array(toArrayBuffer(offsetPointer, 0, (totalFields + 1) * offsetWords * 4));
+  const flags = native.symbols.csv_batch_quoted_rows_ptr(batch);
+  const quotedRows = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
+  const rows: CsvRow[] = reusableRows ?? [];
+  rows.length = rowCount;
+  let fieldIndex = checkedOffset(rowOffsets, 0, totalFields);
+  let start = checkedOffset(fieldOffsets, fieldIndex, dataLength, offsetWords);
+  let windowStart = 0;
+  let text = '';
+  for (let rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+    const fieldEnd = checkedOffset(rowOffsets, rowIndex + 1, totalFields);
+    const storage = quotedRows?.[rowIndex] ?? 0;
+    const width = fieldEnd - fieldIndex;
+    const existing = reusableRows?.[rowIndex];
+    const row = existing === undefined ? prepareRow(undefined, width) : existing;
+    if (row.length !== width) {
+      row.length = width;
     }
-    const totalFields = u64ToSafeNumber(native.symbols.csv_batch_total_fields(batch), 'CSV batch field count');
-    const dataLength = u64ToSafeNumber(native.symbols.csv_batch_data_len(batch), 'CSV batch data length');
-    const bytes = dataLength === 0
-      ? Buffer.alloc(0)
-      : Buffer.from(toArrayBuffer(requirePtr(native.symbols.csv_batch_data_ptr(batch)), 0, dataLength));
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const rowOffsets = new Uint32Array(
-      toArrayBuffer(requirePtr(native.symbols.csv_batch_row_offsets_ptr(batch)), 0, (rowCount + 1) * 8),
-    );
-    const compact = compactOffsets !== undefined && compactOffsets !== 0n;
-    const offsetWords = compact ? 1 : 2;
-    const offsetPointer = compact ? compactOffsets : requirePtr(native.symbols.csv_batch_field_offsets_ptr(batch));
-    const fieldOffsets = new Uint32Array(toArrayBuffer(offsetPointer, 0, (totalFields + 1) * offsetWords * 4));
-    const flags = native.symbols.csv_batch_quoted_rows_ptr(batch);
-    const quotedRows = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
-    const rows: CsvRow[] = reusableRows ?? [];
-    rows.length = rowCount;
-    let fieldIndex = checkedOffset(rowOffsets, 0, totalFields);
-    let start = checkedOffset(fieldOffsets, fieldIndex, dataLength, offsetWords);
-    let windowStart = 0;
-    let text = '';
-    for (let rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
-      const fieldEnd = checkedOffset(rowOffsets, rowIndex + 1, totalFields);
-      const storage = quotedRows?.[rowIndex] ?? 0;
-      const width = fieldEnd - fieldIndex;
-      const existing = reusableRows?.[rowIndex];
-      const row = existing === undefined ? prepareRow(undefined, width) : existing;
-      if (row.length !== width) {
-        row.length = width;
-      }
-      if (storage === RowStorage.PackedUtf8) {
-        for (let column = 0; column < width; ++column) {
-          const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength, offsetWords);
-          row[column] = decodeMaterializedField(bytes, start, end, 'utf8');
-          start = end;
-        }
-        if (existing === undefined) {
-          rows[rowIndex] = row;
-        }
-        continue;
-      }
-      // A quoted span includes its opening quote, closing quote and terminator.
-      const leading = storage === RowStorage.QuotedSpan ? 1 : 0;
-      const padding = leading * 3;
+    if (storage === RowStorage.PackedUtf8) {
       for (let column = 0; column < width; ++column) {
         const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength, offsetWords);
-        const payload = start + leading;
-        const length = end - start - padding;
+        row[column] = decodeMaterializedField(bytes, start, end, 'utf8');
         start = end;
-        switch (length) {
-          case 0:
-            row[column] = '';
-            break;
-          case 1:
-            row[column] = String.fromCharCode(view.getUint8(payload));
-            break;
-          case 2:
-            row[column] = latin1Pair(view.getUint16(payload, true));
-            break;
-          default: {
-            if (length < 0) {
-              throw new RangeError('CSV field span exceeds its backing range');
-            }
-            if (length > MAX_WINDOW_FIELD_BYTES) {
-              row[column] = copyLatin1Range(bytes, payload, payload + length);
-              break;
-            }
-            // Latin-1 has one string code unit per byte, including bytes above 0x7f.
-            const relative = payload - windowStart;
-            if (relative + length <= text.length) {
-              row[column] = text.slice(relative, relative + length);
-            } else {
-              windowStart = payload;
-              text = copyLatin1Range(bytes, payload, Math.min(payload + WINDOW_BYTES, dataLength));
-              row[column] = text.slice(0, length);
-            }
-          }
-        }
       }
       if (existing === undefined) {
         rows[rowIndex] = row;
       }
+      continue;
     }
-    return rows;
-  } finally {
-    native.symbols.csv_batch_destroy(batch);
+    // A quoted span includes its opening quote, closing quote and terminator.
+    const leading = storage === RowStorage.QuotedSpan ? 1 : 0;
+    const padding = leading * 3;
+    for (let column = 0; column < width; ++column) {
+      const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength, offsetWords);
+      const payload = start + leading;
+      const length = end - start - padding;
+      start = end;
+      switch (length) {
+        case 0:
+          row[column] = '';
+          break;
+        case 1:
+          row[column] = String.fromCharCode(view.getUint8(payload));
+          break;
+        case 2:
+          row[column] = latin1Pair(view.getUint16(payload, true));
+          break;
+        default: {
+          if (length < 0) {
+            throw new RangeError('CSV field span exceeds its backing range');
+          }
+          if (length > MAX_WINDOW_FIELD_BYTES) {
+            row[column] = copyLatin1Range(bytes, payload, payload + length);
+            break;
+          }
+          // Latin-1 has one string code unit per byte, including bytes above 0x7f.
+          const relative = payload - windowStart;
+          if (relative + length <= text.length) {
+            row[column] = text.slice(relative, relative + length);
+          } else {
+            windowStart = payload;
+            text = copyLatin1Range(bytes, payload, Math.min(payload + WINDOW_BYTES, dataLength));
+            row[column] = text.slice(0, length);
+          }
+        }
+      }
+    }
+    if (existing === undefined) {
+      rows[rowIndex] = row;
+    }
   }
+  return rows;
 }
 
 export function checkedOffset(words: Uint32Array, index: number, upperBound: number, wordsPerOffset: 1 | 2 = 2): number {

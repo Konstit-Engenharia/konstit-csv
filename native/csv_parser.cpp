@@ -123,6 +123,20 @@ struct csv_batch {
   std::string data;
   // Accepted LF records can stay in the current input span until a run is complete.
   contiguous_record_run quoted_run;
+  size_t input_bytes = 0;
+
+  size_t capacity_bytes() const {
+    return data.capacity() + 1 + row_offsets.capacity() * sizeof(uint64_t) + field_offsets.capacity_bytes() +
+           quoted_rows.capacity();
+  }
+
+  void clear() {
+    row_offsets.resize(1);
+    field_offsets.truncate(1);
+    quoted_rows.clear();
+    data.clear();
+    quoted_run = {};
+  }
 
   void reserve(size_t input_len, csv_encoding encoding) {
     const size_t data_capacity = encoding == csv_encoding::latin1 ? input_len * 2 : input_len;
@@ -898,7 +912,11 @@ public:
     }
     const bool can_compact = compact_offsets && layout_ == batch_layout::latin1_quoted_spans && !projection_enabled_ &&
                              !transform_matched_rows_;
-    auto batch = std::make_unique<csv_batch>(can_compact);
+    auto batch = std::move(recycled_batch_);
+    if (!batch || batch->field_offsets.compact() != can_compact) {
+      batch = std::make_unique<csv_batch>(can_compact);
+    }
+    batch->input_bytes = len;
     select_input(data, len, false);
     const size_t reserve_len = max_record_bytes_ == 0 ? len : std::min<uint64_t>(len, max_record_bytes_);
     if (filters_.empty()) {
@@ -928,6 +946,22 @@ public:
     }
     batch_ = nullptr;
     return parse_failed_ ? nullptr : batch.release();
+  }
+
+  bool recycle_batch(std::unique_ptr<csv_batch> batch) {
+    constexpr size_t max_retained_bytes = 8 * 1024 * 1024;
+    constexpr size_t min_retained_bytes = 64 * 1024;
+    constexpr size_t buffers_per_input_byte = 4;
+    // Budget for the whole input chunk, including metadata and allocation headroom.
+    const size_t budget =
+        std::max(min_retained_bytes,
+                 std::min(batch->input_bytes, max_retained_bytes / buffers_per_input_byte) * buffers_per_input_byte);
+    if (batch->capacity_bytes() > budget) {
+      return false;
+    }
+    batch->clear();
+    recycled_batch_ = std::move(batch);
+    return true;
   }
 
   uint64_t write_prepared_count(const uint8_t* data, size_t len, bool final) {
@@ -1073,6 +1107,7 @@ public:
 
   void reset_stream() {
     skipped_header_.reset();
+    recycled_batch_.reset();
     physical_rows_ = 0;
     empty_rows_ = 0;
     header_record_ = 0;
@@ -3625,6 +3660,7 @@ private:
   std::string utf8_filter_field_;
   output_mode mode_ = output_mode::batch;
   csv_batch* batch_ = nullptr;
+  std::unique_ptr<csv_batch> recycled_batch_;
   bool configuration_initialized_ = false;
   bool prepared_configuration_ = false;
   field_transforms transforms_;
@@ -4073,6 +4109,12 @@ CSV_EXPORT void* csv_parser_write_prepared_compact_batch(void* parser, const uin
   auto* batch = csv_native::write_prepared_batch(parser, data, len, final, true);
   *offsets = batch == nullptr ? nullptr : batch->field_offsets.narrow_data();
   return batch;
+}
+
+// Consumes the batch handle and reports whether the parser retained its buffers.
+CSV_EXPORT bool csv_parser_recycle_batch(void* parser, void* batch) {
+  std::unique_ptr<csv_native::csv_batch> owned(csv_native::checked_batch(batch));
+  return parser != nullptr && owned && csv_native::checked_parser(parser)->recycle_batch(std::move(owned));
 }
 
 CSV_EXPORT void* csv_parser_write_raw_records(void* parser, const uint8_t* data, uint64_t len, bool final) {
