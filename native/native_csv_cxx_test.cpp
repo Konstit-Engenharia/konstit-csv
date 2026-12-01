@@ -511,6 +511,9 @@ TEST_CASE("native C ABI decodes latin1 SIMD tails and mixed runs") {
   mixed.insert(mixed.end(), 17, 0xFF);
   mixed.insert(mixed.end(), 31, 'C');
   mixed.push_back(0x81);
+  for (uint8_t index = 0; index < 64; ++index) {
+    mixed.push_back(index % 2 == 0 ? 0 : static_cast<uint8_t>(0x80 + index));
+  }
   const std::string expected = decode_latin1_reference(mixed.data(), mixed.size());
 
   for (const size_t chunk_size : {1, 15, 16, 17, 31, 32, 33}) {

@@ -611,81 +611,70 @@ bool quoted_record_may_need_trim(const uint8_t* data, size_t len) {
   return edge_space != 0;
 }
 
-void append_latin1_scalar(std::string& out, const uint8_t* data, size_t len) {
-  size_t ascii_start = 0;
-  for (size_t i = 0; i < len; ++i) {
-    const uint8_t byte = data[i];
-    if (byte < 0x80) {
-      continue;
+void append_latin1_mixed_block(std::string& out, const uint8_t* data, size_t len, uint64_t high_bytes) {
+  const size_t start = out.size();
+  // Each high byte adds exactly one byte to the UTF-8 result.
+  const size_t end = start + len + static_cast<size_t>(std::popcount(high_bytes));
+  out.resize_and_overwrite(end, [=](char* output, size_t) noexcept {
+    const auto* input = reinterpret_cast<const char*>(data);
+    char* cursor = output + start;
+    size_t copied = 0;
+    for (uint64_t bits = high_bytes; bits != 0; bits &= bits - 1) {
+      const auto next = static_cast<size_t>(std::countr_zero(bits));
+      const size_t ascii = next - copied;
+      copy_field_bytes(cursor, input + copied, ascii);
+      cursor += ascii;
+      const uint8_t byte = data[next];
+      *cursor++ = static_cast<char>(0xC0 | (byte >> 6));
+      *cursor++ = static_cast<char>(0x80 | (byte & 0x3F));
+      copied = next + 1;
     }
-    if (i > ascii_start) {
-      out.append(reinterpret_cast<const char*>(data + ascii_start), i - ascii_start);
-    }
-    out.push_back(static_cast<char>(0xC0 | (byte >> 6)));
-    out.push_back(static_cast<char>(0x80 | (byte & 0x3F)));
-    ascii_start = i + 1;
-  }
-  if (ascii_start < len) {
-    out.append(reinterpret_cast<const char*>(data + ascii_start), len - ascii_start);
-  }
-}
-
-void append_latin1_scalar_byte(std::string& out, uint8_t byte) {
-  if (byte < 0x80) {
-    out.push_back(static_cast<char>(byte));
-  } else {
-    out.push_back(static_cast<char>(0xC0 | (byte >> 6)));
-    out.push_back(static_cast<char>(0x80 | (byte & 0x3F)));
-  }
+    copy_field_bytes(cursor, input + copied, len - copied);
+    return end;
+  });
 }
 
 HWY_ATTR void append_latin1(std::string& out, const uint8_t* data, size_t len) {
-  const hn::ScalableTag<uint8_t> du8;
+  const hn::CappedTag<uint8_t, 64> du8;
   const size_t lanes = hn::Lanes(du8);
   const auto limit = hn::Set(du8, static_cast<uint8_t>(0x80));
   const auto leading_bits = hn::Set(du8, static_cast<uint8_t>(0xC0));
   const auto trailing_mask = hn::Set(du8, static_cast<uint8_t>(0x3F));
   const auto trailing_bits = hn::Set(du8, static_cast<uint8_t>(0x80));
-  size_t i = 0;
+  const size_t tail = len % lanes;
+  const size_t full_bytes = len - tail;
 
-  while (i < len) {
-    if (i + lanes <= len) {
-      const auto bytes = hn::LoadU(du8, data + i);
-      const auto ascii = hn::Lt(bytes, limit);
-      if (hn::AllTrue(du8, ascii)) {
-        out.append(reinterpret_cast<const char*>(data + i), lanes);
-        i += lanes;
-        continue;
-      }
-
-      if (hn::AllFalse(du8, ascii)) {
-        const auto leading = hn::Or(hn::ShiftRight<6>(bytes), leading_bits);
-        const auto trailing = hn::Or(hn::And(bytes, trailing_mask), trailing_bits);
-        const size_t offset = out.size();
-        const size_t end = offset + lanes * 2;
-        out.resize_and_overwrite(end, [&](char* output, size_t) HWY_ATTR noexcept {
-          hn::StoreInterleaved2(leading, trailing, du8, reinterpret_cast<uint8_t*>(output + offset));
-          return end;
-        });
-        i += lanes;
-        continue;
-      }
-
-      const intptr_t first_non_ascii = hn::FindFirstTrue(du8, hn::Not(ascii));
-      if (first_non_ascii > 0) {
-        out.append(reinterpret_cast<const char*>(data + i), static_cast<size_t>(first_non_ascii));
-        i += static_cast<size_t>(first_non_ascii);
-        continue;
-      }
-      if (first_non_ascii == 0) {
-        append_latin1_scalar_byte(out, data[i]);
-        ++i;
-        continue;
-      }
+  for (size_t i = 0; i < full_bytes; i += lanes) {
+    const auto bytes = hn::LoadU(du8, data + i);
+    const auto ascii = hn::Lt(bytes, limit);
+    if (hn::AllTrue(du8, ascii)) {
+      out.append(reinterpret_cast<const char*>(data + i), lanes);
+      continue;
     }
+    if (hn::AllFalse(du8, ascii)) {
+      const auto leading = hn::Or(hn::ShiftRight<6>(bytes), leading_bits);
+      const auto trailing = hn::Or(hn::And(bytes, trailing_mask), trailing_bits);
+      const size_t offset = out.size();
+      const size_t end = offset + lanes * 2;
+      out.resize_and_overwrite(end, [&](char* output, size_t) HWY_ATTR noexcept {
+        hn::StoreInterleaved2(leading, trailing, du8, reinterpret_cast<uint8_t*>(output + offset));
+        return end;
+      });
+      continue;
+    }
+    append_latin1_mixed_block(out, data + i, lanes, hn::BitsFromMask(du8, hn::Not(ascii)));
+  }
 
-    append_latin1_scalar(out, data + i, len - i);
-    break;
+  if (tail != 0) {
+    const auto* tail_data = data + full_bytes;
+    // LoadN zero-fills inactive lanes, which cannot match the high-byte mask.
+    const auto bytes = hn::LoadN(du8, tail_data, tail);
+    const uint64_t high_bytes = hn::BitsFromMask(du8, hn::Ge(bytes, limit));
+    if (high_bytes == 0) {
+      out.append(reinterpret_cast<const char*>(tail_data), tail);
+    } else {
+      append_latin1_mixed_block(out, tail_data, tail, high_bytes);
+    }
   }
 }
 
