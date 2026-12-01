@@ -126,6 +126,73 @@ async function collect(path: string, options: CsvRowsOptions<readonly number[] |
 }
 
 describe('private Latin1 row materialization compatibility', () => {
+  test('filters quoted records by ASCII membership, exclusion and prefix', async () => {
+    const path = join(directory, 'quoted-membership.csv');
+    const source = [
+      ['1', 'SP', 'São Paulo'],
+      ['2', 'RJ', 'Rio'],
+      ['3', 'São', 'accented'],
+      ['4', '', 'empty'],
+      ['5', 'S\0', 'NUL'],
+      ['6', 'S"', 'line\nbreak'],
+      ['7'],
+    ];
+    const records = source.map((row) => row.map((field) => `"${field.replaceAll('"', '""')}"`).join(';'));
+    const text = `${records.join('\r\n')}\r\n`;
+    await Bun.write(path, Buffer.from(text, 'latin1'));
+
+    const key = csv.column(1);
+    const cases: readonly [CsvFilter, readonly number[]][] = [
+      [key.isOneOf([Buffer.from('SP'), 'RJ', '']), [0, 1, 3]],
+      [key.isOneOf(['SP', 'RJ', 'BA', 'CE', 'ES', 'MA', 'MG', 'PA', 'PE']), [0, 1]],
+      [key.isNoneOf(['SP', 'RJ', '']), [2, 4, 5]],
+      [key.startsWith('S'), [0, 2, 4, 5]],
+      [key.startsWith(''), [0, 1, 2, 3, 4, 5]],
+      [key.isOneOf(['', 'São']), [2, 3]],
+      [csv.all(csv.column(0).startsWith('1'), key.isOneOf(['SP', 'RJ'])), [0]],
+    ];
+    for (const chunkSize of [11, 63, text.length]) {
+      for (const [where, indexes,] of cases) {
+        const expected = source.filter((_, index) => indexes.includes(index));
+        expect(await collect(path, { chunkSize, where })).toEqual(expected);
+        expect(await collect(path, { chunkSize, where, columns: [2, 0] })).toEqual(
+          expected.map((row) => [row[2] ?? '', row[0] ?? '']),
+        );
+      }
+    }
+  });
+
+  test('packs unquoted records around CRLF, mixed quoting and skipped rows', async () => {
+    const path = join(directory, 'unquoted-records.csv');
+    const first = ['', 'é'.repeat(17), ''];
+    const second = ['São', 'Avenida '.repeat(8), '\0\x80\x9fÿ'];
+    const firstRecord = first.join(';');
+    const text = `${firstRecord}\r\n${second.join(';')}\rquoted;"a;""b\r\nc";\n\nliteral"quote;é;x\r\nfinal;ñ;`;
+    await Bun.write(path, Buffer.from(text, 'latin1'));
+    const expected = [first, second, ['quoted', 'a;"b\r\nc', ''], ['literal"quote', 'é', 'x'], ['final', 'ñ', '']];
+    const options = { fixedColumns: 3, skipEmptyLines: true };
+    for (const chunkSize of [7, firstRecord.length + 1, 64, 4096]) {
+      expect(await collect(path, { ...options, chunkSize })).toEqual(expected);
+      expect(await collect(path, { ...options, chunkSize, skipRows: 1, limit: 2 })).toEqual(expected.slice(1, 3));
+    }
+    await Bun.write(path, Buffer.from(`${firstRecord}\r\nbad;row\n`, 'latin1'));
+    await rejects(collect(path, options), /fixed row column count mismatch.*record 2, field 2/);
+  });
+
+  test('handles unquoted rows across the fast path width and byte limits', async () => {
+    const path = join(directory, 'unquoted-record-limits.csv');
+    const expected = [
+      Array.from({ length: 64 }, (_, index) => index % 2 === 0 ? '' : 'é'),
+      Array.from({ length: 65 }, (_, index) => index % 2 === 0 ? 'ñ' : ''),
+      ['é'.repeat(0xfffe)],
+      ['ÿ'.repeat(0xffff)],
+      ['', 'tail'],
+    ];
+    const text = `${expected.map((row) => row.join(';')).join('\n')}\n`;
+    await Bun.write(path, Buffer.from(text, 'latin1'));
+    expect(await collect(path, { chunkSize: 256 * 1024 })).toEqual(expected);
+  });
+
   test('filtered cleanup preserves Latin-1 spans and decodes Unicode fallback across chunk boundaries', async () => {
     const path = join(directory, 'filtered-cleanup.csv');
     const text = '"ok";"aBc";"ÿ"\n"no";"drop";"ñ"\n"ok";" ^çß^ ";"é"\n'

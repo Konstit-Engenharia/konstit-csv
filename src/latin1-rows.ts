@@ -47,7 +47,7 @@ import type {
 const WINDOW_BYTES = 1024;
 const MAX_WINDOW_FIELD_BYTES = 64;
 
-// The native quoted-record scanner accepts whole rows and conjunctive ASCII equality/inequality predicates.
+// Use the Latin-1 cleanup materializer for whole rows with conjunctive ASCII equality or inequality predicates.
 export function canUseFilteredLatin1Cleanup(
   columns: CsvColumns | undefined,
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,

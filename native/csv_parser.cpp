@@ -45,9 +45,9 @@ enum class batch_layout { utf8, latin1, latin1_quoted_spans, latin1_cleanup };
 
 // Shared with the private row materializer in src/latin1-rows.ts.
 enum row_storage : uint8_t { packed = 0, quoted_span = 1, packed_utf8 = 2 };
-constexpr size_t max_quoted_fields = 64;
-constexpr size_t max_quoted_record_bytes = std::numeric_limits<uint16_t>::max();
-using quoted_field_ends = std::array<uint16_t, max_quoted_fields>;
+constexpr size_t max_fast_record_fields = 64;
+constexpr size_t max_fast_record_bytes = std::numeric_limits<uint16_t>::max();
+using record_field_ends = std::array<uint16_t, max_fast_record_fields>;
 
 enum class output_mode {
   batch,
@@ -298,7 +298,7 @@ private:
 };
 
 constexpr size_t npos = std::numeric_limits<size_t>::max();
-constexpr unsigned quoted_record_miss_limit = 4;
+constexpr unsigned record_fast_path_miss_limit = 4;
 constexpr uint32_t max_column_index = 2024;
 constexpr uint64_t max_projection_length = 2024;
 constexpr uint16_t no_selected_output = std::numeric_limits<uint16_t>::max();
@@ -863,7 +863,7 @@ public:
     if (prepared_quoted_records_ && layout_ == batch_layout::latin1_cleanup) {
       quoted_cleanup_columns_.clear();
       quoted_digit_columns_.clear();
-      for (const auto column : transforms_.bound_columns(max_quoted_fields)) {
+      for (const auto column : transforms_.bound_columns(max_fast_record_fields)) {
         auto& columns = transforms_.has_latin1_digit_removal(column) ? quoted_digit_columns_ : quoted_cleanup_columns_;
         columns.push_back(column);
       }
@@ -902,8 +902,8 @@ public:
       const auto physical_rows = physical_rows_ - first_physical_row;
       // Decoding buffered masks costs extra on accepted rows. Use them on wide
       // records with few predicates when the previous batch rejected most rows.
-      defer_quoted_offsets_ = prepared_quoted_records_ && fixed_columns_ >= 16 && fixed_columns_ <= max_quoted_fields &&
-                              filters_.size() <= 3 && physical_rows != 0 &&
+      defer_quoted_offsets_ = prepared_quoted_records_ && fixed_columns_ >= 16 &&
+                              fixed_columns_ <= max_fast_record_fields && filters_.size() <= 3 && physical_rows != 0 &&
                               filtered_batch_row_count_ <= physical_rows / 2;
     }
     batch_ = nullptr;
@@ -1667,7 +1667,7 @@ private:
     }
 
     size_t i = 0;
-    unsigned misses_left = quoted_record_miss_limit;
+    unsigned misses_left = record_fast_path_miss_limit;
     while (i < len) {
       if (record_.in_quotes()) {
         if (record_.quote_pending()) {
@@ -1724,7 +1724,7 @@ private:
               return;
             }
             i += consumed;
-            misses_left = quoted_record_miss_limit;
+            misses_left = record_fast_path_miss_limit;
             continue;
           }
           --misses_left;
@@ -1774,15 +1774,15 @@ private:
   static bool likely_quoted_records(const uint8_t* data, size_t len) {
     if (len == 0)
       return false;
-    const size_t sample = std::min(len, max_quoted_record_bytes);
+    const size_t sample = std::min(len, max_fast_record_bytes);
     const auto* lf = static_cast<const uint8_t*>(std::memchr(data, '\n', sample));
     return lf != nullptr && lf != data && (lf[-1] == '"' || (lf[-1] == '\r' && lf - data >= 2 && lf[-2] == '"'));
   }
 
-  static void append_quoted_field_ends(quoted_field_ends& ends, size_t& field_count, size_t offset, uint64_t closes) {
-    while (closes != 0) {
-      ends[field_count++] = static_cast<uint16_t>(offset + std::countr_zero(closes));
-      closes &= closes - 1;
+  static void append_field_ends(record_field_ends& ends, size_t& field_count, size_t offset, uint64_t boundaries) {
+    while (boundaries != 0) {
+      ends[field_count++] = static_cast<uint16_t>(offset + std::countr_zero(boundaries));
+      boundaries &= boundaries - 1;
     }
   }
 
@@ -1794,10 +1794,10 @@ private:
     };
 
     // Each stored mask contains at least one field end.
-    std::array<block, max_quoted_fields> blocks;
+    std::array<block, max_fast_record_fields> blocks;
     size_t size = 0;
 
-    size_t end_at(size_t column, const quoted_field_ends& scalar_ends) const {
+    size_t end_at(size_t column, const record_field_ends& scalar_ends) const {
       if (size == 0 || column >= blocks[size - 1].fields_through)
         return scalar_ends[column];
       size_t index = 0;
@@ -1812,16 +1812,16 @@ private:
       return blocks[index].offset + std::countr_zero(closes);
     }
 
-    void expand(quoted_field_ends& ends) const {
+    void expand(record_field_ends& ends) const {
       size_t column = 0;
       for (size_t index = 0; index < size; ++index) {
-        append_quoted_field_ends(ends, column, blocks[index].offset, blocks[index].closes);
+        append_field_ends(ends, column, blocks[index].offset, blocks[index].closes);
       }
     }
   };
 
   template <bool defer_offsets = false>
-  HWY_ATTR size_t scan_quoted_fields(const uint8_t* data, size_t len, quoted_field_ends& ends, size_t& field_count,
+  HWY_ATTR size_t scan_quoted_fields(const uint8_t* data, size_t len, record_field_ends& ends, size_t& field_count,
                                      quoted_field_masks* masks = nullptr) const {
 #if defined(__aarch64__)
     constexpr size_t lanes = 64;
@@ -1880,7 +1880,7 @@ private:
           masks->blocks[masks->size++] = {closes, static_cast<uint16_t>(block), static_cast<uint8_t>(field_count)};
         }
       } else {
-        append_quoted_field_ends(ends, field_count, block, closes);
+        append_field_ends(ends, field_count, block, closes);
       }
       if (unmatched != 0) {
         const size_t end = block + std::countr_zero(unmatched);
@@ -1918,10 +1918,10 @@ private:
   HWY_ATTR size_t try_quoted_record(const uint8_t* data, size_t available) {
     if (capturing_header())
       return 0;
-    quoted_field_ends ends;
+    record_field_ends ends;
     quoted_field_masks masks;
     size_t field_count = 0;
-    const size_t len = std::min(available, max_quoted_record_bytes);
+    const size_t len = std::min(available, max_fast_record_bytes);
     const bool defer_offsets = defer_quoted_offsets_;
     const size_t consumed = defer_offsets ? scan_quoted_fields<true>(data, len, ends, field_count, &masks)
                                           : scan_quoted_fields(data, len, ends, field_count);
@@ -1950,18 +1950,14 @@ private:
       const size_t start = column == 0 ? 1 : end_at(column - 1) + 3;
       return std::string_view(reinterpret_cast<const char*>(data + start), end_at(column) - start);
     };
-    for (const auto& filter : filters_) {
+    for (size_t index = 0; index < filters_.size(); ++index) {
+      const auto& filter = filters_[index];
       if (filter.kind == row_filter_kind::all_of) {
         continue;
       }
-      // A missing physical column fails every leaf predicate, including inequality.
-      if (filter.column >= field_count) {
-        ++physical_rows_;
-        return consumed;
-      }
-      const bool equal = field_equals_filter(field_at(filter.column, defer_offsets ? &masks : nullptr), filter.value,
-                                             filter.value_len);
-      if (equal != (filter.kind == row_filter_kind::equals)) {
+      // Every leaf predicate requires the physical column to be present.
+      if (filter.column >= field_count ||
+          !field_matches_filter(index, field_at(filter.column, defer_offsets ? &masks : nullptr))) {
         ++physical_rows_;
         return consumed;
       }
@@ -2008,23 +2004,7 @@ private:
         batch_->field_offsets.push_back(batch_->data.size());
       }
     } else {
-      const size_t payload_size = cursor - 3 * field_count;
-      const size_t first = batch_->field_offsets.size();
-      batch_->field_offsets.resize(first + field_count);
-      uint64_t* const offsets = batch_->field_offsets.data() + first;
-      batch_->data.resize_and_overwrite(row_start + payload_size, [&](char* data_out, size_t) noexcept {
-        size_t output = row_start;
-        for (size_t column = 0; column < field_count; ++column) {
-          const auto field = field_at(column);
-          const size_t size = field.size();
-          if (size != 0) {
-            copy_field_bytes(data_out + output, field.data(), size);
-          }
-          output += size;
-          offsets[column] = output;
-        }
-        return output;
-      });
+      append_packed_record<true>(data, ends, field_count);
     }
     finish_batch_row();
     if (!parse_failed_) {
@@ -2034,7 +2014,94 @@ private:
     return consumed;
   }
 
-  void finish_quoted_spans(size_t output, const quoted_field_ends& ends, size_t field_count) {
+  // Collect delimiters once per SIMD block, then pack the payload of a complete record.
+  HWY_ATTR size_t try_unquoted_record(const uint8_t* data, size_t available) {
+    const size_t len = std::min(available, max_fast_record_bytes);
+    record_field_ends ends;
+    size_t field_count = 0;
+    size_t cursor = 0;
+    size_t row_end = npos;
+    const hn::CappedTag<uint8_t, 64> du8;
+    const size_t lanes = hn::Lanes(du8);
+    const auto delimiter = hn::Set(du8, delimiter_);
+    const auto quote = hn::Set(du8, static_cast<uint8_t>('"'));
+    const auto lf = hn::Set(du8, static_cast<uint8_t>('\n'));
+    const auto cr = hn::Set(du8, static_cast<uint8_t>('\r'));
+    for (; cursor + lanes <= len; cursor += lanes) {
+      const auto bytes = hn::LoadU(du8, data + cursor);
+      const auto end_or_quote = hn::Or(hn::Or(hn::Eq(bytes, lf), hn::Eq(bytes, cr)), hn::Eq(bytes, quote));
+      const uint64_t events = hn::BitsFromMask(du8, end_or_quote);
+      uint64_t delimiters = hn::BitsFromMask(du8, hn::Eq(bytes, delimiter));
+      if (events != 0) {
+        const size_t lane = std::countr_zero(events);
+        row_end = cursor + lane;
+        if (data[row_end] == '"')
+          return 0;
+        delimiters &= (uint64_t{1} << lane) - 1;
+      }
+      // Leave room for the last field's end at the record terminator.
+      if (field_count + static_cast<size_t>(std::popcount(delimiters)) >= ends.size())
+        return 0;
+      append_field_ends(ends, field_count, cursor, delimiters);
+      if (events != 0)
+        break;
+    }
+    if (row_end == npos) {
+      for (; cursor < len; ++cursor) {
+        const uint8_t byte = data[cursor];
+        if (byte == '"')
+          return 0;
+        if (is_record_terminator(byte)) {
+          row_end = cursor;
+          break;
+        }
+        if (byte == delimiter_) {
+          if (field_count + 1 == ends.size())
+            return 0;
+          ends[field_count++] = static_cast<uint16_t>(cursor);
+        }
+      }
+    }
+    // The general parser handles unfinished records and reports width mismatches.
+    if (row_end == npos || (fixed_columns_ != 0 && field_count + 1 != fixed_columns_))
+      return 0;
+    ends[field_count++] = static_cast<uint16_t>(row_end);
+    append_packed_record<false>(data, ends, field_count);
+    finish_batch_row();
+    record_emitted_row();
+    ++physical_rows_;
+    record_.finish_record(limit_reached() ? '\n' : data[row_end]);
+    return row_end + 1;
+  }
+
+  template <bool quoted>
+  void append_packed_record(const uint8_t* data, const record_field_ends& ends, size_t field_count) {
+    // Consecutive payloads are separated by a delimiter and, for quoted fields, two quotes.
+    constexpr size_t separator_bytes = quoted ? 3 : 1;
+    constexpr size_t first_payload = quoted ? 1 : 0;
+    const size_t payload_size = ends[field_count - 1] - separator_bytes * (field_count - 1) - first_payload;
+    const size_t row_start = batch_->data.size();
+    const size_t first = batch_->field_offsets.size();
+    batch_->field_offsets.resize(first + field_count);
+    uint64_t* const offsets = batch_->field_offsets.data() + first;
+    batch_->data.resize_and_overwrite(row_start + payload_size, [&](char* data_out, size_t) noexcept {
+      const auto* source = reinterpret_cast<const char*>(data);
+      size_t start = first_payload;
+      size_t output = row_start;
+      for (size_t column = 0; column < field_count; ++column) {
+        const size_t end = ends[column];
+        const size_t size = end - start;
+        if (size != 0)
+          copy_field_bytes(data_out + output, source + start, size);
+        output += size;
+        offsets[column] = output;
+        start = end + separator_bytes;
+      }
+      return output;
+    });
+  }
+
+  void finish_quoted_spans(size_t output, const record_field_ends& ends, size_t field_count) {
     // Each span includes its opening quote, closing quote and one terminator.
     const size_t first = batch_->field_offsets.size();
     batch_->field_offsets.resize(first + field_count);
@@ -2050,7 +2117,7 @@ private:
     batch_->quoted_rows.back() = row_storage::quoted_span;
   }
 
-  void append_latin1_spans_with_digit_removal(const uint8_t* data, size_t field_count, const quoted_field_ends& ends,
+  void append_latin1_spans_with_digit_removal(const uint8_t* data, size_t field_count, const record_field_ends& ends,
                                               const auto& field_at) {
     const auto* input = reinterpret_cast<const char*>(data);
     size_t next_column = 0;
@@ -2120,8 +2187,8 @@ private:
   }
 
   bool try_append_latin1_cleanup_spans(const uint8_t* data, size_t len, size_t field_count,
-                                       const quoted_field_ends& ends, const auto& field_at) {
-    static_assert(max_quoted_fields <= 64);
+                                       const record_field_ends& ends, const auto& field_at) {
+    static_assert(max_fast_record_fields <= 64);
     uint64_t change_case = 0;
     for (const uint32_t column : quoted_cleanup_columns_) {
       if (column >= field_count)
@@ -2156,7 +2223,7 @@ private:
   }
 
   bool append_transformed_quoted_record(const uint8_t* data, size_t len, size_t field_count,
-                                        const quoted_field_ends& ends, const auto& field_at) {
+                                        const record_field_ends& ends, const auto& field_at) {
     if (layout_ == batch_layout::latin1_cleanup &&
         try_append_latin1_cleanup_spans(data, len, field_count, ends, field_at))
       return true;
@@ -2262,17 +2329,26 @@ private:
       return false;
     }
     for (const auto& filter : filters_) {
-      if (filter.kind == row_filter_kind::all_of) {
-        continue;
-      }
-      if (filter.kind != row_filter_kind::equals && filter.kind != row_filter_kind::neq) {
-        return false;
-      }
-      // ASCII predicate bytes compare identically against UTF-8 and the raw Latin-1 field.
-      for (size_t i = 0; i < filter.value_len; ++i) {
-        if (filter.value[i] >= 128) {
+      // ASCII operands compare identically against UTF-8 and the raw Latin-1 field.
+      switch (filter.kind) {
+      case row_filter_kind::all_of:
+        break;
+      case row_filter_kind::equals:
+      case row_filter_kind::neq:
+      case row_filter_kind::starts_with:
+        if (!is_ascii(filter.value, filter.value_len))
           return false;
-        }
+        break;
+      case row_filter_kind::in:
+      case row_filter_kind::noin: {
+        const size_t start = filter.value_offsets[0];
+        const size_t end = filter.value_offsets[filter.value_count];
+        if (!is_ascii(filter.values_data + start, end - start))
+          return false;
+        break;
+      }
+      default:
+        return false;
       }
     }
     return true;
@@ -2360,7 +2436,13 @@ private:
     // Skipping a rejected tail ignores delimiters, which fixed-width validation needs to count.
     const bool can_skip_rejected_tail = last_row_end == nullptr && quotes && !lf_only && !strict_quote_syntax_ &&
                                         !skip_empty_lines_ && fixed_columns_ == 0;
-    unsigned misses_left = quoted_record_miss_limit;
+    unsigned misses_left = record_fast_path_miss_limit;
+    const bool try_unquoted_records =
+        try_quoted_records && !can_borrow_fields && output_fields == quoted_record_output::all_fields &&
+        layout_ == batch_layout::latin1_quoted_spans && mode_ == output_mode::batch && !projection_enabled_ &&
+        filters_.empty() && !transform_matched_rows_ && !strict_quote_syntax_ && !capture_physical_header_ &&
+        fixed_columns_ <= max_fast_record_fields;
+    unsigned unquoted_misses_left = record_fast_path_miss_limit;
     const auto finish_borrowed_field = [this, data, len](std::string_view field, size_t terminator_index,
                                                          bool can_skip_tail) -> size_t {
       record_.consume_unquoted_span();
@@ -2416,6 +2498,18 @@ private:
         continue;
       }
 
+      if (byte != '"' && try_unquoted_records && unquoted_misses_left != 0 && !record_.has_record_data() &&
+          current_column_ == 0 && rows_to_skip_ == 0 && !is_record_terminator(byte, lf_only)) {
+        if (const size_t consumed = try_unquoted_record(data + i, len - i)) {
+          if (limit_reached())
+            return;
+          unquoted_misses_left = record_fast_path_miss_limit;
+          i += consumed;
+          continue;
+        }
+        --unquoted_misses_left;
+      }
+
       if (byte == delimiter_) {
         finish_field(pending_row_.field);
         record_.start_next_field();
@@ -2444,7 +2538,7 @@ private:
               if (parse_failed_ || limit_reached()) {
                 return;
               }
-              misses_left = quoted_record_miss_limit;
+              misses_left = record_fast_path_miss_limit;
               i += consumed;
               continue;
             }
