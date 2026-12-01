@@ -822,27 +822,6 @@ public:
     transformed_quoted_spans_ = prepared_quoted_records_ && transform_matched_rows_ && filters_.empty();
   }
 
-  // Strict schema validation reads the original batch before the caller requests its transformed copy.
-  csv_batch* transform_validated_batch(const csv_batch& source) {
-    auto result = std::make_unique<csv_batch>();
-    result->row_offsets = source.row_offsets;
-    result->field_offsets.reserve(source.field_offsets.size());
-    result->data.reserve(source.data.size());
-    const std::string_view data(source.data);
-    for (size_t row = 1; row < source.row_offsets.size(); ++row) {
-      const auto start = source.row_offsets[row - 1];
-      for (size_t i = start; i < source.row_offsets[row]; ++i) {
-        const auto field = data.substr(source.field_offsets[i], source.field_offsets[i + 1] - source.field_offsets[i]);
-        if (!transforms_.append(result->data, i - start, field)) {
-          set_error("invalid field transform");
-          return nullptr;
-        }
-        result->field_offsets.push_back(result->data.size());
-      }
-    }
-    return result.release();
-  }
-
   bool prepare_configuration(const uint32_t* selected_columns, size_t selected_columns_len,
                              std::vector<row_filter> filters, const uint8_t* values_data, size_t values_data_len,
                              const uint32_t* value_offsets, size_t total_value_count) {
@@ -989,14 +968,6 @@ public:
   }
 
   csv_batch* write_fixed_batch(const uint8_t* data, size_t len, bool final, uint32_t fixed_columns) {
-    return write_fixed_batch_impl(data, len, final, fixed_columns, false);
-  }
-
-  csv_batch* write_strict_fixed_batch(const uint8_t* data, size_t len, bool final, uint32_t fixed_columns) {
-    return write_fixed_batch_impl(data, len, final, fixed_columns, true);
-  }
-
-  csv_batch* write_fixed_batch_impl(const uint8_t* data, size_t len, bool final, uint32_t fixed_columns, bool strict) {
     if (fixed_columns == 0) {
       set_error("fixed columns must be greater than zero");
       return nullptr;
@@ -1009,7 +980,7 @@ public:
     batch_ = batch.get();
     configure(nullptr, 0, row_filter{});
     fixed_columns_ = fixed_columns;
-    strict_quote_syntax_ = strict;
+    strict_quote_syntax_ = false;
     parse_failed_ = false;
     emitted_rows_ = 0;
     parse<true>(data, len);
@@ -1057,36 +1028,12 @@ public:
 
   csv_batch* finish_fixed_batch(uint32_t fixed_columns) { return write_fixed_batch(nullptr, 0, true, fixed_columns); }
 
-  csv_batch* finish_strict_fixed_batch(uint32_t fixed_columns) {
-    return write_strict_fixed_batch(nullptr, 0, true, fixed_columns);
-  }
-
-  csv_batch* finish_projected_batch(const uint32_t* selected_columns, size_t selected_columns_len, row_filter filter) {
-    return write_projected_batch(nullptr, 0, true, selected_columns, selected_columns_len, filter);
-  }
-
-  csv_batch* finish_projected_batch_where_all(const uint32_t* selected_columns, size_t selected_columns_len,
-                                              const row_filter* filters, size_t filter_count) {
-    return write_projected_batch_where_all(nullptr, 0, true, selected_columns, selected_columns_len, filters,
-                                           filter_count);
-  }
-
   uint64_t write_count(const uint8_t* data, size_t len, bool final) {
     return write_count_where(data, len, final, row_filter{});
   }
 
   uint64_t write_count_where_equals(const uint8_t* data, size_t len, bool final, row_filter filter) {
     filter.kind = filter.enabled ? row_filter_kind::equals : row_filter_kind::none;
-    return write_count_where(data, len, final, filter);
-  }
-
-  uint64_t write_count_where_in(const uint8_t* data, size_t len, bool final, row_filter filter) {
-    filter.kind = filter.enabled ? row_filter_kind::in : row_filter_kind::none;
-    return write_count_where(data, len, final, filter);
-  }
-
-  uint64_t write_count_where_starts_with(const uint8_t* data, size_t len, bool final, row_filter filter) {
-    filter.kind = filter.enabled ? row_filter_kind::starts_with : row_filter_kind::none;
     return write_count_where(data, len, final, filter);
   }
 
@@ -1110,14 +1057,6 @@ public:
   }
 
   uint64_t finish_count() { return write_count(nullptr, 0, true); }
-
-  uint64_t finish_count_where_equals(row_filter filter) { return write_count_where_equals(nullptr, 0, true, filter); }
-
-  uint64_t finish_count_where_in(row_filter filter) { return write_count_where_in(nullptr, 0, true, filter); }
-
-  uint64_t finish_count_where_starts_with(row_filter filter) {
-    return write_count_where_starts_with(nullptr, 0, true, filter);
-  }
 
   uint64_t finish_count_where_all(const row_filter* filters, size_t filter_count) {
     return write_count_where_all(nullptr, 0, true, filters, filter_count);
@@ -3479,24 +3418,6 @@ csv_split_offsets_batch* checked_split_offsets_batch(void* batch) {
   return static_cast<csv_split_offsets_batch*>(batch);
 }
 
-bool valid_value_offsets(const uint32_t* offsets, size_t value_count, uint64_t values_data_len) {
-  if (value_count == 0 || offsets == nullptr) {
-    return false;
-  }
-  uint32_t previous = offsets[0];
-  if (previous != 0 || previous > values_data_len) {
-    return false;
-  }
-  for (size_t index = 0; index < value_count; ++index) {
-    const uint32_t next = offsets[index + 1];
-    if (next < previous || next > values_data_len) {
-      return false;
-    }
-    previous = next;
-  }
-  return true;
-}
-
 bool valid_column_index(csv_parser& parser, uint32_t column) {
   if (column <= max_column_index) {
     return true;
@@ -3694,12 +3615,6 @@ CSV_EXPORT bool csv_parser_add_transform_with_default(void* parser, uint32_t col
   return csv_native::checked_parser(parser)->add_transform(column, kind, fallback);
 }
 
-CSV_EXPORT bool csv_parser_add_map_with_default(void* parser, uint32_t column, const uint8_t* value,
-                                                uint64_t value_len) {
-  return csv_parser_add_transform_with_default(
-      parser, column, static_cast<uint32_t>(csv_native::transform_kind::lookup), value, value_len);
-}
-
 CSV_EXPORT bool csv_parser_transform_pair(void* parser, uint32_t column, const uint8_t* key, uint64_t key_len,
                                           const uint8_t* value, uint64_t value_len) {
   if (!parser || (!key && key_len) || (!value && value_len))
@@ -3707,13 +3622,6 @@ CSV_EXPORT bool csv_parser_transform_pair(void* parser, uint32_t column, const u
   return csv_native::checked_parser(parser)->add_transform_pair(
       column, {key ? reinterpret_cast<const char*>(key) : "", key_len},
       {value ? reinterpret_cast<const char*>(value) : "", value_len});
-}
-
-CSV_EXPORT void* csv_parser_transform_validated_batch(void* parser, const void* batch) {
-  if (!parser || !batch)
-    return nullptr;
-  return csv_native::checked_parser(parser)->transform_validated_batch(
-      *static_cast<const csv_native::csv_batch*>(batch));
 }
 
 CSV_EXPORT const char* csv_regex_validate(const uint8_t* pattern, uint64_t pattern_len) {
@@ -3822,10 +3730,6 @@ CSV_EXPORT uint64_t csv_parser_header_record(void* parser) {
 
 CSV_EXPORT bool csv_parser_has_pending_record(void* parser) {
   return parser != nullptr && csv_native::checked_parser(parser)->has_pending_record();
-}
-
-CSV_EXPORT uint64_t csv_parser_skipped_rows(void* parser) {
-  return parser == nullptr ? 0 : csv_native::checked_parser(parser)->skipped_rows();
 }
 
 CSV_EXPORT void* csv_parser_create_dialect(int encoding, uint8_t delimiter, uint32_t fixed_columns, bool quotes,
@@ -3955,30 +3859,12 @@ CSV_EXPORT void* csv_parser_write_fixed_batch(void* parser, const uint8_t* data,
   return csv_native::checked_parser(parser)->write_fixed_batch(data, static_cast<size_t>(len), final, fixed_columns);
 }
 
-CSV_EXPORT void* csv_parser_write_strict_fixed_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
-                                                     uint32_t fixed_columns) {
-  if (parser == nullptr || len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-    return nullptr;
-  }
-
-  return csv_native::checked_parser(parser)->write_strict_fixed_batch(data, static_cast<size_t>(len), final,
-                                                                      fixed_columns);
-}
-
 CSV_EXPORT void* csv_parser_finish_fixed_batch(void* parser, uint32_t fixed_columns) {
   if (parser == nullptr) {
     return nullptr;
   }
 
   return csv_native::checked_parser(parser)->finish_fixed_batch(fixed_columns);
-}
-
-CSV_EXPORT void* csv_parser_finish_strict_fixed_batch(void* parser, uint32_t fixed_columns) {
-  if (parser == nullptr) {
-    return nullptr;
-  }
-
-  return csv_native::checked_parser(parser)->finish_strict_fixed_batch(fixed_columns);
 }
 
 CSV_EXPORT void* csv_parser_write_projected_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
@@ -4001,32 +3887,6 @@ CSV_EXPORT void* csv_parser_write_projected_batch(void* parser, const uint8_t* d
   return typed->write_projected_batch(
       data, static_cast<size_t>(len), final, has_projection ? selected_columns : nullptr,
       has_projection ? static_cast<size_t>(selected_columns_len) : 0,
-      csv_native::row_filter{
-          .enabled = has_filter,
-          .kind = has_filter ? csv_native::row_filter_kind::equals : csv_native::row_filter_kind::none,
-          .column = filter_column,
-          .value = filter_value,
-          .value_len = static_cast<size_t>(filter_value_len),
-      });
-}
-
-CSV_EXPORT void* csv_parser_finish_projected_batch(void* parser, bool has_projection, const uint32_t* selected_columns,
-                                                   uint64_t selected_columns_len, bool has_filter,
-                                                   uint32_t filter_column, const uint8_t* filter_value,
-                                                   uint64_t filter_value_len) {
-  if (parser == nullptr || filter_value_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      (filter_value == nullptr && filter_value_len != 0)) {
-    return nullptr;
-  }
-
-  auto* typed = csv_native::checked_parser(parser);
-  if ((has_projection && !csv_native::valid_projection(*typed, selected_columns, selected_columns_len)) ||
-      (has_filter && !csv_native::valid_column_index(*typed, filter_column))) {
-    return nullptr;
-  }
-
-  return typed->finish_projected_batch(
-      has_projection ? selected_columns : nullptr, has_projection ? static_cast<size_t>(selected_columns_len) : 0,
       csv_native::row_filter{
           .enabled = has_filter,
           .kind = has_filter ? csv_native::row_filter_kind::equals : csv_native::row_filter_kind::none,
@@ -4060,31 +3920,6 @@ CSV_EXPORT void* csv_parser_write_projected_batch_where_all(void* parser, const 
   return typed->write_projected_batch_where_all(
       data, static_cast<size_t>(len), final, has_projection ? selected_columns : nullptr,
       has_projection ? static_cast<size_t>(selected_columns_len) : 0, filters.data(), filters.size());
-}
-
-CSV_EXPORT void*
-csv_parser_finish_projected_batch_where_all(void* parser, bool has_projection, const uint32_t* selected_columns,
-                                            uint64_t selected_columns_len, const uint32_t* filter_descriptors,
-                                            uint64_t filter_count, const uint8_t* values_data, uint64_t values_data_len,
-                                            const uint32_t* value_offsets, uint64_t total_value_count) {
-  if (parser == nullptr) {
-    return nullptr;
-  }
-
-  auto* typed = csv_native::checked_parser(parser);
-  if (has_projection && !csv_native::valid_projection(*typed, selected_columns, selected_columns_len)) {
-    return nullptr;
-  }
-
-  std::vector<csv_native::row_filter> filters;
-  if (!csv_native::build_row_filters(*typed, filter_descriptors, filter_count, values_data, values_data_len,
-                                     value_offsets, total_value_count, filters)) {
-    return nullptr;
-  }
-
-  return typed->finish_projected_batch_where_all(has_projection ? selected_columns : nullptr,
-                                                 has_projection ? static_cast<size_t>(selected_columns_len) : 0,
-                                                 filters.data(), filters.size());
 }
 
 CSV_EXPORT void csv_batch_destroy(void* batch) { delete static_cast<csv_native::csv_batch*>(batch); }
@@ -4284,125 +4119,6 @@ CSV_EXPORT uint64_t csv_parser_write_count_where_equals(void* parser, const uint
                                              .value = filter_value,
                                              .value_len = static_cast<size_t>(filter_value_len),
                                          });
-}
-
-CSV_EXPORT uint64_t csv_parser_write_count_where_in(void* parser, const uint8_t* data, uint64_t len, bool final,
-                                                    uint32_t filter_column, const uint8_t* values_data,
-                                                    uint64_t values_data_len, const uint32_t* value_offsets,
-                                                    uint64_t value_count) {
-  if (parser == nullptr || len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      values_data_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      value_count > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      (values_data == nullptr && values_data_len != 0) ||
-      !csv_native::valid_value_offsets(value_offsets, static_cast<size_t>(value_count), values_data_len)) {
-    return 0;
-  }
-
-  auto* typed = csv_native::checked_parser(parser);
-  if (!csv_native::valid_column_index(*typed, filter_column)) {
-    return 0;
-  }
-
-  return typed->write_count_where_in(data, static_cast<size_t>(len), final,
-                                     csv_native::row_filter{
-                                         .enabled = true,
-                                         .kind = csv_native::row_filter_kind::in,
-                                         .column = filter_column,
-                                         .values_data = values_data,
-                                         .value_offsets = value_offsets,
-                                         .value_count = static_cast<size_t>(value_count),
-                                     });
-}
-
-CSV_EXPORT uint64_t csv_parser_write_count_where_starts_with(void* parser, const uint8_t* data, uint64_t len,
-                                                             bool final, uint32_t filter_column,
-                                                             const uint8_t* filter_value, uint64_t filter_value_len) {
-  if (parser == nullptr || len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      filter_value_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      (filter_value == nullptr && filter_value_len != 0)) {
-    return 0;
-  }
-
-  auto* typed = csv_native::checked_parser(parser);
-  if (!csv_native::valid_column_index(*typed, filter_column)) {
-    return 0;
-  }
-
-  return typed->write_count_where_starts_with(data, static_cast<size_t>(len), final,
-                                              csv_native::row_filter{
-                                                  .enabled = true,
-                                                  .kind = csv_native::row_filter_kind::starts_with,
-                                                  .column = filter_column,
-                                                  .value = filter_value,
-                                                  .value_len = static_cast<size_t>(filter_value_len),
-                                              });
-}
-
-CSV_EXPORT uint64_t csv_parser_finish_count_where_equals(void* parser, uint32_t filter_column,
-                                                         const uint8_t* filter_value, uint64_t filter_value_len) {
-  if (parser == nullptr || filter_value_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      (filter_value == nullptr && filter_value_len != 0)) {
-    return 0;
-  }
-
-  auto* typed = csv_native::checked_parser(parser);
-  if (!csv_native::valid_column_index(*typed, filter_column)) {
-    return 0;
-  }
-
-  return typed->finish_count_where_equals(csv_native::row_filter{
-      .enabled = true,
-      .kind = csv_native::row_filter_kind::equals,
-      .column = filter_column,
-      .value = filter_value,
-      .value_len = static_cast<size_t>(filter_value_len),
-  });
-}
-
-CSV_EXPORT uint64_t csv_parser_finish_count_where_in(void* parser, uint32_t filter_column, const uint8_t* values_data,
-                                                     uint64_t values_data_len, const uint32_t* value_offsets,
-                                                     uint64_t value_count) {
-  if (parser == nullptr || values_data_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      value_count > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      (values_data == nullptr && values_data_len != 0) ||
-      !csv_native::valid_value_offsets(value_offsets, static_cast<size_t>(value_count), values_data_len)) {
-    return 0;
-  }
-
-  auto* typed = csv_native::checked_parser(parser);
-  if (!csv_native::valid_column_index(*typed, filter_column)) {
-    return 0;
-  }
-
-  return typed->finish_count_where_in(csv_native::row_filter{
-      .enabled = true,
-      .kind = csv_native::row_filter_kind::in,
-      .column = filter_column,
-      .values_data = values_data,
-      .value_offsets = value_offsets,
-      .value_count = static_cast<size_t>(value_count),
-  });
-}
-
-CSV_EXPORT uint64_t csv_parser_finish_count_where_starts_with(void* parser, uint32_t filter_column,
-                                                              const uint8_t* filter_value, uint64_t filter_value_len) {
-  if (parser == nullptr || filter_value_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-      (filter_value == nullptr && filter_value_len != 0)) {
-    return 0;
-  }
-
-  auto* typed = csv_native::checked_parser(parser);
-  if (!csv_native::valid_column_index(*typed, filter_column)) {
-    return 0;
-  }
-
-  return typed->finish_count_where_starts_with(csv_native::row_filter{
-      .enabled = true,
-      .kind = csv_native::row_filter_kind::starts_with,
-      .column = filter_column,
-      .value = filter_value,
-      .value_len = static_cast<size_t>(filter_value_len),
-  });
 }
 
 CSV_EXPORT const char* csv_parser_last_error(void* parser) {

@@ -246,16 +246,3 @@ extern "C" __attribute__((visibility("default"))) HWY_ATTR uint32_t csv_probe_fo
     return utf8;
   return has_c1 ? windows1252 : latin1;
 }
-
-// Compatibility for callers that only read stable counts and the complete row count.
-extern "C" __attribute__((visibility("default"))) uint32_t csv_probe_format_v2(const uint8_t* bytes, uint32_t size,
-                                                                               bool eof, bool infer_encoding,
-                                                                               uint32_t* output) {
-  if (output == nullptr)
-    return csv_probe_format_v3(bytes, size, eof, infer_encoding, nullptr);
-  std::array<uint32_t, 2 * candidates.size() + 2> scores{};
-  const uint32_t encoding = csv_probe_format_v3(bytes, size, eof, infer_encoding, scores.data());
-  std::copy_n(scores.begin(), candidates.size(), output);
-  output[candidates.size()] = scores[2 * candidates.size()];
-  return encoding;
-}

@@ -91,6 +91,40 @@ function trackedByteSource(chunks: Iterable<Uint8Array>, closeError?: Error) {
   return { source, calls };
 }
 
+test('a second prefix read is rejected and leaves the first prefix available for replay', async () => {
+  const prefix = Buffer.from('a,b\n');
+  const rest = Buffer.from('c,d\n');
+  const { source, calls } = trackedByteSource([prefix, rest]);
+  await using input = await prepareCsvFileInput(source, { ...inputOptions, encoding: 'utf8' });
+
+  const inspected = await input.readPrefix(async (next) => {
+    const chunk = await next();
+    assert(chunk.done !== true);
+    return { value: chunk.value, replay: [chunk.value][Symbol.iterator]() };
+  });
+  expect(inspected).toEqual(prefix);
+  await assert.rejects(input.readPrefix(() => assert.fail('second inspector ran')), /CSV input prefix has already been read/);
+  expect(await Array.fromAsync(input.chunks())).toEqual([prefix, rest]);
+  expect(calls).toEqual({ opened: 1, pulled: 3, closed: 1 });
+});
+
+test('closing during prefix inspection rejects the prefix read and closes the source once', async () => {
+  const { source, calls } = trackedByteSource([Buffer.from('a,b\n')]);
+  await using input = await prepareCsvFileInput(source, { ...inputOptions, encoding: 'utf8' });
+
+  await assert.rejects(
+    input.readPrefix(async (next) => {
+      const chunk = await next();
+      assert(chunk.done !== true);
+      await input[Symbol.asyncDispose]();
+      return { value: chunk.value, replay: [chunk.value][Symbol.iterator]() };
+    }),
+    /CSV file input is closed/,
+  );
+  expect(() => input.chunks()).toThrow('CSV file input can only be read once');
+  expect(calls).toEqual({ opened: 1, pulled: 1, closed: 1 });
+});
+
 test.each(['utf8', 'auto'] as const)('disposing %s input before claiming chunks prevents reads', async (encoding) => {
   const { source, calls } = trackedByteSource([completeProbe]);
   await using input = await prepareCsvFileInput(source, { ...inputOptions, encoding });
@@ -478,6 +512,28 @@ test('a small-file close failure is reported when the consumer stops after the c
       break;
     }
   }, (error) => error === failure);
+});
+
+test('file input disposal suppresses a close failure that iterator return reports', async () => {
+  const path = join(directory, 'dispose-failure.csv');
+  await Bun.write(path, 'a,b\n');
+  await using file = await open(path, 'r');
+  using openFile = spyOn(fsPromises, 'open');
+  openFile.mockResolvedValueOnce(file);
+  const dispose = file[Symbol.asyncDispose].bind(file);
+  const failure = new Error('close failed');
+  using close = spyOn(file, Symbol.asyncDispose);
+  close.mockImplementationOnce(async () => {
+    await dispose();
+    throw failure;
+  });
+
+  await using input = await prepareCsvFileInput(path, { ...inputOptions, encoding: 'utf8', chunkSize: 2 }, 'read-ahead');
+  const iterator = input.chunks();
+  expect((await iterator.next()).value).toEqual(Buffer.from('a,'));
+  await input[Symbol.asyncDispose]();
+  await assert.rejects(async () => iterator.return?.(), (error) => error === failure);
+  expect(close).toHaveBeenCalledTimes(1);
 });
 
 test('the .tab extension breaks a delimiter tie and unexpected inflation errors propagate', async () => {

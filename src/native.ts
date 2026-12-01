@@ -58,9 +58,6 @@ const CSV_SYMBOLS = {
   //                                const uint8_t* value, uint64_t value_len);
   csv_parser_transform_pair: { args: ['ptr', 'u32', 'buffer', 'buffer_length', 'buffer', 'buffer_length'], returns: 'bool' },
   // C signature:
-  // void* csv_parser_transform_validated_batch(void* parser, const void* batch);
-  csv_parser_transform_validated_batch: { args: ['ptr', 'ptr'], returns: 'ptr' },
-  // C signature:
   // uint32_t csv_probe_format_v3(const uint8_t* bytes, uint32_t size, bool eof, bool infer_encoding, uint32_t* output);
   csv_probe_format_v3: {
     args: [
@@ -115,9 +112,6 @@ const CSV_SYMBOLS = {
   // void* csv_parser_take_skipped_header(void* parser);
   csv_parser_take_skipped_header: { args: ['ptr'], returns: 'ptr' },
   // C signature:
-  // uint64_t csv_parser_skipped_rows(void* parser);
-  csv_parser_skipped_rows: { args: ['ptr'], returns: 'u64' },
-  // C signature:
   // void csv_parser_destroy(void* parser);
   csv_parser_destroy: {
     args: ['ptr'],
@@ -145,13 +139,6 @@ const CSV_SYMBOLS = {
   // void* csv_parser_write_fixed_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
   //                                    uint32_t fixed_columns);
   csv_parser_write_fixed_batch: {
-    args: ['ptr', 'buffer', 'buffer_length', 'bool', 'u32'],
-    returns: 'ptr',
-  },
-  // C signature:
-  // void* csv_parser_write_strict_fixed_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
-  //                                           uint32_t fixed_columns);
-  csv_parser_write_strict_fixed_batch: {
     args: ['ptr', 'buffer', 'buffer_length', 'bool', 'u32'],
     returns: 'ptr',
   },
