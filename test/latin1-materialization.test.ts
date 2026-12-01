@@ -496,6 +496,21 @@ describe('private Latin1 row materialization compatibility', () => {
     }
   });
 
+  test('retains long Latin-1 fields that end at or just past the decode window', async () => {
+    // The four-byte first field opens a 1 KiB window. The second field ends at the boundary or one byte past it.
+    const expected = [
+      ['café', `${'ü'.repeat(1016)}ÿ`, 'first'],
+      ['João', `${'ñ'.repeat(1017)}à`, 'second'],
+    ];
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      for (const row of expected) {
+        yield Buffer.from(`"${row.join('";"')}"\n`, 'latin1');
+      }
+    }
+    const batches = await Array.fromAsync(csv.rows(chunks(), { delimiter: ';', encoding: 'latin1', fixedColumns: 3 }));
+    expect(batches.flat()).toEqual(expected);
+  });
+
   test('retains Latin-1 fields across decoding windows, large fields, and reused batches', async () => {
     const path = join(directory, 'latin1-windows.csv');
     const expected = Array.from({ length: 80 }, (_, i) => [

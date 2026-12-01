@@ -49,7 +49,7 @@ import type {
 
 // Bound the backing string retained by a single sliced field.
 const WINDOW_BYTES = 1024;
-const MAX_WINDOW_FIELD_BYTES = 64;
+const MAX_FIELD_BYTES_FOR_WINDOW_REFILL = 64;
 
 type Latin1RowsOptions =
   & Pick<
@@ -369,12 +369,15 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[], compa
           if (length < 0) {
             throw new RangeError('CSV field span exceeds its backing range');
           }
-          if (length > MAX_WINDOW_FIELD_BYTES) {
-            row[column] = copyLatin1Range(bytes, payload, payload + length);
-            break;
-          }
           // Latin-1 has one string code unit per byte, including bytes above 0x7f.
           const relative = payload - windowStart;
+          if (length > MAX_FIELD_BYTES_FOR_WINDOW_REFILL) {
+            // Long fields reuse decoded bytes when available and take an exact copy on a miss.
+            row[column] = relative + length <= text.length
+              ? text.slice(relative, relative + length)
+              : copyLatin1Range(bytes, payload, payload + length);
+            break;
+          }
           if (relative + length <= text.length) {
             row[column] = text.slice(relative, relative + length);
           } else {
