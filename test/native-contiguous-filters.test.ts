@@ -31,6 +31,29 @@ const values = ['unused-0', 'unused-1', 'unused-2', 'unused-3', 'unused-4', 'unu
 const projections = [undefined, [0], [1], [0, 1, 2], [1, 0, 2]] as const;
 
 describe('contiguous native filter fields', () => {
+  test('decodes escaped UTF-8 payloads with the same bytes and offsets in filtered and unfiltered batches', () => {
+    const fields = ['"É\0;\nÿ"', 'left"right', '"'.repeat(96), 'plain', ''];
+    const expected = fields.map((field, index) => [String(index), field, '', 'tail']);
+    const input = Buffer.from(fields.map((field, index) => `${index};"${field.replaceAll('"', '""')}";;tail\r\n`).join(''));
+    // End the first chunk between the two bytes of an escaped quote.
+    const split = 4;
+
+    for (const filters of [undefined, [{ column: 1, notEquals: 'rejected' }]]) {
+      using parser = new NativeCsvParser({ delimiter: ';', encoding: 'utf8', filters });
+      using batch = parser.writeBatch(input, true);
+      expect(batch.rows()).toEqual(expected);
+      for (const [row, field,] of fields.entries()) {
+        expect(batch.fieldBuffer(row, 1)).toEqual(Buffer.from(field));
+      }
+
+      using streamed = new NativeCsvParser({ delimiter: ';', encoding: 'utf8', filters });
+      using first = streamed.writeBatch(input.subarray(0, split));
+      using last = streamed.writeBatch(input.subarray(split), true);
+      expect(first.rowCount).toBe(0);
+      expect(last.rows()).toEqual(expected);
+    }
+  });
+
   test('counts Unicode and embedded NUL fields without confusing empty and missing values', () => {
     const filters = [
       { column: 1, value },

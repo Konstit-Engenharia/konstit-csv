@@ -2478,7 +2478,9 @@ private:
             continue;
           }
 
-          append_complete_quoted_field(data + i, close_quote);
+          if (!append_complete_quoted_field(data + i, close_quote)) {
+            return;
+          }
           const uint8_t terminator = data[terminator_index];
           if (terminator == delimiter_) {
             finish_field(pending_row_.field);
@@ -2733,40 +2735,63 @@ private:
     batch_->data.append(reinterpret_cast<const char*>(data), len);
   }
 
-  void append_complete_quoted_field(const uint8_t* data, size_t close_quote) {
+  bool append_complete_quoted_field(const uint8_t* data, size_t close_quote) {
     record_.consume_unquoted_span();
 
     if (!should_capture_current_field()) {
-      return;
+      return true;
     }
 
     if (!capturing_header() && encoding_ == csv_encoding::utf8 && mode_ == output_mode::batch && batch_ != nullptr &&
         (!use_deferred_rows() || can_append_direct_projection_to_arena()) && pending_row_.field.empty() &&
         pending_row_.active_field_owner == field_owner::parser) {
-      append_quoted_field_to_arena(data, close_quote);
-      return;
+      pending_row_.active_field_owner = field_owner::batch;
+      return append_quoted_payload(batch_->data, data + 1, close_quote - 1);
+    }
+
+    if (encoding_ == csv_encoding::utf8) {
+      return append_quoted_payload(pending_row_.field, data + 1, close_quote - 1);
     }
 
     append_quoted_field_to_field_buffer(data, close_quote);
+    return true;
   }
 
-  void append_quoted_field_to_arena(const uint8_t* data, size_t close_quote) {
-    pending_row_.active_field_owner = field_owner::batch;
+  bool append_quoted_payload(std::string& destination, const uint8_t* data, size_t len) {
+    const auto* input = reinterpret_cast<const char*>(data);
     if (!complete_quoted_field_has_escape_) {
-      batch_->data.append(reinterpret_cast<const char*>(data + 1), close_quote - 1);
-      return;
+      destination.append(input, len);
+      return true;
     }
 
-    size_t segment_start = 1;
-    for (size_t i = 1; i < close_quote; ++i) {
-      if (data[i] == '"' && i + 1 < close_quote && data[i + 1] == '"') {
-        batch_->data.append(reinterpret_cast<const char*>(data + segment_start), i - segment_start);
-        batch_->data.push_back('"');
-        ++i;
-        segment_start = i + 1;
-      }
+    const size_t start = destination.size();
+    if (len > destination.max_size() - start) {
+      fail_parse("CSV field exceeds the maximum output size");
+      return false;
     }
-    batch_->data.append(reinterpret_cast<const char*>(data + segment_start), close_quote - segment_start);
+    destination.resize_and_overwrite(start + len, [=](char* out, size_t) noexcept {
+      const char* cursor = input;
+      const char* const end = input + len;
+      char* output = out + start;
+      // The closing-quote scan guarantees every quote within this payload is doubled.
+      while (cursor != end) {
+        if (*cursor != '"') {
+          const auto remaining = static_cast<size_t>(end - cursor);
+          const auto* quote = static_cast<const char*>(std::memchr(cursor, '"', remaining));
+          const auto span = quote != nullptr ? static_cast<size_t>(quote - cursor) : remaining;
+          copy_field_bytes(output, cursor, span);
+          output += span;
+          if (quote == nullptr) {
+            break;
+          }
+          cursor = quote;
+        }
+        *output++ = '"';
+        cursor += 2;
+      }
+      return static_cast<size_t>(output - out);
+    });
+    return true;
   }
 
   void append_quoted_field_to_field_buffer(const uint8_t* data, size_t close_quote) {
