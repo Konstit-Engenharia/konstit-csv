@@ -1,0 +1,154 @@
+import {
+  afterAll,
+  beforeAll,
+  expect,
+  spyOn,
+  test,
+} from 'bun:test';
+import { rejects } from 'node:assert/strict';
+import {
+  mkdtemp,
+  rm,
+  truncate,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { csv } from '../src/index.ts';
+import { native } from '../src/native.ts';
+
+const chunkSize = 256 * 1024;
+const largeFileSize = 32 * 1024 * 1024;
+const options = { chunkSize, fixedColumns: 4 } as const;
+const where = csv.column(1).equals('02');
+const transform = [
+  csv.column(0).trim().upper().unaccent(),
+  csv.column(2).replace(/[^0-9]+/, '').map({ '': 'S/N' }),
+];
+let directory: string;
+let completePath: string;
+let malformedPath: string;
+let headerPath: string;
+
+beforeAll(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'csv-latin1-pipeline-'));
+  completePath = join(directory, 'complete.csv');
+  malformedPath = join(directory, 'malformed.csv');
+  headerPath = join(directory, 'header.csv');
+
+  const count = largeFileSize / chunkSize;
+  const filler = paddedRecord('Ignorado', '04', '0');
+  await Bun.write(
+    completePath,
+    Buffer.concat([
+      Buffer.from('" São ";"02";"17-A";"with ""quotes""\r\nand a newline"\r\n', 'latin1'),
+      ...Array.from({ length: count }, () => filler),
+      Buffer.from('"João";"02";"S/N";"EOF"', 'latin1'),
+    ]),
+  );
+
+  await Bun.write(
+    malformedPath,
+    Buffer.concat([paddedRecord(' Érico ', '02', '3-B'), Buffer.from('"bad width"\n')]),
+  );
+  await truncate(malformedPath, largeFileSize);
+  await Bun.write(headerPath, Buffer.from('"city";"status";"number";"payload"\r\n"São";"02";"17";"address"\r\n', 'latin1'));
+  await truncate(headerPath, largeFileSize);
+});
+
+afterAll(async () => {
+  await rm(directory, { recursive: true, force: true });
+});
+
+test('pipelines auto-detected Latin-1 files through filtered transforms and the final record', async () => {
+  using start = spyOn(native.symbols, 'csv_parser_batch_pipeline_start');
+  using destroy = spyOn(native.symbols, 'csv_parser_batch_pipeline_destroy');
+  const rows = (await Array.fromAsync(csv.rows(completePath, { ...options, where, transform }))).flat();
+  expect(rows).toEqual([
+    ['SAO', '02', '17', 'with "quotes"\r\nand a newline'],
+    ['JOAO', '02', 'S/N', 'EOF'],
+  ]);
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(destroy).toHaveBeenCalledTimes(1);
+});
+
+test('yields the current batch before reporting an error from the next native write', async () => {
+  using submit = spyOn(native.symbols, 'csv_parser_batch_pipeline_submit');
+  using take = spyOn(native.symbols, 'csv_parser_batch_pipeline_take');
+  using destroy = spyOn(native.symbols, 'csv_parser_batch_pipeline_destroy');
+  const batches = csv.rows(malformedPath, { ...options, encoding: 'latin1', delimiter: ';', where, transform });
+  try {
+    const first = await batches.next();
+    expect(first.value?.[0]?.slice(0, 3)).toEqual(['ERICO', '02', '3']);
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(take).toHaveBeenCalledTimes(1);
+    await rejects(batches.next(), /fixed row column count mismatch/);
+    expect(first.value?.[0]?.slice(0, 3)).toEqual(['ERICO', '02', '3']);
+  } finally {
+    await batches.return();
+  }
+  expect(destroy).toHaveBeenCalledTimes(1);
+});
+
+test('early return joins the pending native write and keeps published rows valid', async () => {
+  using submit = spyOn(native.symbols, 'csv_parser_batch_pipeline_submit');
+  using destroy = spyOn(native.symbols, 'csv_parser_batch_pipeline_destroy');
+  const batches = csv.rows(completePath, { ...options, encoding: 'latin1', delimiter: ';', where, transform });
+  const first = await batches.next();
+  try {
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(first.value).toHaveLength(1);
+  } finally {
+    await batches.return();
+  }
+  expect(destroy).toHaveBeenCalledTimes(1);
+  expect(first.value?.[0]).toEqual(['SAO', '02', '17', 'with "quotes"\r\nand a newline']);
+});
+
+test('a capped mapped read validates the selected prefix before yielding', async () => {
+  using submit = spyOn(native.symbols, 'csv_parser_batch_pipeline_submit');
+  const capped = {
+    ...options,
+    encoding: 'latin1',
+    compression: 'none',
+    delimiter: ';',
+    headers: true,
+    columns: ['city', 'number'],
+    mapped: true,
+    strict: true,
+    expectedHeaders: ['city', 'status', 'number', 'payload'],
+    minDataRows: 1,
+    limit: 1,
+  } as const;
+  expect(await Array.fromAsync(csv.rows(headerPath, capped))).toEqual([[{ city: 'São', number: '17' }]]);
+  expect(submit).toHaveBeenCalledTimes(1);
+  await rejects(csv.rows(headerPath, { ...capped, minDataRows: 2 }).next(), /expected at least 2 data row\(s\), got 1/);
+  expect(submit).toHaveBeenCalledTimes(2);
+});
+
+test('keeps byte streams and small regular files on the serial reader', async () => {
+  const bytes = Buffer.from('"São";"02";"17";"address"\n', 'latin1');
+  const smallPath = join(directory, 'small.csv');
+  await Bun.write(smallPath, bytes);
+  async function* chunks(): AsyncGenerator<Uint8Array, void> {
+    yield bytes;
+  }
+  using start = spyOn(native.symbols, 'csv_parser_batch_pipeline_start');
+  const serial = { ...options, encoding: 'latin1', delimiter: ';' } as const;
+  for (const input of [smallPath, chunks()]) {
+    expect(await Array.fromAsync(csv.rows(input, serial))).toEqual([[['São', '02', '17', 'address']]]);
+  }
+  expect(start).not.toHaveBeenCalled();
+});
+
+test('reads serially when the native parsing thread cannot start', async () => {
+  using start = spyOn(native.symbols, 'csv_parser_batch_pipeline_start').mockReturnValue(null);
+  const rows = await Array.fromAsync(csv.rows(completePath, { ...options, where, transform, limit: 1 }));
+  expect(rows).toEqual([[['SAO', '02', '17', 'with "quotes"\r\nand a newline']]]);
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+function paddedRecord(city: string, status: string, number: string): Buffer {
+  const prefix = `"${city}";"${status}";"${number}";"`;
+  const padding = 'x'.repeat(chunkSize - prefix.length - 2);
+  return Buffer.from(`${prefix}${padding}"\n`, 'latin1');
+}

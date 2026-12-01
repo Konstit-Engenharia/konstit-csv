@@ -375,11 +375,10 @@ async function* iteratePreparedRows(
     validateRowSelection(options);
     const fixedColumns = normalizeFixedColumnsCount(options.fixedColumns, 'fixed column count');
     const createParser = latin1RowsParser(fixedColumns, Boolean(transforms?.length));
-    const chunks = options.limit === 0 ? [] : input.chunks();
     if (layout === undefined) {
-      yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, reusableRows, options);
+      yield* latin1Rows(input, input.delimiter, columns, filters, createParser, reusableRows, options);
     } else {
-      yield* latin1Rows(chunks, input.delimiter, columns, filters, createParser, layout, options);
+      yield* latin1Rows(input, input.delimiter, columns, filters, createParser, layout, options);
     }
     return;
   }

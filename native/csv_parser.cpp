@@ -8,13 +8,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <optional>
+#include <pthread.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -3728,6 +3732,108 @@ csv_parser* checked_parser(void* parser) { return static_cast<csv_parser*>(parse
 
 csv_batch* checked_batch(void* batch) { return static_cast<csv_batch*>(batch); }
 
+// One background write can run while the caller consumes the previous batch.
+// The caller owns the parser and may inspect it only between take and submit.
+class csv_batch_pipeline {
+public:
+  static std::unique_ptr<csv_batch_pipeline> start(csv_parser& parser, bool compact_offsets) {
+    auto pipeline = std::unique_ptr<csv_batch_pipeline>(new (std::nothrow) csv_batch_pipeline(parser, compact_offsets));
+    if (!pipeline || pthread_create(&pipeline->thread_, nullptr, run, pipeline.get()) != 0) {
+      return nullptr;
+    }
+    pipeline->started_ = true;
+    return pipeline;
+  }
+
+  ~csv_batch_pipeline() {
+    if (started_) {
+      {
+        std::lock_guard lock(mutex_);
+        state_ = state::stopping;
+      }
+      changed_.notify_one();
+      pthread_join(thread_, nullptr);
+    }
+  }
+
+  bool submit(const uint8_t* input, size_t size, bool final) {
+    std::lock_guard lock(mutex_);
+    if (state_ != state::idle) {
+      return false;
+    }
+    request_ = {input, size, final};
+    state_ = state::pending;
+    changed_.notify_one();
+    return true;
+  }
+
+  std::unique_ptr<csv_batch> take() {
+    std::unique_lock lock(mutex_);
+    if (state_ == state::idle) {
+      return nullptr;
+    }
+    changed_.wait(lock, [&] { return state_ == state::ready; });
+    state_ = state::idle;
+    return std::move(result_);
+  }
+
+  void recycle(std::unique_ptr<csv_batch> batch) {
+    std::lock_guard lock(mutex_);
+    recycled_ = std::move(batch);
+  }
+
+private:
+  enum class state { idle, pending, ready, stopping };
+
+  struct request {
+    const uint8_t* input;
+    size_t size;
+    bool final;
+  };
+
+  csv_batch_pipeline(csv_parser& parser, bool compact_offsets) : parser_(parser), compact_offsets_(compact_offsets) {}
+
+  static void* run(void* context) {
+    static_cast<csv_batch_pipeline*>(context)->parse();
+    return nullptr;
+  }
+
+  void parse() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      changed_.wait(lock, [&] { return state_ == state::pending || state_ == state::stopping; });
+      if (state_ == state::stopping) {
+        return;
+      }
+      const auto [input, size, final] = request_;
+      auto recycled = std::move(recycled_);
+      lock.unlock();
+      if (recycled) {
+        parser_.recycle_batch(std::move(recycled));
+      }
+      std::unique_ptr<csv_batch> batch(parser_.write_prepared_batch(input, size, final, compact_offsets_));
+      lock.lock();
+      if (state_ == state::stopping) {
+        return;
+      }
+      result_ = std::move(batch);
+      state_ = state::ready;
+      changed_.notify_one();
+    }
+  }
+
+  csv_parser& parser_;
+  bool compact_offsets_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  pthread_t thread_{};
+  request request_{nullptr, 0, false};
+  std::unique_ptr<csv_batch> result_;
+  std::unique_ptr<csv_batch> recycled_;
+  state state_ = state::idle;
+  bool started_ = false;
+};
+
 csv_batch* write_prepared_batch(void* parser, const uint8_t* data, uint64_t len, bool final, bool compact_offsets) {
   if (parser == nullptr) {
     return nullptr;
@@ -4115,6 +4221,40 @@ CSV_EXPORT void* csv_parser_write_prepared_compact_batch(void* parser, const uin
 CSV_EXPORT bool csv_parser_recycle_batch(void* parser, void* batch) {
   std::unique_ptr<csv_native::csv_batch> owned(csv_native::checked_batch(batch));
   return parser != nullptr && owned && csv_native::checked_parser(parser)->recycle_batch(std::move(owned));
+}
+
+CSV_EXPORT void* csv_parser_batch_pipeline_start(void* parser, bool compact_offsets) {
+  return parser == nullptr
+             ? nullptr
+             : csv_native::csv_batch_pipeline::start(*csv_native::checked_parser(parser), compact_offsets).release();
+}
+
+// The caller keeps the input alive and unchanged until take or destroy.
+CSV_EXPORT bool csv_parser_batch_pipeline_submit(void* pipeline, const uint8_t* data, uint64_t len, bool final) {
+  if (pipeline == nullptr || len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+      (data == nullptr && len != 0)) {
+    return false;
+  }
+  return static_cast<csv_native::csv_batch_pipeline*>(pipeline)->submit(data, static_cast<size_t>(len), final);
+}
+
+CSV_EXPORT void* csv_parser_batch_pipeline_take(void* pipeline, const uint32_t** offsets) {
+  auto batch = pipeline == nullptr ? nullptr : static_cast<csv_native::csv_batch_pipeline*>(pipeline)->take();
+  if (offsets != nullptr) {
+    *offsets = batch ? batch->field_offsets.narrow_data() : nullptr;
+  }
+  return batch.release();
+}
+
+CSV_EXPORT void csv_parser_batch_pipeline_recycle(void* pipeline, void* batch) {
+  std::unique_ptr<csv_native::csv_batch> owned(csv_native::checked_batch(batch));
+  if (pipeline != nullptr) {
+    static_cast<csv_native::csv_batch_pipeline*>(pipeline)->recycle(std::move(owned));
+  }
+}
+
+CSV_EXPORT void csv_parser_batch_pipeline_destroy(void* pipeline) {
+  delete static_cast<csv_native::csv_batch_pipeline*>(pipeline);
 }
 
 CSV_EXPORT void* csv_parser_write_raw_records(void* parser, const uint8_t* data, uint64_t len, bool final) {

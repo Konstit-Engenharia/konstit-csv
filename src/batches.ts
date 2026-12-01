@@ -825,17 +825,13 @@ export class NativeCsvBatch {
     this.#release();
   }
 
-  [recycleBatch](parser: NativePointer): void {
-    this.#release(parser);
+  [recycleBatch](recycle: (batch: NativePointer) => void): void {
+    this.#release(recycle);
   }
 
-  #release(parser?: NativePointer): void {
+  #release(release: (batch: NativePointer) => void = native.symbols.csv_batch_destroy): void {
     if (this.#handle !== null) {
-      if (parser === undefined) {
-        native.symbols.csv_batch_destroy(this.#handle);
-      } else {
-        native.symbols.csv_parser_recycle_batch(parser, this.#handle);
-      }
+      release(this.#handle);
       this.#handle = null;
       this.#data = undefined;
       this.#dataView = undefined;

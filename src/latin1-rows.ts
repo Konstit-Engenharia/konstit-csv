@@ -5,6 +5,7 @@ import {
   NativeCsvBatch,
   recycleBatch,
 } from './batches.js';
+import type { CsvFileInput } from './file-stream.js';
 import {
   copyLatin1Range,
   decodeMaterializedField,
@@ -57,6 +58,17 @@ type Latin1RowsOptions =
   >
   & CsvTransformOptions;
 
+type Latin1RowsInput = CsvFileInput | AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+
+interface BatchPipeline {
+  readonly handle: NativePointer;
+  readonly parser: NativePointer;
+  // The parsing thread borrows the chunk until take or destroy returns.
+  input: NodeJS.TypedArray | DataView | undefined;
+}
+
+const pipelineFinalizer = new FinalizationRegistry<BatchPipeline>(closeBatchPipeline);
+
 // Use the Latin-1 cleanup materializer for whole rows with conjunctive ASCII equality or inequality predicates.
 export function canUseFilteredLatin1Cleanup(
   columns: CsvColumns | undefined,
@@ -74,7 +86,7 @@ export function canUseFilteredLatin1Cleanup(
 
 // These private batches may mix quoted Latin-1 spans with packed transformed UTF-8 rows.
 export function latin1Rows(
-  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  input: Latin1RowsInput,
   delimiter: CsvDelimiter,
   columns: CsvColumns | undefined,
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
@@ -83,7 +95,7 @@ export function latin1Rows(
   options?: Latin1RowsOptions,
 ): AsyncGenerator<CsvMappedRow[], void>;
 export function latin1Rows(
-  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  input: Latin1RowsInput,
   delimiter: CsvDelimiter,
   columns: CsvColumns | undefined,
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
@@ -92,7 +104,7 @@ export function latin1Rows(
   options?: Latin1RowsOptions,
 ): AsyncGenerator<CsvRow[], void>;
 export async function* latin1Rows(
-  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  input: Latin1RowsInput,
   delimiter: CsvDelimiter,
   columns: CsvColumns | undefined,
   filters: readonly CsvNativeFilterProgramEntry[] | undefined,
@@ -115,12 +127,20 @@ export async function* latin1Rows(
   nativeCsvParserFinalizer.register(lifetime, parser, lifetime);
   const arrayOutput = output === undefined || Array.isArray(output);
   const compactOffsets = arrayOutput && columns === undefined && !options.transform?.length ? new BigUint64Array(1) : undefined;
+  let pipeline: BatchPipeline | undefined;
+  const recycle = (batch: NativePointer): void => {
+    if (pipeline === undefined) {
+      native.symbols.csv_parser_recycle_batch(parser, batch);
+    } else {
+      native.symbols.csv_parser_batch_pipeline_recycle(pipeline.handle, batch);
+    }
+  };
   const consume = arrayOutput
     ? (batch: NativePointer) => {
       try {
         return consumeLatin1Batch(batch, output, compactOffsets?.[0]);
       } finally {
-        native.symbols.csv_parser_recycle_batch(parser, batch);
+        recycle(batch);
       }
     }
     : (batch: NativePointer) => {
@@ -128,7 +148,7 @@ export async function* latin1Rows(
       try {
         return wrapper[mappedBatchRows](output, 'latin1');
       } finally {
-        wrapper[recycleBatch](parser);
+        wrapper[recycleBatch](recycle);
       }
     };
   try {
@@ -138,10 +158,7 @@ export async function* latin1Rows(
       prepareTransforms(parser, options.transform, columns);
     }
     const prepared = prepareNativeParser(parser, columns, filters);
-    const writeBatch = (input: NodeJS.TypedArray | DataView, final: boolean): NativePointer => {
-      const result = compactOffsets === undefined
-        ? prepared.writeBatch(input, final)
-        : native.symbols.csv_parser_write_prepared_compact_batch(parser, input, input, final, compactOffsets);
+    const checkBatch = (result: NativePointer | null, final: boolean): NativePointer => {
       const batch = requireLatin1Batch(parser, result);
       if (validator !== undefined) {
         try {
@@ -153,12 +170,84 @@ export async function* latin1Rows(
       }
       return batch;
     };
+    const writeBatch = (bytes: NodeJS.TypedArray | DataView, final: boolean): NativePointer =>
+      checkBatch(
+        compactOffsets === undefined
+          ? prepared.writeBatch(bytes, final)
+          : native.symbols.csv_parser_write_prepared_compact_batch(parser, bytes, bytes, final, compactOffsets),
+        final,
+      );
+
+    async function* parseAhead(
+      ahead: BatchPipeline,
+      chunks: AsyncIterator<Uint8Array, void>,
+      first: Uint8Array,
+      remaining: number | undefined,
+    ): AsyncGenerator<CsvRow[] | CsvMappedRow[], void> {
+      const offsets = compactOffsets ?? new BigUint64Array(1);
+      let final = false;
+      submitBatch(ahead, first, final);
+      while (true) {
+        const lastWrite = final;
+        const result = native.symbols.csv_parser_batch_pipeline_take(ahead.handle, offsets);
+        ahead.input = undefined;
+        const batch = checkBatch(result, lastWrite);
+        const atLimit = remaining !== undefined && native.symbols.csv_batch_row_count(batch) === BigInt(remaining);
+        let nextFailure: { error: unknown; } | undefined;
+        if (!lastWrite && !atLimit) {
+          try {
+            // The byte reader may reuse its previous buffer after advancing.
+            const next = await chunks.next();
+            final = next.done === true;
+            submitBatch(ahead, next.done === true ? EMPTY_BUFFER : next.value, final);
+          } catch (error) {
+            // Report an error from read-ahead after delivering the current batch.
+            nextFailure = { error };
+          }
+        }
+        const rows = consume(batch);
+        if (atLimit && !lastWrite && validator !== undefined) {
+          native.symbols.csv_batch_destroy(writeBatch(EMPTY_BUFFER, true));
+        }
+        if (rows.length > 0) {
+          yield rows;
+        }
+        if (nextFailure !== undefined) {
+          throw nextFailure.error;
+        }
+        if (lastWrite || atLimit) {
+          return;
+        }
+        if (remaining !== undefined) {
+          remaining -= rows.length;
+        }
+      }
+    }
+
     let remaining = options.limit;
     if (remaining === 0 && validator === undefined) {
       return;
     }
     if (remaining !== 0) {
+      const source = 'chunks' in input
+        ? { file: input, cursor: input.chunks()[Symbol.asyncIterator]() }
+        : { file: undefined, chunks: input };
+      const chunks = source.file === undefined ? source.chunks : { [Symbol.asyncIterator]: () => source.cursor };
+      let tryPipeline = source.file !== undefined;
       for await (const chunk of chunks) {
+        if (tryPipeline && source.file !== undefined) {
+          tryPipeline = false;
+          if (source.file.canParseAhead) {
+            const handle = native.symbols.csv_parser_batch_pipeline_start(parser, compactOffsets !== undefined);
+            if (handle !== null) {
+              pipeline = { handle, parser, input: undefined };
+              nativeCsvParserFinalizer.unregister(lifetime);
+              pipelineFinalizer.register(lifetime, pipeline, lifetime);
+              yield* parseAhead(pipeline, source.cursor, chunk, remaining);
+              return;
+            }
+          }
+        }
         const rows = consume(writeBatch(normalizeChunk(chunk), false));
         if (rows.length === 0) {
           continue;
@@ -181,9 +270,28 @@ export async function* latin1Rows(
       yield rows;
     }
   } finally {
-    nativeCsvParserFinalizer.unregister(lifetime);
-    native.symbols.csv_parser_destroy(parser);
+    if (pipeline === undefined) {
+      nativeCsvParserFinalizer.unregister(lifetime);
+      native.symbols.csv_parser_destroy(parser);
+    } else {
+      pipelineFinalizer.unregister(lifetime);
+      closeBatchPipeline(pipeline);
+    }
   }
+}
+
+function submitBatch(pipeline: BatchPipeline, input: Uint8Array, final: boolean): void {
+  const bytes = normalizeChunk(input);
+  if (!native.symbols.csv_parser_batch_pipeline_submit(pipeline.handle, bytes, bytes, final)) {
+    throw new Error('failed to submit the next native CSV batch');
+  }
+  pipeline.input = bytes;
+}
+
+function closeBatchPipeline(pipeline: BatchPipeline): void {
+  native.symbols.csv_parser_batch_pipeline_destroy(pipeline.handle);
+  pipeline.input = undefined;
+  native.symbols.csv_parser_destroy(pipeline.parser);
 }
 
 function requireLatin1Batch(parser: NativePointer, batch: NativePointer | null): NativePointer {

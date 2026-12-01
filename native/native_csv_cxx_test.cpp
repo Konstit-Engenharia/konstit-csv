@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -38,6 +39,11 @@ void csv_parser_set_validation(void* parser, bool strict, bool capture_header, u
 void* csv_parser_write_prepared_compact_batch(void* parser, const uint8_t* data, uint64_t len, bool final,
                                               const uint32_t** offsets);
 bool csv_parser_recycle_batch(void* parser, void* batch);
+void* csv_parser_batch_pipeline_start(void* parser, bool compact_offsets);
+bool csv_parser_batch_pipeline_submit(void* pipeline, const uint8_t* data, uint64_t len, bool final);
+void* csv_parser_batch_pipeline_take(void* pipeline, const uint32_t** offsets);
+void csv_parser_batch_pipeline_recycle(void* pipeline, void* batch);
+void csv_parser_batch_pipeline_destroy(void* pipeline);
 uint64_t csv_parser_write_prepared_count(void* parser, const uint8_t* data, uint64_t len, bool final);
 void* csv_parser_write_batch(void* parser, const uint8_t* data, uint64_t len, bool final);
 void* csv_parser_finish_batch(void* parser);
@@ -1268,6 +1274,40 @@ TEST_CASE("prepared Latin-1 writes reuse released buffers and reset their conten
   csv_batch_destroy(outstanding);
   REQUIRE(csv_parser_recycle_batch(parser, reused));
   csv_parser_destroy(parser);
+}
+
+TEST_CASE("the batch pipeline keeps the previous batch readable and preserves a split record") {
+  const uint32_t values[] = {0};
+  const uint8_t first[] = "\"1\";\"\xe9\"\r\n\"2\";\"split";
+  const uint8_t second[] = " field\"\n";
+  const uint8_t pending[] = "\"3\";\"pending\"\n";
+  auto parser = std::unique_ptr<void, decltype(&csv_parser_destroy)>(csv_parser_create_latin1_quoted_rows(';', 2),
+                                                                     csv_parser_destroy);
+  REQUIRE(parser);
+  REQUIRE(csv_parser_prepare(parser.get(), false, nullptr, 0, nullptr, 0, nullptr, 0, values, 0));
+  auto pipeline = std::unique_ptr<void, decltype(&csv_parser_batch_pipeline_destroy)>(
+      csv_parser_batch_pipeline_start(parser.get(), true), csv_parser_batch_pipeline_destroy);
+  REQUIRE(pipeline);
+  REQUIRE(csv_parser_batch_pipeline_submit(pipeline.get(), first, sizeof(first) - 1, false));
+  REQUIRE_FALSE(csv_parser_batch_pipeline_submit(pipeline.get(), second, sizeof(second) - 1, false));
+  const uint32_t* offsets = nullptr;
+  auto batch = std::unique_ptr<void, decltype(&csv_batch_destroy)>(
+      csv_parser_batch_pipeline_take(pipeline.get(), &offsets), csv_batch_destroy);
+  REQUIRE(batch);
+  REQUIRE(csv_batch_row_count(batch.get()) == 1);
+  REQUIRE(offsets != nullptr);
+  REQUIRE(csv_parser_batch_pipeline_submit(pipeline.get(), second, sizeof(second) - 1, false));
+  REQUIRE(offsets[1] == 4);
+  REQUIRE(csv_batch_data_ptr(batch.get())[5] == 0xe9);
+  csv_parser_batch_pipeline_recycle(pipeline.get(), batch.release());
+  batch.reset(csv_parser_batch_pipeline_take(pipeline.get(), &offsets));
+  REQUIRE(batch);
+  REQUIRE(csv_batch_row_count(batch.get()) == 1);
+  REQUIRE(offsets != nullptr);
+  REQUIRE(std::string_view(reinterpret_cast<const char*>(csv_batch_data_ptr(batch.get())),
+                           csv_batch_data_len(batch.get())) == "2split field");
+  csv_parser_batch_pipeline_recycle(pipeline.get(), batch.release());
+  REQUIRE(csv_parser_batch_pipeline_submit(pipeline.get(), pending, sizeof(pending) - 1, false));
 }
 
 TEST_CASE("prepared Latin-1 writes release oversized batch buffers") {

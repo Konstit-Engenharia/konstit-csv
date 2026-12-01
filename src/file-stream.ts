@@ -41,6 +41,8 @@ import { readZipEntryChunks } from './zip-entry.js';
 export const FILE_PROBE_SIZE = 64 * 1024;
 export const COMPRESSION_PROBE_SIZE = 64;
 const SMALL_PLAIN_FILE_MAX_BYTES = 64 * 1024;
+const MIN_PARSE_AHEAD_FILE_BYTES = 32 * 1024 * 1024;
+const MIN_PARSE_AHEAD_CHUNK_BYTES = 256 * 1024;
 const PROBED_BYTE_ENCODINGS = ['utf8', 'latin1', 'windows-1252'] as const;
 const MAX_DELIMITER_PROBE_ROWS = 128;
 export const DELIMITER_CANDIDATES = [
@@ -80,7 +82,13 @@ export interface CsvFileInput extends AsyncDisposable {
   readonly delimiter: CsvDelimiter;
   /** Encoding expected by the native parser after any stream transcoding. */
   readonly parserEncoding: 'utf8' | 'latin1';
+  /** Becomes available once the opened byte source is known to be a large plain file. */
+  readonly canParseAhead?: boolean;
   chunks(): AsyncIterable<Uint8Array>;
+}
+
+interface FileReadAhead {
+  canParseAhead: boolean;
 }
 
 interface StableDelimiterCandidate {
@@ -129,6 +137,9 @@ export async function prepareCsvFileInput(
   // The encoding probe needs the original bytes after decompression.
   const inputEncoding = autoEncoding ? 'utf8' : resolveInputEncoding(options.encoding, configuredDelimiter);
   const parserEncoding = typeof inputEncoding === 'string' ? inputEncoding : 'utf8';
+  const readAhead = readMode === 'read-ahead' && typeof path === 'string' && (autoEncoding || parserEncoding === 'latin1')
+    ? { canParseAhead: false }
+    : undefined;
   let hint = typeof path === 'string' ? path : '';
   const onZipEntryName = configuredDelimiter === 'auto' && isZipCompression(options.compression ?? 'auto')
     ? (entry: string): void => {
@@ -137,7 +148,7 @@ export async function prepareCsvFileInput(
     : undefined;
   const source = (): AsyncIterable<Uint8Array> => {
     const chunks = typeof path === 'string'
-      ? readCsvFileChunks(path, options, readMode, onZipEntryName)
+      ? readCsvFileChunks(path, options, readMode, onZipEntryName, readAhead)
       : readCsvByteStream(path, options, chunkSize);
     if (!autoEncoding && inputEncoding === 'utf8' && readMode !== 'raw-records') {
       return stripUtf8StreamBom(chunks);
@@ -146,7 +157,7 @@ export async function prepareCsvFileInput(
   };
   if (!autoEncoding && configuredDelimiter !== 'auto') {
     delimiterByte(configuredDelimiter, parserEncoding);
-    return new PreparedCsvFileInput(configuredDelimiter, parserEncoding, () => source()[Symbol.asyncIterator]());
+    return new PreparedCsvFileInput(configuredDelimiter, parserEncoding, () => source()[Symbol.asyncIterator](), readAhead);
   }
 
   const iterator = source()[Symbol.asyncIterator]();
@@ -204,8 +215,8 @@ export async function prepareCsvFileInput(
     }
     const replay = replayCsvFileChunks(bufferedChunks, iterator);
     return typeof replayEncoding === 'string'
-      ? new PreparedCsvFileInput(delimiter, replayEncoding, replay, iterator)
-      : new PreparedCsvFileInput(delimiter, 'utf8', transcodeCsvChunks(replay, replayEncoding), iterator);
+      ? new PreparedCsvFileInput(delimiter, replayEncoding, replay, readAhead, iterator)
+      : new PreparedCsvFileInput(delimiter, 'utf8', transcodeCsvChunks(replay, replayEncoding), readAhead, iterator);
   } catch (error) {
     await closeCsvFileIterator(iterator);
     throw error;
@@ -224,14 +235,21 @@ interface ActiveCsvFileInput {
 
 class PreparedCsvFileInput implements CsvFileInput {
   #state: ActiveCsvFileInput | { phase: 'closed'; closing: Promise<void>; };
+  readonly #readAhead: FileReadAhead | undefined;
 
   constructor(
     readonly delimiter: CsvDelimiter,
     readonly parserEncoding: 'utf8' | 'latin1',
     source: ActiveCsvFileInput['source'],
+    readAhead: FileReadAhead | undefined,
     probedSource?: CsvChunkIterator,
   ) {
     this.#state = { phase: 'ready', source, probedSource, replay: undefined };
+    this.#readAhead = readAhead;
+  }
+
+  get canParseAhead(): boolean {
+    return this.#readAhead?.canParseAhead === true;
   }
 
   /** Inspect an input prefix and put back the bytes that the data parser needs to see. */
@@ -340,7 +358,12 @@ class PreparedCsvFileInput implements CsvFileInput {
   }
 }
 
-async function* readPlainFileChunks(path: string, chunkSize: number, mode: FileReadMode): AsyncGenerator<Uint8Array, void> {
+async function* readPlainFileChunks(
+  path: string,
+  chunkSize: number,
+  mode: FileReadMode,
+  readAhead?: FileReadAhead,
+): AsyncGenerator<Uint8Array, void> {
   await using file = await open(path, 'r');
   const stats = await file.stat();
   const smallRead = usesSmallPlainFileRead(mode) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
@@ -354,16 +377,17 @@ async function* readPlainFileChunks(path: string, chunkSize: number, mode: FileR
 
   // The row and count parsers consume each chunk before advancing the iterator.
   yield* smallRead === undefined && usesPlainFileReadAhead(mode)
-    ? readAheadOpenFileChunks(file, chunkSize, stats.isFile())
+    ? readAheadOpenFileChunks(file, chunkSize, stats, readAhead)
     : file.createReadStream({ highWaterMark: chunkSize, autoClose: false, start: smallRead === undefined ? undefined : 0 });
 }
 
 async function* readAheadOpenFileChunks(
   file: FileHandle,
   chunkSize: number,
-  regularFile: boolean,
+  stats: Stats,
+  readAhead?: FileReadAhead,
 ): AsyncGenerator<Buffer<ArrayBuffer>, void> {
-  if (!regularFile) {
+  if (!stats.isFile()) {
     // Pipes and devices can block indefinitely on a speculative read.
     const buffer = Buffer.allocUnsafe(chunkSize);
     let { bytesRead } = await file.read(buffer);
@@ -374,6 +398,11 @@ async function* readAheadOpenFileChunks(
     return;
   }
 
+  if (readAhead !== undefined) {
+    // Amortize thread startup and handoff across multiple substantial reads.
+    readAhead.canParseAhead = chunkSize >= MIN_PARSE_AHEAD_CHUNK_BYTES
+      && stats.size >= Math.max(MIN_PARSE_AHEAD_FILE_BYTES, 2 * chunkSize);
+  }
   let current = Buffer.allocUnsafe(chunkSize);
   let spare = Buffer.allocUnsafe(chunkSize);
   let { bytesRead } = await file.read(current);
@@ -393,6 +422,7 @@ export function readCsvFileChunks(
   suppliedOptions: Pick<CsvFileOptions, 'chunkSize' | 'compression'>,
   readMode: FileReadMode = 'stream',
   onZipEntryName?: (name: string) => void,
+  readAhead?: FileReadAhead,
 ): AsyncIterable<Uint8Array> {
   const options = snapshotCsvOptions(suppliedOptions);
   const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
@@ -403,11 +433,11 @@ export function readCsvFileChunks(
     return readZipEntryChunks(path, compression, chunkSize, zipReadAhead, onZipEntryName);
   }
   if (compression === 'auto') {
-    return readAutoDetectedCsvFileChunks(path, chunkSize, readMode, zipReadAhead);
+    return readAutoDetectedCsvFileChunks(path, chunkSize, readMode, zipReadAhead, readAhead);
   }
   if (compression === 'none') {
     return usesPlainFileReadAhead(readMode) || usesSmallPlainFileRead(readMode)
-      ? readPlainFileChunks(path, chunkSize, readMode)
+      ? readPlainFileChunks(path, chunkSize, readMode, readAhead)
       : createReadStream(path, { highWaterMark: chunkSize });
   }
   if (compression === 'gzip') {
@@ -935,15 +965,16 @@ async function* readAutoDetectedCsvFileChunks(
   chunkSize: number,
   readMode: FileReadMode,
   zipReadAhead: boolean,
+  readAhead?: FileReadAhead,
 ): AsyncGenerator<Uint8Array, void> {
   const reusesBuffer = readMode === 'read-ahead';
   await using file = await open(path, 'r');
   const stats = await file.stat();
   const regularFile = stats.isFile();
   const smallRead = usesSmallPlainFileRead(readMode) ? readSmallRegularFile(file, stats, chunkSize) : undefined;
-  const raw = (): AsyncIterable<Uint8Array<ArrayBuffer>> =>
+  const raw = (plainReadAhead?: FileReadAhead): AsyncIterable<Uint8Array<ArrayBuffer>> =>
     reusesBuffer && smallRead === undefined
-      ? readAheadOpenFileChunks(file, chunkSize, regularFile)
+      ? readAheadOpenFileChunks(file, chunkSize, stats, plainReadAhead)
       : file.createReadStream({ highWaterMark: chunkSize, autoClose: false, start: smallRead === undefined ? undefined : 0 });
   const iterator = regularFile ? undefined : raw()[Symbol.asyncIterator]();
   const buffered: Uint8Array<ArrayBuffer>[] = [];
@@ -973,14 +1004,14 @@ async function* readAutoDetectedCsvFileChunks(
       );
     }
     if (compression === 'none' && regularFile && readMode === 'count') {
-      yield* readAheadOpenFileChunks(file, chunkSize, true);
+      yield* readAheadOpenFileChunks(file, chunkSize, stats);
       return;
     }
     if (compression === 'none' && smallFile !== undefined) {
       yield* closeWhileYielding(file, smallFile);
       return;
     }
-    const source = iterator === undefined ? raw() : replayCsvFileChunks(buffered, iterator);
+    const source = iterator === undefined ? raw(compression === 'none' ? readAhead : undefined) : replayCsvFileChunks(buffered, iterator);
     if (compression === 'none') {
       yield* source;
       return;

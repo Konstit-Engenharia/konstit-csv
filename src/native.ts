@@ -341,6 +341,21 @@ const CSV_SYMBOLS = {
   // bool csv_parser_recycle_batch(void* parser, void* batch);
   csv_parser_recycle_batch: { args: ['ptr', 'ptr'], returns: 'bool' },
   // C signature:
+  // void* csv_parser_batch_pipeline_start(void* parser, bool compact_offsets);
+  csv_parser_batch_pipeline_start: { args: ['ptr', 'bool'], returns: 'ptr' },
+  // C signature:
+  // bool csv_parser_batch_pipeline_submit(void* pipeline, const uint8_t* data, uint64_t len, bool final);
+  csv_parser_batch_pipeline_submit: { args: ['ptr', 'buffer', 'buffer_length', 'bool'], returns: 'bool' },
+  // C signature:
+  // void* csv_parser_batch_pipeline_take(void* pipeline, const uint32_t** offsets);
+  csv_parser_batch_pipeline_take: { args: ['ptr', 'buffer'], returns: 'ptr' },
+  // C signature:
+  // void csv_parser_batch_pipeline_recycle(void* pipeline, void* batch);
+  csv_parser_batch_pipeline_recycle: { args: ['ptr', 'ptr'], returns: 'void' },
+  // C signature:
+  // void csv_parser_batch_pipeline_destroy(void* pipeline);
+  csv_parser_batch_pipeline_destroy: { args: ['ptr'], returns: 'void' },
+  // C signature:
   // uint64_t csv_parser_write_prepared_count(void* parser, const uint8_t* data, uint64_t len, bool final);
   csv_parser_write_prepared_count: {
     args: ['ptr', 'buffer', 'buffer_length', 'bool'],
