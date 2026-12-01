@@ -348,13 +348,15 @@ describe('private Latin1 row materialization compatibility', () => {
     ]);
     const input = expected.map((row) => row.map((field) => `"${field.replaceAll('"', '""')}"`).join(';')).join('\n');
     await Bun.write(path, Buffer.from(input, 'latin1'));
-    const retained: string[][] = [];
-    for await (const batch of csv.rows(path, { encoding: 'latin1', delimiter: ';', chunkSize: 4096, reuseArrays: true })) {
-      for (const row of batch) {
-        retained.push(row.slice());
+    for (const chunkSize of [4096, 16_384]) {
+      const retained: string[][] = [];
+      for await (const batch of csv.rows(path, { encoding: 'latin1', delimiter: ';', chunkSize, reuseArrays: true })) {
+        for (const row of batch) {
+          retained.push(row.slice());
+        }
       }
+      expect(retained).toEqual(expected);
     }
-    expect(retained).toEqual(expected);
   });
 
   test('keeps mixed quoted-span rows correct through rejection, reuse and iterator completion', async () => {

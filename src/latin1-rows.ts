@@ -156,10 +156,9 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvR
     }
     const totalFields = u64ToSafeNumber(native.symbols.csv_batch_total_fields(batch), 'CSV batch field count');
     const dataLength = u64ToSafeNumber(native.symbols.csv_batch_data_len(batch), 'CSV batch data length');
-    const data = dataLength === 0
-      ? EMPTY_BUFFER
-      : new Uint8Array(toArrayBuffer(requirePtr(native.symbols.csv_batch_data_ptr(batch)), 0, dataLength));
-    const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    const bytes = dataLength === 0
+      ? Buffer.alloc(0)
+      : Buffer.from(toArrayBuffer(requirePtr(native.symbols.csv_batch_data_ptr(batch)), 0, dataLength));
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const rowOffsets = new Uint32Array(
       toArrayBuffer(requirePtr(native.symbols.csv_batch_row_offsets_ptr(batch)), 0, (rowCount + 1) * 8),
@@ -171,34 +170,38 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvR
     const quotedRows = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
     const rows: CsvRow[] = reusableRows ?? [];
     rows.length = rowCount;
-    let fieldStart = checkedOffset(rowOffsets, 0, totalFields);
-    let start = checkedOffset(fieldOffsets, fieldStart, dataLength);
+    let fieldIndex = checkedOffset(rowOffsets, 0, totalFields);
+    let start = checkedOffset(fieldOffsets, fieldIndex, dataLength);
     let windowStart = 0;
-    let windowEnd = 0;
     let text = '';
     for (let rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
       const fieldEnd = checkedOffset(rowOffsets, rowIndex + 1, totalFields);
       const storage = quotedRows?.[rowIndex] ?? 0;
-      const width = fieldEnd - fieldStart;
-      const row = prepareRow(reusableRows?.[rowIndex], width);
+      const width = fieldEnd - fieldIndex;
+      const existing = reusableRows?.[rowIndex];
+      const row = existing === undefined ? prepareRow(undefined, width) : existing;
+      if (row.length !== width) {
+        row.length = width;
+      }
       if (storage === RowStorage.PackedUtf8) {
         for (let column = 0; column < width; ++column) {
-          const end = checkedOffset(fieldOffsets, fieldStart + column + 1, dataLength);
+          const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength);
           row[column] = decodeMaterializedField(bytes, start, end, 'utf8');
           start = end;
         }
-        rows[rowIndex] = row;
-        fieldStart = fieldEnd;
+        if (existing === undefined) {
+          rows[rowIndex] = row;
+        }
         continue;
       }
       // A quoted span includes its opening quote, closing quote and terminator.
       const leading = storage === RowStorage.QuotedSpan ? 1 : 0;
-      const trailing = leading * 2;
+      const padding = leading * 3;
       for (let column = 0; column < width; ++column) {
-        const end = checkedOffset(fieldOffsets, fieldStart + column + 1, dataLength);
+        const end = checkedOffset(fieldOffsets, ++fieldIndex, dataLength);
         const payload = start + leading;
-        const payloadEnd = end - trailing;
-        const length = payloadEnd - payload;
+        const length = end - start - padding;
+        start = end;
         switch (length) {
           case 0:
             row[column] = '';
@@ -209,26 +212,29 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[]): CsvR
           case 2:
             row[column] = latin1Pair(view.getUint16(payload, true));
             break;
-          default:
+          default: {
             if (length < 0) {
               throw new RangeError('CSV field span exceeds its backing range');
             }
             if (length > MAX_WINDOW_FIELD_BYTES) {
-              row[column] = copyLatin1Range(bytes, payload, payloadEnd);
+              row[column] = copyLatin1Range(bytes, payload, payload + length);
               break;
             }
             // Latin-1 has one string code unit per byte, including bytes above 0x7f.
-            if (payloadEnd > windowEnd) {
+            const relative = payload - windowStart;
+            if (relative + length <= text.length) {
+              row[column] = text.slice(relative, relative + length);
+            } else {
               windowStart = payload;
-              windowEnd = Math.min(payload + WINDOW_BYTES, dataLength);
-              text = copyLatin1Range(bytes, windowStart, windowEnd);
+              text = copyLatin1Range(bytes, payload, Math.min(payload + WINDOW_BYTES, dataLength));
+              row[column] = text.slice(0, length);
             }
-            row[column] = text.slice(payload - windowStart, payloadEnd - windowStart);
+          }
         }
-        start = end;
       }
-      rows[rowIndex] = row;
-      fieldStart = fieldEnd;
+      if (existing === undefined) {
+        rows[rowIndex] = row;
+      }
     }
     return rows;
   } finally {
