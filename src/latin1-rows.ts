@@ -235,17 +235,15 @@ export async function* latin1Rows(
       const chunks = source.file === undefined ? source.chunks : { [Symbol.asyncIterator]: () => source.cursor };
       let tryPipeline = source.file !== undefined;
       for await (const chunk of chunks) {
-        if (tryPipeline && source.file !== undefined) {
+        if (tryPipeline && source.file?.canParseAhead) {
           tryPipeline = false;
-          if (source.file.canParseAhead) {
-            const handle = native.symbols.csv_parser_batch_pipeline_start(parser, compactOffsets !== undefined);
-            if (handle !== null) {
-              pipeline = { handle, parser, input: undefined };
-              nativeCsvParserFinalizer.unregister(lifetime);
-              pipelineFinalizer.register(lifetime, pipeline, lifetime);
-              yield* parseAhead(pipeline, source.cursor, chunk, remaining);
-              return;
-            }
+          const handle = native.symbols.csv_parser_batch_pipeline_start(parser, compactOffsets !== undefined);
+          if (handle !== null) {
+            pipeline = { handle, parser, input: undefined };
+            nativeCsvParserFinalizer.unregister(lifetime);
+            pipelineFinalizer.register(lifetime, pipeline, lifetime);
+            yield* parseAhead(pipeline, source.cursor, chunk, remaining);
+            return;
           }
         }
         const rows = consume(writeBatch(normalizeChunk(chunk), false));

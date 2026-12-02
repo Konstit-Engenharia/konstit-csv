@@ -82,12 +82,13 @@ export interface CsvFileInput extends AsyncDisposable {
   readonly delimiter: CsvDelimiter;
   /** Encoding expected by the native parser after any stream transcoding. */
   readonly parserEncoding: 'utf8' | 'latin1';
-  /** Becomes available once the opened byte source is known to be a large plain file. */
+  /** Whether the input is large enough to start the native batch pipeline. */
   readonly canParseAhead?: boolean;
   chunks(): AsyncIterable<Uint8Array>;
 }
 
 interface FileReadAhead {
+  readonly minimumParseAheadBytes: number;
   canParseAhead: boolean;
 }
 
@@ -138,7 +139,8 @@ export async function prepareCsvFileInput(
   const inputEncoding = autoEncoding ? 'utf8' : resolveInputEncoding(options.encoding, configuredDelimiter);
   const parserEncoding = typeof inputEncoding === 'string' ? inputEncoding : 'utf8';
   const readAhead = readMode === 'read-ahead' && typeof path === 'string' && (autoEncoding || parserEncoding === 'latin1')
-    ? { canParseAhead: false }
+      && chunkSize >= MIN_PARSE_AHEAD_CHUNK_BYTES
+    ? { minimumParseAheadBytes: Math.max(MIN_PARSE_AHEAD_FILE_BYTES, 2 * chunkSize), canParseAhead: false }
     : undefined;
   let hint = typeof path === 'string' ? path : '';
   const onZipEntryName = configuredDelimiter === 'auto' && isZipCompression(options.compression ?? 'auto')
@@ -400,8 +402,7 @@ async function* readAheadOpenFileChunks(
 
   if (readAhead !== undefined) {
     // Amortize thread startup and handoff across multiple substantial reads.
-    readAhead.canParseAhead = chunkSize >= MIN_PARSE_AHEAD_CHUNK_BYTES
-      && stats.size >= Math.max(MIN_PARSE_AHEAD_FILE_BYTES, 2 * chunkSize);
+    readAhead.canParseAhead = stats.size >= readAhead.minimumParseAheadBytes;
   }
   let current = Buffer.allocUnsafe(chunkSize);
   let spare = Buffer.allocUnsafe(chunkSize);
@@ -430,7 +431,7 @@ export function readCsvFileChunks(
   const compression = options.compression ?? 'auto';
   const zipReadAhead = useZipReadAhead(readMode, chunkSize);
   if (isZipCompression(compression)) {
-    return readZipEntryChunks(path, compression, chunkSize, zipReadAhead, onZipEntryName);
+    return readZipFileChunks(path, compression, chunkSize, zipReadAhead, readAhead, onZipEntryName);
   }
   if (compression === 'auto') {
     return readAutoDetectedCsvFileChunks(path, chunkSize, readMode, zipReadAhead, readAhead);
@@ -536,6 +537,32 @@ function useZipReadAhead(mode: FileReadMode, chunkSize: number): boolean {
   // The native producer reads at least 64 KiB. A row iterator with smaller chunks
   // can stop before a corrupt suffix and must observe errors at its requested boundary.
   return mode === 'count' || (mode !== 'stream' && chunkSize >= 64 * 1024);
+}
+
+async function* readZipFileChunks(
+  path: string,
+  compression: CsvZipCompression,
+  chunkSize: number,
+  zipReadAhead: boolean,
+  readAhead?: FileReadAhead,
+  onZipEntryName?: (name: string) => void,
+): AsyncGenerator<Uint8Array, void> {
+  const chunks = readZipEntryChunks(path, compression, chunkSize, zipReadAhead, onZipEntryName);
+  if (readAhead === undefined) {
+    yield* chunks;
+    return;
+  }
+  // The threshold applies to the selected member's decompressed bytes.
+  let bytesUntilParseAhead = readAhead.minimumParseAheadBytes;
+  for await (const chunk of chunks) {
+    if (bytesUntilParseAhead > 0) {
+      bytesUntilParseAhead -= chunk.byteLength;
+      if (bytesUntilParseAhead <= 0) {
+        readAhead.canParseAhead = true;
+      }
+    }
+    yield chunk;
+  }
 }
 
 export function rejectCompressedSharding(
@@ -991,7 +1018,7 @@ async function* readAutoDetectedCsvFileChunks(
       }
       // The native reader seeks through the ZIP central directory using its own file handle.
       await file.close();
-      yield* readZipEntryChunks(path, { format: 'zip', entry: '*' }, chunkSize, zipReadAhead);
+      yield* readZipFileChunks(path, { format: 'zip', entry: '*' }, chunkSize, zipReadAhead, readAhead);
       return;
     }
     if (compression === 'gzip' && regularFile) {

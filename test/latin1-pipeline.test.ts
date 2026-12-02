@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { csv } from '../src/index.ts';
 import { native } from '../src/native.ts';
+import { createZip } from './zip-fixture.ts';
 
 const chunkSize = 256 * 1024;
 const largeFileSize = 32 * 1024 * 1024;
@@ -73,6 +74,50 @@ test('pipelines auto-detected Latin-1 files through filtered transforms and the 
   expect(wideOffsets).not.toHaveBeenCalled();
 });
 
+test('pipelines large Latin-1 ZIP members using their decompressed size', async () => {
+  const data = await Bun.file(completePath).bytes();
+  const archive = createZip([{ name: 'data.csv', data, method: 8 }]);
+  const path = join(directory, 'complete.zip');
+  const nested = join(directory, 'nested.zip');
+  await Bun.write(path, archive);
+  await Bun.write(nested, createZip([{ name: 'inner.zip', data: archive, method: 0 }]));
+  expect(archive.byteLength).toBeLessThan(largeFileSize);
+  using start = spyOn(native.symbols, 'csv_parser_batch_pipeline_start');
+  using destroy = spyOn(native.symbols, 'csv_parser_batch_pipeline_destroy');
+  const settings = { ...options, where, transform };
+  const expected = [
+    ['SAO', '02', '17', 'with "quotes"\r\nand a newline'],
+    ['JOAO', '02', 'S/N', 'EOF'],
+  ];
+
+  expect((await Array.fromAsync(csv.rows(path, { ...settings, limit: 1 }))).flat()).toEqual(expected.slice(0, 1));
+  expect(start).not.toHaveBeenCalled();
+  expect((await Array.fromAsync(csv.rows(path, settings))).flat()).toEqual(expected);
+  expect(start).toHaveBeenCalledTimes(1);
+
+  const compression = { format: 'zip', entry: 'inner.zip!/data.csv' } as const;
+  expect((await Array.fromAsync(csv.rows(nested, { ...settings, compression }))).flat()).toEqual(expected);
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(destroy).toHaveBeenCalledTimes(2);
+});
+
+test('reports a late ZIP CRC error after starting the native pipeline', async () => {
+  const data = await Bun.file(completePath).bytes();
+  const path = join(directory, 'bad-crc.zip');
+  await Bun.write(path, createZip([{ name: 'data.csv', data, method: 8, crc32: (Bun.hash.crc32(data) ^ 1) >>> 0 }]));
+  using start = spyOn(native.symbols, 'csv_parser_batch_pipeline_start');
+  using destroy = spyOn(native.symbols, 'csv_parser_batch_pipeline_destroy');
+  const batches = csv.rows(path, { ...options, encoding: 'latin1', delimiter: ';', where, transform });
+  try {
+    expect((await batches.next()).value).toEqual([['SAO', '02', '17', 'with "quotes"\r\nand a newline']]);
+    await rejects(batches.next(), /CRC32/);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(destroy).toHaveBeenCalledTimes(1);
+  } finally {
+    await batches.return();
+  }
+});
+
 test('yields the current batch before reporting an error from the next native write', async () => {
   using submit = spyOn(native.symbols, 'csv_parser_batch_pipeline_submit');
   using take = spyOn(native.symbols, 'csv_parser_batch_pipeline_take');
@@ -127,16 +172,18 @@ test('a capped mapped read validates the selected prefix before yielding', async
   expect(submit).toHaveBeenCalledTimes(2);
 });
 
-test('keeps byte streams and small regular files on the serial reader', async () => {
+test('keeps byte streams, small files, and small ZIP members on the serial reader', async () => {
   const bytes = Buffer.from('"São";"02";"17";"address"\n', 'latin1');
   const smallPath = join(directory, 'small.csv');
+  const zipPath = join(directory, 'small.zip');
   await Bun.write(smallPath, bytes);
+  await Bun.write(zipPath, createZip([{ name: 'data.csv', data: bytes, method: 0 }]));
   async function* chunks(): AsyncGenerator<Uint8Array, void> {
     yield bytes;
   }
   using start = spyOn(native.symbols, 'csv_parser_batch_pipeline_start');
   const serial = { ...options, encoding: 'latin1', delimiter: ';' } as const;
-  for (const input of [smallPath, chunks()]) {
+  for (const input of [smallPath, zipPath, chunks()]) {
     expect(await Array.fromAsync(csv.rows(input, serial))).toEqual([[['São', '02', '17', 'address']]]);
   }
   expect(start).not.toHaveBeenCalled();
