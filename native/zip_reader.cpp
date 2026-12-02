@@ -1,6 +1,6 @@
 #include "chunk_read_ahead.hpp"
+#include "parallel_deflate.hpp"
 #include "zip_byte_source.hpp"
-#include "zip_inflate.hpp"
 #include "zip_read_ahead.hpp"
 #include "zlib_compat.hpp"
 
@@ -198,7 +198,7 @@ public:
     return mode_ == zip_reader_mode::entry && file_ != nullptr && !parallel_ahead_ && !ahead_ && !verifying_source_ &&
            status_ == chunk_status::reading && output_size_ == 0 && entry_.method == deflate_method && capacity != 0 &&
            entry_.uncompressed_size >= std::max(minimum_size, uint64_t{2} * capacity) &&
-           parallel_zip_inflate::eligible(entry_.compressed_size);
+           parallel_deflate::eligible(entry_.compressed_size);
   }
 
   bool start_parallel(uint32_t capacity, const std::array<uint8_t*, 3>& buffers) {
@@ -206,8 +206,8 @@ public:
         buffers[0] == buffers[1] || buffers[0] == buffers[2] || buffers[1] == buffers[2]) {
       return false;
     }
-    parallel_inflate_ =
-        parallel_zip_inflate::open(::fileno(file_), data_offset_, entry_.compressed_size, parallel_stopping_);
+    parallel_inflate_ = parallel_deflate::open(::fileno(file_), data_offset_, entry_.compressed_size,
+                                               deflate_extent::exact, parallel_stopping_);
     if (!parallel_inflate_) {
       return false;
     }
@@ -326,11 +326,12 @@ private:
   uint64_t read_entry(uint8_t* output, uint32_t capacity) {
     if (parallel_inflate_) {
       const auto result = parallel_inflate_->read(output, capacity);
-      if (result && (result->size != 0 || result->done) && result->size <= entry_.uncompressed_size - output_size_) {
+      if (result && (result->size != 0 || result->end_offset) &&
+          result->size <= entry_.uncompressed_size - output_size_) {
         if (!account_output(output, result->size)) {
           return 0;
         }
-        if (result->done) {
+        if (result->end_offset) {
           finish_entry();
         }
         return result->size;
@@ -901,7 +902,7 @@ private:
   const zip_reader_mode mode_ = zip_reader_mode::directory;
   std::unique_ptr<chunk_read_ahead> ahead_;
   std::atomic<bool> parallel_stopping_{false};
-  std::unique_ptr<parallel_zip_inflate> parallel_inflate_;
+  std::unique_ptr<parallel_deflate> parallel_inflate_;
   std::unique_ptr<zip_read_ahead> parallel_ahead_;
   std::FILE* file_ = nullptr;
   std::shared_ptr<zip_byte_source> nested_source_;

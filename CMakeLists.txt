@@ -226,11 +226,11 @@ function(csv_native_target_options target)
   endif()
 endfunction()
 
-add_library(csv_zip_inflate OBJECT native/zip_inflate.cpp)
-target_include_directories(csv_zip_inflate SYSTEM PRIVATE "${rapidarchive_SOURCE_DIR}/src")
-csv_native_target_options(csv_zip_inflate)
+add_library(csv_parallel_deflate OBJECT native/parallel_deflate.cpp)
+target_include_directories(csv_parallel_deflate SYSTEM PRIVATE "${rapidarchive_SOURCE_DIR}/src")
+csv_native_target_options(csv_parallel_deflate)
 set_target_properties(
-  csv_zip_inflate
+  csv_parallel_deflate
   PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 
 csv_native_target_options(csv_native)
@@ -241,10 +241,10 @@ target_link_libraries(
   csv_native
   PRIVATE
     hwy re2::re2 unordered_dense::unordered_dense uni-algo::uni-algo
-    csv_zip_inflate Threads::Threads)
+    csv_parallel_deflate Threads::Threads)
 if(APPLE AND CSV_NATIVE_ARCH STREQUAL "arm64")
   target_compile_definitions(csv_native PRIVATE CSV_USE_APPLE_ZLIB)
-  target_compile_definitions(csv_zip_inflate PRIVATE CSV_USE_APPLE_ZLIB)
+  target_compile_definitions(csv_parallel_deflate PRIVATE CSV_USE_APPLE_ZLIB)
   target_link_libraries(csv_native PRIVATE z)
 else()
   set(CSV_NATIVE_BUILD_TESTING "${BUILD_TESTING}")
@@ -252,7 +252,7 @@ else()
   fetchcontent_makeavailable(zlib_ng)
   set(BUILD_TESTING "${CSV_NATIVE_BUILD_TESTING}")
   set_target_properties(zlib-ng PROPERTIES C_VISIBILITY_PRESET hidden)
-  target_link_libraries(csv_zip_inflate PRIVATE zlib-ng::zlibstatic)
+  target_link_libraries(csv_parallel_deflate PRIVATE zlib-ng::zlibstatic)
   target_link_libraries(csv_native PRIVATE zlib-ng::zlibstatic)
 endif()
 

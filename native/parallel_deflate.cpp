@@ -1,4 +1,4 @@
-#include "zip_inflate.hpp"
+#include "parallel_deflate.hpp"
 
 #include "zlib_compat.hpp"
 
@@ -46,16 +46,16 @@ unsigned inflate_worker_count() {
   return available < 4 ? 0 : std::min(6U, available - 2);
 }
 
-// Clones read the validated ZIP member extent without moving the sequential inflater's file cursor.
-class zip_member_file final : public rapidgzip::FileReader {
+// Clones read a bounded file range without moving the sequential inflater's file cursor.
+class deflate_file_range final : public rapidgzip::FileReader {
 public:
-  zip_member_file(int fd, uint64_t start, size_t size) : fd_(fd), start_(start), size_(size) {}
+  deflate_file_range(int fd, uint64_t start, size_t size) : fd_(fd), start_(start), size_(size) {}
 
   void close() override { closed_ = true; }
   bool closed() const override { return closed_; }
   bool eof() const override { return position_ == size_; }
   bool fail() const override { return false; }
-  int fileno() const override { throw std::logic_error("ZIP member has no independent file descriptor"); }
+  int fileno() const override { throw std::logic_error("DEFLATE range has no independent file descriptor"); }
   bool seekable() const override { return true; }
   std::optional<size_t> size() const override { return size_; }
   size_t tell() const override { return position_; }
@@ -75,7 +75,7 @@ public:
       count = ::pread(fd_, buffer, length, static_cast<off_t>(start_ + position_));
     } while (count < 0 && errno == EINTR);
     if (count <= 0) {
-      throw std::runtime_error("failed to read ZIP member");
+      throw std::runtime_error("failed to read DEFLATE range");
     }
     position_ += static_cast<size_t>(count);
     return static_cast<size_t>(count);
@@ -91,7 +91,7 @@ public:
 
 protected:
   rapidgzip::UniqueFileReader cloneRaw() const override {
-    return std::make_unique<zip_member_file>(fd_, start_, size_);
+    return std::make_unique<deflate_file_range>(fd_, start_, size_);
   }
 
 private:
@@ -206,12 +206,14 @@ struct restore_batch {
 
 } // namespace
 
-struct parallel_zip_inflate::state {
+struct parallel_deflate::state {
   using bit_reader = rapidgzip::gzip::BitReader;
 
-  state(int fd, uint64_t start, size_t compressed_size, const std::atomic<bool>& stopping, unsigned workers)
-      : member(fd, start, compressed_size), end_bit(compressed_size * bits_per_byte), max_pending(workers + 1),
-        stopping(stopping), inflate_pool(workers), restore_pool(std::min(2U, workers - 1)) {}
+  state(int fd, uint64_t start, size_t compressed_size, deflate_extent extent, const std::atomic<bool>& stopping,
+        unsigned workers)
+      : member(fd, start, compressed_size), start_offset(start), end_bit(compressed_size * bits_per_byte),
+        extent(extent), max_pending(workers + 1), stopping(stopping), inflate_pool(workers),
+        restore_pool(std::min(2U, workers - 1)) {}
 
   ~state() {
     cancelled.store(true, std::memory_order_relaxed);
@@ -222,7 +224,7 @@ struct parallel_zip_inflate::state {
     return stopping.load(std::memory_order_relaxed) || cancelled.load(std::memory_order_relaxed);
   }
 
-  zip_inflate_result read(uint8_t* output, uint32_t capacity) {
+  deflate_result read(uint8_t* output, uint32_t capacity) {
     constexpr size_t restore_grain = 1024 * 1024;
     restore_batch batch;
     size_t written = 0;
@@ -231,16 +233,18 @@ struct parallel_zip_inflate::state {
         load_next_chunk();
       }
       const size_t amount = std::min(capacity - written, plan->symbols.size() - position);
-      size_t restored = 0;
-      for (; amount - restored > restore_grain; restored += restore_grain) {
-        batch.writes.emplace_back();
-        batch.writes.back() =
-            restore_pool.submit([work = plan, from = position + restored, target = output + written + restored] {
-              work->write(from, target, restore_grain);
-            });
-      }
-      if (restored < amount) {
-        plan->write(position + restored, output + written + restored, amount - restored);
+      if (output != nullptr) {
+        size_t restored = 0;
+        for (; amount - restored > restore_grain; restored += restore_grain) {
+          batch.writes.emplace_back();
+          batch.writes.back() =
+              restore_pool.submit([work = plan, from = position + restored, target = output + written + restored] {
+                work->write(from, target, restore_grain);
+              });
+        }
+        if (restored < amount) {
+          plan->write(position + restored, output + written + restored, amount - restored);
+        }
       }
       written += amount;
       position += amount;
@@ -249,7 +253,8 @@ struct parallel_zip_inflate::state {
     for (auto& write : batch.writes) {
       write.get();
     }
-    return {static_cast<uint32_t>(written), done};
+    return {static_cast<uint32_t>(written),
+            done ? std::optional{start_offset + next_bit / bits_per_byte} : std::nullopt};
   }
 
   void submit_chunks() {
@@ -337,7 +342,8 @@ struct parallel_zip_inflate::state {
       reader.seekTo(start);
       chunk = decode(reader, std::min((slot + 1) * chunk_bits, end_bit), std::span(history.data(), history_size));
     }
-    if (chunk->end <= start || chunk->end > end_bit || (chunk->final && chunk->end != end_bit)) {
+    if (chunk->end <= start || chunk->end > end_bit ||
+        (extent == deflate_extent::exact && chunk->final && chunk->end != end_bit)) {
       throw std::runtime_error("invalid DEFLATE chunk boundary");
     }
 
@@ -445,8 +451,10 @@ struct parallel_zip_inflate::state {
     throw std::runtime_error("parallel DEFLATE decoding stopped");
   }
 
-  const zip_member_file member;
+  const deflate_file_range member;
+  const uint64_t start_offset;
   const size_t end_bit;
+  const deflate_extent extent;
   const size_t max_pending;
   const std::atomic<bool>& stopping;
   std::atomic<bool> cancelled{false};
@@ -464,26 +472,27 @@ struct parallel_zip_inflate::state {
   rapidgzip::ThreadPool restore_pool;
 };
 
-parallel_zip_inflate::parallel_zip_inflate(std::unique_ptr<state> state) noexcept : state_(std::move(state)) {}
-parallel_zip_inflate::~parallel_zip_inflate() = default;
+parallel_deflate::parallel_deflate(std::unique_ptr<state> state) noexcept : state_(std::move(state)) {}
+parallel_deflate::~parallel_deflate() = default;
 
-bool parallel_zip_inflate::eligible(uint64_t compressed_size) noexcept {
+bool parallel_deflate::eligible(uint64_t compressed_size) noexcept {
   return compressed_size >= 2 * chunk_bytes &&
          compressed_size <= (std::numeric_limits<int64_t>::max() - chunk_bits) / bits_per_byte &&
          inflate_worker_count() >= 2;
 }
 
-std::unique_ptr<parallel_zip_inflate> parallel_zip_inflate::open(int fd, uint64_t offset, uint64_t compressed_size,
-                                                                 const std::atomic<bool>& stopping) noexcept {
+std::unique_ptr<parallel_deflate> parallel_deflate::open(int fd, uint64_t offset, uint64_t compressed_size,
+                                                         deflate_extent extent,
+                                                         const std::atomic<bool>& stopping) noexcept {
   try {
-    auto decoder = std::make_unique<state>(fd, offset, compressed_size, stopping, inflate_worker_count());
-    return std::unique_ptr<parallel_zip_inflate>(new parallel_zip_inflate(std::move(decoder)));
+    auto decoder = std::make_unique<state>(fd, offset, compressed_size, extent, stopping, inflate_worker_count());
+    return std::unique_ptr<parallel_deflate>(new parallel_deflate(std::move(decoder)));
   } catch (const std::exception&) {
     return nullptr;
   }
 }
 
-std::optional<zip_inflate_result> parallel_zip_inflate::read(uint8_t* output, uint32_t capacity) noexcept {
+std::optional<deflate_result> parallel_deflate::read(uint8_t* output, uint32_t capacity) noexcept {
   try {
     return state_->read(output, capacity);
   } catch (const std::exception&) {

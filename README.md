@@ -172,7 +172,7 @@ for await (
 
 File APIs and the CLI detect compression by default and read plain CSV, TSV, and text files directly.
 For a plain file with an unrecognized name, use `compression: 'none'` or `--compression none`.
-Regular gzip files use native read-ahead, whether gzip is detected or specified explicitly.
+Regular gzip files use native read-ahead and can decompress large members in parallel with automatic or explicit gzip selection.
 Gzip from pipes and other non-regular inputs uses Bun's `DecompressionStream`.
 
 ZIP archives automatically select the only data file, ignoring directories and OS metadata.

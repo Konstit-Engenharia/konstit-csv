@@ -266,7 +266,8 @@ into the parser and read recognized plain text files directly. ZIP archives auto
 ignoring directories and OS metadata. Select an entry explicitly for archives containing multiple data files.
 
 Regular gzip files use native read-ahead with either `compression: 'auto'` or `compression: 'gzip'`.
-The native reader inflates ahead of the parser and delivers complete output chunks before reporting an error.
+On systems with at least four logical CPUs, the native reader can decompress large gzip members in parallel.
+It delivers complete output chunks in file order before reporting an error.
 Full reads validate every member's trailer. A limited read can finish before receiving a trailer error.
 Gzip from pipes and other non-regular inputs uses Bun's `DecompressionStream`.
 
