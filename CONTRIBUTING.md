@@ -117,7 +117,7 @@ On macOS, build and stage the Linux x64 prebuild with Docker Desktop:
 bun run prebuilds:linux
 ```
 
-This command caches an Ubuntu 24.04 builder image with Clang, CMake, and Ninja,
+This command caches a builder image based on `ubuntu:latest` with Clang, CMake, and Ninja,
 mounts the repository at `/work`, builds the existing `linux-x64-release`
 preset, and stages `prebuilds/linux-x64/libcsv_native.so`.
 

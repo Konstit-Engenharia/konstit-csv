@@ -232,6 +232,9 @@ target_include_directories(
   SYSTEM
   PRIVATE "${rapidarchive_SOURCE_DIR}/src")
 csv_native_target_options(csv_parallel_deflate)
+# Recent libstdc++ headers increase the constexpr evaluation cost of the DEFLATE
+# lookup tables.
+target_compile_options(csv_parallel_deflate PRIVATE -fconstexpr-steps=4194304)
 set_target_properties(
   csv_parallel_deflate
   PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)

@@ -14,8 +14,7 @@ jobs:
       matrix:
         include:
           - target: linux-x64
-            # Match the Linux toolchain in docker/linux-x64.Dockerfile.
-            os: ubuntu-24.04
+            os: ubuntu-latest
             library: libcsv_native.so
           - target: darwin-arm64
             os: macos-latest
