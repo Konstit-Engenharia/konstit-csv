@@ -227,7 +227,10 @@ function(csv_native_target_options target)
 endfunction()
 
 add_library(csv_parallel_deflate OBJECT native/parallel_deflate.cpp)
-target_include_directories(csv_parallel_deflate SYSTEM PRIVATE "${rapidarchive_SOURCE_DIR}/src")
+target_include_directories(
+  csv_parallel_deflate
+  SYSTEM
+  PRIVATE "${rapidarchive_SOURCE_DIR}/src")
 csv_native_target_options(csv_parallel_deflate)
 set_target_properties(
   csv_parallel_deflate
@@ -296,7 +299,8 @@ if(BUILD_TESTING)
     SYSTEM)
   fetchcontent_makeavailable(Catch2)
 
-  add_executable(csv_native_tests native/native_csv_cxx_test.cpp native/native_read_ahead_test.cpp)
+  add_executable(csv_native_tests native/native_csv_cxx_test.cpp
+                 native/native_read_ahead_test.cpp)
 
   target_compile_features(csv_native_tests PRIVATE cxx_std_20)
   csv_native_target_options(csv_native_tests)

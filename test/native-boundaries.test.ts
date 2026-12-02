@@ -237,7 +237,7 @@ test('Latin-1 materialization rejects invalid delimiters, truncated quoted spans
   ) {
     await assert.rejects(latin1Rows(chunks(), delimiter, undefined, undefined, create).next(), message);
   }
-  const invalid = new Uint32Array([0, 1, 12]);
+  const invalid = new Uint32Array(3);
   const symbol = 'csv_parser_write_prepared_compact_batch';
   const writeCompact = native.symbols[symbol];
   type CompactWriter = (...args: Parameters<typeof writeCompact>) => ReturnType<typeof writeCompact>;
@@ -251,15 +251,63 @@ test('Latin-1 materialization rejects invalid delimiters, truncated quoted spans
     offsets[0] = BigInt(ptr(invalid));
     return batch;
   });
-  await assert.rejects(latin1Rows(chunks(), ',', undefined, undefined, create).next(), /field span exceeds/);
+  for (const maxBatchRows of [undefined, 1]) {
+    invalid.set([0, 1, 12]);
+    const quoted = latin1Rows(chunks(), ',', undefined, undefined, create, undefined, { maxBatchRows });
+    await assert.rejects(quoted.next(), { name: 'RangeError', message: 'CSV field span exceeds its backing range' });
 
-  // Uppercasing µ produces a packed UTF-8 row.
-  invalid.set([0, 3, 2]);
-  const packed = csv.rows(chunks('"ok","µ"\n'), {
-    delimiter: ',',
+    // Uppercasing µ produces a packed UTF-8 row.
+    invalid.set([0, 3, 2]);
+    const packed = csv.rows(chunks('"ok","µ"\n'), {
+      delimiter: ',',
+      encoding: 'latin1',
+      maxBatchRows,
+      where: csv.column(0).equals('ok'),
+      transform: [csv.column(1).trim().upper().unaccent()],
+    });
+    await assert.rejects(packed.next(), { name: 'RangeError', message: 'CSV field span exceeds its backing range' });
+  }
+});
+
+test('recycles a Latin-1 batch whose row count cannot be represented safely', async () => {
+  using rowCount = spyOn(native.symbols, 'csv_batch_row_count');
+  using recycle = spyOn(native.symbols, 'csv_parser_recycle_batch');
+  rowCount.mockReturnValueOnce(BigInt(Number.MAX_SAFE_INTEGER) + 1n);
+  async function* chunks(): AsyncGenerator<Uint8Array> {
+    yield Buffer.from('São;17\n', 'latin1');
+  }
+
+  await assert.rejects(
+    csv.rows(chunks(), { delimiter: ';', encoding: 'latin1', limit: 2, maxBatchRows: 1 }).next(),
+    { name: 'RangeError', message: /CSV batch row count exceeds Number.MAX_SAFE_INTEGER/ },
+  );
+  expect(recycle).toHaveBeenCalledTimes(1);
+  expect(recycle.mock.results[0]?.value).toBe(true);
+});
+
+test('caps mapped Latin-1 rows when the native writer returns a batch at EOF', async () => {
+  const records = Buffer.from('São;17\nJoão;28', 'latin1');
+  const symbol = 'csv_parser_write_prepared_batch';
+  const writeBatch = native.symbols[symbol];
+  type BatchWriter = (...args: Parameters<typeof writeBatch>) => ReturnType<typeof writeBatch>;
+  const writers: Record<typeof symbol, BatchWriter> = native.symbols;
+  using writer = spyOn(writers, symbol);
+  // Feed both records on the final call to exercise the EOF path with a real native batch.
+  writer.mockImplementation((parser, input, length, final) =>
+    final ? writeBatch(parser, records, records, true) : writeBatch(parser, input, length, false)
+  );
+  const input = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+
+  const batches = await Array.fromAsync(csv.rows(input, {
+    compression: 'none',
+    delimiter: ';',
     encoding: 'latin1',
-    where: csv.column(0).equals('ok'),
-    transform: [csv.column(1).trim().upper().unaccent()],
-  });
-  await assert.rejects(packed.next(), { name: 'RangeError', message: 'CSV field span exceeds its backing range' });
+    headers: ['city', 'number'],
+    mapped: true,
+    maxBatchRows: 1,
+  }));
+  expect(batches).toEqual([
+    [{ city: 'São', number: '17' }],
+    [{ city: 'João', number: '28' }],
+  ]);
 });

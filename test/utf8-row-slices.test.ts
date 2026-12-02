@@ -36,6 +36,24 @@ test('slices UTF-8 mapped rows while preserving headers, row limits, and missing
   expect(bounded.flat()).toEqual(unbounded.flat());
 });
 
+test('slices ASCII fields and maps ragged rows without shifting the next record', async () => {
+  async function* input(): AsyncGenerator<Uint8Array> {
+    yield Buffer.from('first;alpha;extra\nsecond\nthird;gamma\n');
+  }
+
+  const capped = { ...options, maxBatchRows: 1 };
+  expect(await Array.fromAsync(csv.rows(input(), capped))).toEqual([
+    [['first', 'alpha', 'extra']],
+    [['second']],
+    [['third', 'gamma']],
+  ]);
+  expect(await Array.fromAsync(csv.rows(input(), { ...capped, headers: ['id', 'value'], mapped: true }))).toEqual([
+    [{ id: 'first', value: 'alpha' }],
+    [{ id: 'second', value: '' }],
+    [{ id: 'third', value: 'gamma' }],
+  ]);
+});
+
 test('closes a borrowed native batch on early iterator return and retains yielded strings', async () => {
   using destroy = spyOn(native.symbols, 'csv_batch_destroy');
   const iterator = csv.rows(chunks(), { ...options, maxBatchRows: 1 });

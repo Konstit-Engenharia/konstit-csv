@@ -36,7 +36,7 @@
       "toolchains/darwin-x64-clang.cmake",
       "toolchains/linux-x64-clang.cmake"
     ],
-    "sha256": "4686312fe81dc0f2db132523b55a00372aa571e53d1aadc67c064f57d254772d"
+    "sha256": "c2755066dea3b570717a99222151d856b7066fdc55dbce9806b4e279c50fc2aa"
   },
   "targets": [
     {

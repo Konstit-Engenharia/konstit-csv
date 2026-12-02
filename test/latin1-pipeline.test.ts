@@ -52,7 +52,8 @@ beforeAll(async () => {
     Buffer.concat([paddedRecord(' Érico ', '02', '3-B'), Buffer.from('"bad width"\n')]),
   );
   await truncate(malformedPath, largeFileSize);
-  await Bun.write(headerPath, Buffer.from('"city";"status";"number";"payload"\r\n"São";"02";"17";"address"\r\n', 'latin1'));
+  const mappedRows = '"city";"status";"number";"payload"\r\n"São";"02";"17";"address"\r\n"João";"02";"28";"address"\r\n';
+  await Bun.write(headerPath, Buffer.from(mappedRows, 'latin1'));
   await truncate(headerPath, largeFileSize);
 });
 
@@ -151,6 +152,22 @@ test('early return joins the pending native write and keeps published rows valid
   expect(first.value?.[0]).toEqual(['SAO', '02', '17', 'with "quotes"\r\nand a newline']);
 });
 
+test('caps owned Latin-1 batches from the native pipeline', async () => {
+  using submit = spyOn(native.symbols, 'csv_parser_batch_pipeline_submit');
+  const batches = await Array.fromAsync(csv.rows(headerPath, {
+    ...options,
+    encoding: 'latin1',
+    compression: 'none',
+    delimiter: ';',
+    columns: [0, 2],
+    skipRows: 1,
+    limit: 2,
+    maxBatchRows: 1,
+  }));
+  expect(batches).toEqual([[['São', '17']], [['João', '28']]]);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
 test('a capped mapped read validates the selected prefix before yielding', async () => {
   using submit = spyOn(native.symbols, 'csv_parser_batch_pipeline_submit');
   const capped = {
@@ -163,12 +180,16 @@ test('a capped mapped read validates the selected prefix before yielding', async
     mapped: true,
     strict: true,
     expectedHeaders: ['city', 'status', 'number', 'payload'],
-    minDataRows: 1,
-    limit: 1,
+    maxBatchRows: 1,
+    minDataRows: 2,
+    limit: 2,
   } as const;
-  expect(await Array.fromAsync(csv.rows(headerPath, capped))).toEqual([[{ city: 'São', number: '17' }]]);
+  expect(await Array.fromAsync(csv.rows(headerPath, capped))).toEqual([
+    [{ city: 'São', number: '17' }],
+    [{ city: 'João', number: '28' }],
+  ]);
   expect(submit).toHaveBeenCalledTimes(1);
-  await rejects(csv.rows(headerPath, { ...capped, minDataRows: 2 }).next(), /expected at least 2 data row\(s\), got 1/);
+  await rejects(csv.rows(headerPath, { ...capped, minDataRows: 3 }).next(), /expected at least 3 data row\(s\), got 2/);
   expect(submit).toHaveBeenCalledTimes(2);
 });
 

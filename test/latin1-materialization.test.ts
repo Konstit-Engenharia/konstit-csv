@@ -118,6 +118,31 @@ describe('serial csv.rows array ownership', () => {
     }
   });
 
+  test('caps batches from the literal Latin-1 reader', async () => {
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      yield Buffer.from('1;"é"\n2;ÿ\n3;ß\n', 'latin1');
+    }
+
+    const batches = await Array.fromAsync(csv.rows(chunks(), {
+      delimiter: ';',
+      encoding: 'latin1',
+      quote: false,
+      maxBatchRows: 2,
+    }));
+    expect(batches).toEqual([[['1', '"é"'], ['2', 'ÿ']], [['3', 'ß']]]);
+  });
+
+  test('slices empty and short Latin-1 fields across chunks and at EOF', async () => {
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      yield Buffer.from('"";"é', 'latin1');
+      yield Buffer.from('";"ÿß"\n"";"ø";"áñ"', 'latin1');
+    }
+
+    const capped = { delimiter: ';', encoding: 'latin1', maxBatchRows: 1 } as const;
+    expect(await Array.fromAsync(csv.rows(chunks(), capped))).toEqual([[['', 'é', 'ÿß']], [['', 'ø', 'áñ']]]);
+    expect(await Array.fromAsync(csv.rows(chunks(), { ...capped, columns: [0] }))).toEqual([[['']], [['']]]);
+  });
+
   test('rejects invalid batch row caps and caps on reusable rows', () => {
     for (const maxBatchRows of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
       expect(() => csv.rows(bytesPath, { maxBatchRows })).toThrow('maxBatchRows must be a positive safe integer');
@@ -602,8 +627,15 @@ describe('private Latin1 row materialization compatibility', () => {
         yield Buffer.from(`"${row.join('";"')}"\n`, 'latin1');
       }
     }
-    const batches = await Array.fromAsync(csv.rows(chunks(), { delimiter: ';', encoding: 'latin1', fixedColumns: 3 }));
-    expect(batches.flat()).toEqual(expected);
+    for (const maxBatchRows of [undefined, 1]) {
+      const batches = await Array.fromAsync(csv.rows(chunks(), {
+        delimiter: ';',
+        encoding: 'latin1',
+        fixedColumns: 3,
+        maxBatchRows,
+      }));
+      expect(batches).toEqual(expected.map((row) => [row]));
+    }
   });
 
   test('retains Latin-1 fields across decoding windows, large fields, and reused batches', async () => {
