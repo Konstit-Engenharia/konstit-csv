@@ -1,6 +1,6 @@
 {
   "name": "@konstit/csv",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Bun-native CSV parser with csv.rows() streaming, named columns and object rows, native filters and transforms, and nested ZIP input.",
   "keywords": [
     "AVX2",
