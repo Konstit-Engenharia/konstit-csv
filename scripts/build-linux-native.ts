@@ -7,7 +7,7 @@ const image = 'konstit-csv-parser-linux-x64-builder:ubuntu-latest';
 const preset = 'linux-x64-release';
 const dockerDirectory = join(repoRoot, 'docker');
 const buildDirectory = join(repoRoot, 'build', 'linux-x64');
-const imageStamp = Bun.file(join(buildDirectory, '.builder-image-id'));
+const imageStamp = Bun.file(join(buildDirectory, '.builder-image-key'));
 
 requireDocker();
 run([
@@ -23,12 +23,17 @@ run([
   dockerDirectory,
 ]);
 const imageId = run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image], true);
+// The image index digest also contains BuildKit attestation metadata.
+const runtimeImage = run(['docker', 'image', 'inspect', '--format', '{{json .RootFS.Layers}} {{json .Config}}', imageId], true);
+const imageKey = new Bun.CryptoHasher('sha256').update(runtimeImage).digest('hex');
 
-if (!existsSync(join(buildDirectory, 'CMakeCache.txt')) || !(await imageStamp.exists()) || await imageStamp.text() !== imageId) {
+const build = ['cmake', '--build', '--preset', preset];
+if (!existsSync(join(buildDirectory, 'CMakeCache.txt')) || !(await imageStamp.exists()) || await imageStamp.text() !== imageKey) {
   runInBuilder(['cmake', '--fresh', '--preset', preset]);
+  build.push('--clean-first');
 }
-runInBuilder(['cmake', '--build', '--preset', preset]);
-await Bun.write(imageStamp, imageId);
+runInBuilder(build);
+await Bun.write(imageStamp, imageKey);
 
 function requireDocker(): void {
   const result = Bun.spawnSync({
