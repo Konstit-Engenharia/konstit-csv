@@ -197,12 +197,6 @@ const CSV_SYMBOLS = {
     returns: 'u64',
   },
   // C signature:
-  // uint64_t csv_parser_count_trusted_newlines(const uint8_t* data, uint64_t len);
-  csv_parser_count_trusted_newlines: {
-    args: ['buffer', 'buffer_length'],
-    returns: 'u64',
-  },
-  // C signature:
   // const char* csv_regex_validate(const uint8_t* pattern, uint64_t pattern_len);
   csv_regex_validate: {
     args: ['buffer', 'buffer_length'],

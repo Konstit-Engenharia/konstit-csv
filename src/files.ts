@@ -20,7 +20,6 @@ import {
 } from './native.js';
 import {
   delimiterByte,
-  normalizeChunk,
   prepareCsvBufferInput,
   rejectSelectedColumns,
 } from './normalize.js';
@@ -80,30 +79,6 @@ export function parseCsvBuffer(
   } finally {
     batch.close();
   }
-}
-
-/**
- * Count rows in bytes known to contain one record per physical line.
- *
- * This is a structural newline counter rather than a CSV parser: newlines in
- * quoted fields are counted as row boundaries. The native counter counts each
- * LF byte; a final byte other than LF or CR adds one unterminated row. Thus a
- * CRLF ending counts once through its LF, while a standalone CR is not a row
- * separator. Use it only for trusted newline-delimited data.
- *
- * @param buffer Newline-delimited bytes. Typed-array views are counted from their visible byte range.
- * @returns The number of physical lines, represented as a safe JavaScript number.
- * @throws If the count cannot be represented safely as a JavaScript number.
- */
-export function countTrustedNewlineRows(buffer: NodeJS.TypedArray | DataView): number {
-  if (buffer.byteLength === 0) {
-    return 0;
-  }
-  const input = normalizeChunk(buffer);
-  return u64ToSafeNumber(
-    native.symbols.csv_parser_count_trusted_newlines(input, input),
-    'CSV newline row count',
-  );
 }
 
 /**

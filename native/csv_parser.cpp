@@ -538,29 +538,6 @@ HWY_ATTR bool scan_csv_row_ends(const uint8_t* data, size_t len, uint8_t delimit
   return true;
 }
 
-HWY_ATTR uint64_t count_trusted_newlines(const uint8_t* data, size_t len) {
-  if (data == nullptr || len == 0) {
-    return 0;
-  }
-
-  const hn::ScalableTag<uint8_t> du8;
-  const size_t lanes = hn::Lanes(du8);
-  const auto newline = hn::Set(du8, static_cast<uint8_t>('\n'));
-  uint64_t rows = 0;
-  size_t i = 0;
-  for (; i + lanes <= len; i += lanes) {
-    const auto bytes = hn::LoadU(du8, data + i);
-    rows += static_cast<uint64_t>(hn::CountTrue(du8, hn::Eq(bytes, newline)));
-  }
-  for (; i < len; ++i) {
-    rows += data[i] == '\n' ? 1 : 0;
-  }
-  if (data[len - 1] != '\n' && data[len - 1] != '\r') {
-    ++rows;
-  }
-  return rows;
-}
-
 std::unique_ptr<csv_split_offsets_batch> find_csv_safe_split_offsets(const char* path, size_t shard_count,
                                                                      uint8_t delimiter, bool strip_utf8_bom) {
   if (path == nullptr || path[0] == '\0' || shard_count == 0 || delimiter == 0 || delimiter == '\n' ||
@@ -4491,14 +4468,6 @@ CSV_EXPORT uint64_t csv_parser_write_count(void* parser, const uint8_t* data, ui
   }
 
   return csv_native::checked_parser(parser)->write_count(data, static_cast<size_t>(len), final);
-}
-
-CSV_EXPORT uint64_t csv_parser_count_trusted_newlines(const uint8_t* data, uint64_t len) {
-  if (len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-    return 0;
-  }
-
-  return csv_native::count_trusted_newlines(data, static_cast<size_t>(len));
 }
 
 CSV_EXPORT void* csv_parser_find_split_offsets_v2(const char* path, uint64_t shard_count, uint8_t delimiter,

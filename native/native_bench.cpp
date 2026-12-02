@@ -21,7 +21,6 @@ void* csv_parser_write_projected_batch(void* parser, const uint8_t* data, uint64
                                        uint32_t filter_column, const uint8_t* filter_value, uint64_t filter_value_len);
 void* csv_parser_find_split_offsets(const char* path, uint64_t shard_count, uint8_t delimiter);
 uint64_t csv_parser_write_count(void* parser, const uint8_t* data, uint64_t len, bool final);
-uint64_t csv_parser_count_trusted_newlines(const uint8_t* data, uint64_t len);
 uint64_t csv_parser_write_count_where_equals(void* parser, const uint8_t* data, uint64_t len, bool final,
                                              uint32_t filter_column, const uint8_t* filter_value,
                                              uint64_t filter_value_len);
@@ -190,14 +189,6 @@ void bench_count() {
   consume(rows);
 }
 
-void bench_trusted_count() {
-  const uint64_t rows = csv_parser_count_trusted_newlines(g_input.data(), g_input.size());
-  if (rows == 0) {
-    fail("trusted count returned 0 rows");
-  }
-  consume(rows);
-}
-
 void bench_filter_count() {
   void* parser = new_parser();
   const uint64_t rows = csv_parser_write_count_where_equals(parser, g_input.data(), g_input.size(), true, filter_column,
@@ -306,7 +297,6 @@ int main() {
   mitata::runner runner;
   auto* count = runner.bench("native count", bench_count);
   count->baseline();
-  runner.bench("native trusted count", bench_trusted_count);
   runner.bench("native filter count", bench_filter_count);
   runner.bench("native binary batch", bench_binary_batch);
   // Compares portable Latin-1 SIMD decoding with the UTF-8 materialization baseline on the same bytes.

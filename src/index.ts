@@ -58,6 +58,6 @@ export type {
 
 export { csv } from './api.js';
 export { NativeCsvBatch, NativeCsvRawRecordBatch, NativeCsvRowView } from './batches.js';
-export { countCsvFile, countTrustedNewlineRows, parseCsvBuffer, parseCsvFile, parseCsvFileProjected } from './files.js';
+export { countCsvFile, parseCsvBuffer, parseCsvFile, parseCsvFileProjected } from './files.js';
 export { defineCountOptions, defineRowsOptions } from './options.js';
 export { NativeCsvParser } from './parser.js';

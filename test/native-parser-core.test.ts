@@ -4,7 +4,6 @@ import {
   test,
 } from 'bun:test';
 import {
-  countTrustedNewlineRows,
   NativeCsvParser,
   parseCsvBuffer,
 } from '../src/index.ts';
@@ -83,28 +82,6 @@ describe('NativeCsvParser core parsing', () => {
     count += parser.writeCount(input.subarray(0, 8));
     count += parser.writeCount(input.subarray(8), true);
     expect(count).toBe(3);
-  });
-
-  test('counts trusted newline-delimited rows without CSV quote parsing', () => {
-    expect(countTrustedNewlineRows(readCsvFixture('native/trusted-lf-rows.csv'))).toBe(3);
-    expect(countTrustedNewlineRows(readCsvFixture('native/trusted-crlf-rows.csv'))).toBe(2);
-    expect(countTrustedNewlineRows(Buffer.alloc(0))).toBe(0);
-  });
-
-  test('counts trusted newlines across SIMD boundaries and typed-array views', () => {
-    const newlineOffsets = [0, 15, 16, 31, 32, 63, 64, 127];
-    const backing = Buffer.alloc(134, 'x');
-    const input = backing.subarray(2, 132);
-    backing[1] = 0x0a;
-    backing[132] = 0x0a;
-    for (const offset of newlineOffsets) {
-      input[offset] = 0x0a;
-    }
-
-    expect(countTrustedNewlineRows(input)).toBe(newlineOffsets.length + 1);
-    expect(countTrustedNewlineRows(new Uint8Array(input.buffer, input.byteOffset, input.byteLength))).toBe(
-      newlineOffsets.length + 1,
-    );
   });
 
   test('counts quote-aware rows across every two-chunk split', () => {
