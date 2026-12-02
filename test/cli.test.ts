@@ -1102,23 +1102,16 @@ describe('csv CLI', () => {
     expect(tied.exitCode).toBe(0);
     expect(JSON.parse(tied.stdout.toString())).toMatchObject({
       explanation: { encoding: 'Identified by a byte-order mark (BOM)', delimiter: 'Ambiguous between "," and "\\t"' },
+      delimiterReason: 'Ambiguous between "," and "\\t"',
       sampledRecords: null,
       minRecordColumns: null,
       maxRecordColumns: null,
     });
-    const explicit = await runCli('probe', tsv, '--encoding', 'utf8', '--delimiter', ',', '--explain', '--json');
+    const explicit = await runCli('probe', tsv, '--encoding', 'utf8', '--delimiter', ',', '--json');
+    expect(explicit.exitCode).toBe(0);
     expect(JSON.parse(explicit.stdout.toString())).toMatchObject({
       explanation: { encoding: 'Set by --encoding', delimiter: 'Set by --delimiter' },
     });
-
-    const compact = await runCli('probe', tsv, '--no-explain');
-    expect(compact.exitCode).toBe(0);
-    expect(compact.stdout.toString()).not.toContain(' detail:');
-    const compactJson = await runCli('probe', ambiguous, '--no-explain', '--json');
-    expect(compactJson.exitCode).toBe(0);
-    const report = JSON.parse(compactJson.stdout.toString());
-    expect(report).not.toHaveProperty('explanation');
-    expect(report).toHaveProperty('delimiterReason', 'Ambiguous between "," and "\\t"');
   });
 
   test('probe profiles complete logical records, including width changes beyond the inference rows', async () => {
@@ -1151,6 +1144,10 @@ describe('csv CLI', () => {
     const help = await runCli('probe', '--help');
     expect(help.exitCode).toBe(0);
     expect(help.stdout.toString()).toContain('Usage: csv probe [options] <path>');
+    for (const flag of ['--explain', '--no-explain']) {
+      expect(help.stdout.toString()).not.toContain(flag);
+      expectUsageError(await runCli('probe', 'one', flag), `unexpected argument '${flag}'`, 'probe');
+    }
     expectCommandError(await runCli('probe', join(temporaryDirectory, 'missing')), 'missing');
   });
 

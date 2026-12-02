@@ -51,7 +51,7 @@ export async function runProbe(args: ProbeArguments, { stdout, stderr }: Handler
       delimiter: args.delimiter,
       compression: args.compression,
       sampleSize: args.sampleSize,
-      explain: !args.noExplain,
+      explain: true,
     });
     if (args.json) {
       await stdout(`${JSON.stringify(result)}\n`);

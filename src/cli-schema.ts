@@ -283,13 +283,10 @@ const probe = command('probe', {
     compression,
     zipEntry,
     option('sample-size', sampleSize, { describe: 'Sample 1 B through 1 MiB of decompressed CSV (default: 64KiB)' }),
-    flag('explain', { describe: 'Show the evidence used to choose the encoding and delimiter (default)' }),
-    flag('no-explain', { describe: 'Hide encoding and delimiter evidence' }),
     flag('json', { describe: 'Emit the inspection as one JSON object' }),
   ],
   camelCaseArgs: true,
   handler: (args, context): Promise<number> => runProbe(args, context),
-  conflicts: [['explain', 'no-explain']],
   afterHelp:
     'Omit --zip-entry to see the ZIP tree. Select by exact path or Bun glob. For a nested ZIP, use nested.zip/path or nested.zip!/path.',
 });

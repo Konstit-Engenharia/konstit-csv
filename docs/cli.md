@@ -162,8 +162,7 @@ bunx @konstit/csv probe wide.csv --sample-size 1MiB
 
 The report includes encoding and delimiter evidence, including byte-order marks, ASCII-only samples,
 filename hints, and ambiguous separators. JSON reports include this evidence in an `explanation` object
-with `encoding` and `delimiter` messages. Use `--no-explain` to hide detection evidence. Undetermined
-delimiters still include the reason.
+with `encoding` and `delimiter` messages.
 
 `--json` prints one JSON object followed by a newline. For example, probing a file containing
 `id;qty\n1;4\n` produces the following fields (shown indented).
