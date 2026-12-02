@@ -3,6 +3,11 @@ import { parse } from 'csv-parse/sync';
 import csvParser from 'csv-parser';
 import { parseString } from 'fast-csv';
 import {
+  bench,
+  run as runBenchmarks,
+  summary,
+} from 'mitata';
+import {
   createReadStream,
   readFileSync,
 } from 'node:fs';
@@ -13,6 +18,7 @@ import { CSVParser } from 'turbocsv';
 import { csv } from '../../src/index.ts';
 
 const corpus = join(import.meta.dir, '../../corpus/turbocsv');
+const delimiter = ',';
 const firstNames = ['James', 'Mary', 'John', 'Patricia', 'Robert', 'Jennifer', 'Michael', 'Linda', 'William', 'Elizabeth'];
 const lastNames = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Garcia', 'Miller', 'Davis', 'Rodriguez', 'Martinez'];
 const genders = ['Male', 'Female', 'Other'];
@@ -48,7 +54,6 @@ interface Fixture {
   name: string;
   path: string;
   rows: number;
-  bytes: number;
   idColumn: string;
   hasQuotes: boolean;
 }
@@ -56,21 +61,23 @@ interface Fixture {
 export async function* comparisonFixtures(): AsyncGenerator<Fixture> {
   const smallName = 'benchmark-1k.csv';
   const smallPath = join(import.meta.dir, '../../corpus/bench', smallName);
-  yield { name: smallName, path: smallPath, rows: 1_000, bytes: Bun.file(smallPath).size, idColumn: 'id', hasQuotes: false };
+  yield { name: smallName, path: smallPath, rows: 1_000, idColumn: 'id', hasQuotes: false };
 
   for (const rows of [10_000, 100_000]) {
     const name = `benchmark-${rows / 1_000}k.csv`;
     const path = join(corpus, name);
     const file = Bun.file(path);
-    const bytes = await file.exists() ? file.size : await Bun.write(file, generateFixture(rows));
-    yield { name, path, rows, bytes, idColumn: 'id', hasQuotes: false };
+    if (!(await file.exists())) {
+      await Bun.write(file, generateFixture(rows));
+    }
+    yield { name, path, rows, idColumn: 'id', hasQuotes: false };
   }
   for (const rows of [100, 100_000]) {
     const name = `customers-${rows}.csv`;
     const path = join(corpus, name);
     const file = Bun.file(path);
     if (await file.exists()) {
-      yield { name, path, rows, bytes: file.size, idColumn: 'Index', hasQuotes: (await file.text()).includes('"') };
+      yield { name, path, rows, idColumn: 'Index', hasQuotes: (await file.text()).includes('"') };
     }
   }
 }
@@ -79,7 +86,7 @@ type Visit = (id: string | null | undefined) => void;
 type RecordRow = Record<string, string>;
 
 function readTurbo(path: string, fastMode: boolean, visit: Visit): void {
-  const parser = new CSVParser(path, { fastMode });
+  const parser = new CSVParser(path, { delimiter, fastMode });
   try {
     for (const row of parser) {
       visit(row.get(0));
@@ -98,13 +105,13 @@ interface ParserCase {
 }
 
 async function readBatches(path: string, visit: Visit, columns?: readonly number[]): Promise<void> {
-  for await (using batch of csv.batches(path, { encoding: 'utf8', columns, skipRows: 1 })) {
+  for await (using batch of csv.batches(path, { delimiter, encoding: 'utf8', columns, skipRows: 1 })) {
     batch.forEachRow((row) => visit(row.get(0)));
   }
 }
 
 async function readRows(path: string, visit: Visit, columns?: readonly number[]): Promise<void> {
-  for await (const batch of csv.rows(path, { encoding: 'utf8', columns, reuseArrays: true, skipRows: 1 })) {
+  for await (const batch of csv.rows(path, { delimiter, encoding: 'utf8', columns, reuseArrays: true, skipRows: 1 })) {
     for (const row of batch) {
       visit(row[0]);
     }
@@ -119,7 +126,7 @@ const parsers: readonly ParserCase[] = [
   {
     name: 'PapaParse',
     read({ path, idColumn }, visit) {
-      const { data, errors } = Papa.parse<RecordRow>(readFileSync(path, 'utf8'), { header: true, skipEmptyLines: true });
+      const { data, errors } = Papa.parse<RecordRow>(readFileSync(path, 'utf8'), { delimiter, header: true, skipEmptyLines: true });
       if (errors.length) {
         throw new Error(`PapaParse: ${errors[0]?.message}`);
       }
@@ -131,7 +138,7 @@ const parsers: readonly ParserCase[] = [
   {
     name: 'csv-parse (sync)',
     read({ path, idColumn }, visit) {
-      const records = parse<RecordRow>(readFileSync(path, 'utf8'), { columns: true, skip_empty_lines: true });
+      const records = parse<RecordRow>(readFileSync(path, 'utf8'), { delimiter, columns: true, skip_empty_lines: true });
       for (const row of records) {
         visit(row[idColumn]);
       }
@@ -142,7 +149,7 @@ const parsers: readonly ParserCase[] = [
     read({ path, idColumn }, visit) {
       return pipeline(
         createReadStream(path),
-        csvParser({}).on('data', (row: RecordRow) => visit(row[idColumn])),
+        csvParser({ separator: delimiter }).on('data', (row: RecordRow) => visit(row[idColumn])),
       );
     },
   },
@@ -150,7 +157,7 @@ const parsers: readonly ParserCase[] = [
     name: 'fast-csv',
     read({ path, idColumn }, visit) {
       return new Promise<void>((resolve, reject) => {
-        parseString(readFileSync(path, 'utf8'), { headers: true })
+        parseString(readFileSync(path, 'utf8'), { delimiter, headers: true })
           .on('data', (row: RecordRow) => visit(row[idColumn]))
           .once('error', reject)
           .once('end', resolve);
@@ -182,31 +189,17 @@ export function comparisonCases(fixture: Fixture): { name: string; run: () => Pr
   }));
 }
 
-if (import.meta.main) {
+export async function registerComparisonBenchmarks(): Promise<void> {
   for await (const fixture of comparisonFixtures()) {
-    const results = [];
-    for (const { name, run } of comparisonCases(fixture)) {
-      await run(); // Warm up before the five timed file reads.
-      const times = [];
-      for (let i = 0; i < 5; ++i) {
-        const start = performance.now();
-        await run();
-        times.push(performance.now() - start);
+    summary(() => {
+      for (const { name, run } of comparisonCases(fixture)) {
+        bench(`${fixture.name}: ${name}`, run);
       }
-      const middle = times.sort((a, b) => a - b).slice(1, -1);
-      const ms = middle.reduce((sum, time) => sum + time, 0) / middle.length;
-      results.push({ name, ms, throughput: fixture.bytes / (1024 ** 2) / (ms / 1000) });
-    }
-    results.sort((a, b) => a.ms - b.ms);
-    const fastestMs = Math.min(...results.map(({ ms }) => ms));
-    console.log(
-      `\n${fixture.name}: ${fixture.rows.toLocaleString()} data rows, ${fixture.bytes.toLocaleString()} bytes (mean of middle 3 runs)`,
-    );
-    console.table(results.map(({ name, ms, throughput }) => ({
-      'Parser': name,
-      'ms': ms.toFixed(2),
-      'MiB/s': throughput.toFixed(1),
-      'Time / fastest': `${(ms / fastestMs).toFixed(2)}×`,
-    })));
+    });
   }
+}
+
+if (import.meta.main) {
+  await registerComparisonBenchmarks();
+  await runBenchmarks({ throw: true, colors: true });
 }
