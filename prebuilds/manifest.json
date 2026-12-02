@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "source": {
+    "commit": "2e1bb30a9fd5c99481ce1dc81a2759896432c93f",
     "files": [
       ".github/workflows/update-prebuilds.yml",
       "CMakeLists.txt",
@@ -41,21 +42,24 @@
   "targets": [
     {
       "file": "darwin-arm64/libcsv_native.dylib",
-      "sha256": "78d97eabcba54ef44aa2d73eac7e0fef0517062e8d3a1b82a96a9296b6f6c326",
-      "size": 1264608,
-      "target": "darwin-arm64"
+      "sha256": "502d6e6888d4509894d0aee5c288ccc195939bf2e575feb76e679df21f185995",
+      "size": 1227184,
+      "target": "darwin-arm64",
+      "attestation": "provenance/darwin-arm64.json"
     },
     {
       "file": "darwin-x64/libcsv_native.dylib",
-      "sha256": "523b41975d145328992cae220ce839c19cb7278834dc6b2b89fb3232813fe1d3",
-      "size": 1324472,
-      "target": "darwin-x64"
+      "sha256": "e447cd01dbf9514d95c4b59b6b3eff1e8a7ffc3e4e8ef73cab76a8aa8296cdff",
+      "size": 1295800,
+      "target": "darwin-x64",
+      "attestation": "provenance/darwin-x64.json"
     },
     {
       "file": "linux-x64/libcsv_native.so",
-      "sha256": "27eaf16886352c67cbf1d4932fee2605af4ed566e54e30e35eb503e77cce450f",
-      "size": 1956808,
-      "target": "linux-x64"
+      "sha256": "342a4944cd2f60e6605e508ee41570a53ae2829d0a07849662958a6407c227c4",
+      "size": 1967888,
+      "target": "linux-x64",
+      "attestation": "provenance/linux-x64.json"
     }
   ]
 }
