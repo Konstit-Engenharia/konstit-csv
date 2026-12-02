@@ -5,6 +5,7 @@ import {
   spyOn,
   test,
 } from 'bun:test';
+import { rejects } from 'node:assert/strict';
 import {
   mkdtemp,
   rm,
@@ -117,7 +118,7 @@ test('feeds transformed rows through the native batch pipeline and checks the fi
   try {
     const first = await batches.next();
     expect(first.value?.[0]?.slice(0, 3)).toEqual(expected[0]);
-    await expect(Array.fromAsync(batches)).rejects.toThrow(/CRC32/);
+    await rejects(Array.fromAsync(batches), /CRC32/);
   } finally {
     await batches.return();
   }

@@ -16,6 +16,23 @@ import {
 } from './fixtures.ts';
 
 describe('csv high-level API', () => {
+  test('maps data rows using the unquoted header from a file', async () => {
+    const path = csvFixturePath('api/unquoted-name.csv');
+    const batches = await Array.fromAsync(csv.rows(path, { delimiter: ';', headers: true, mapped: true }));
+
+    expect(batches.flat()).toEqual([{ id: '1', name: 'Ana' }]);
+  });
+
+  test('streams every record from a headerless file in one-byte chunks', async () => {
+    const path = csvFixturePath('api/unquoted-people-no-header.csv');
+    const batches = await Array.fromAsync(csv.rows(path, { chunkSize: 1, delimiter: ';' }));
+
+    expect(batches.flat()).toEqual([
+      ['1', 'Ana', 'SP'],
+      ['2', 'Joao', 'RJ'],
+    ]);
+  });
+
   test('streams selected rows with equals filter', async () => {
     const path = csvFixturePath('api/quoted-people-sp-filter.csv');
     const batches: string[][][] = [];

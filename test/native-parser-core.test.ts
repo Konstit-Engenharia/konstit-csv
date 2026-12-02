@@ -42,6 +42,40 @@ describe('NativeCsvParser core parsing', () => {
     expect(parseCsvBuffer(input, { encoding: 'latin1' })).toEqual([['nome'], ['João'], ['Márcia']]);
   });
 
+  test('decodes an unquoted Latin-1 name beside an ASCII field', () => {
+    const input = readCsvFixture('native/latin1-one-name.csv');
+    using parser = new NativeCsvParser({ delimiter: ';', encoding: 'latin1' });
+
+    expect(parser.write(input, true)).toEqual([['1', 'João']]);
+  });
+
+  test('parses fully quoted semicolon records with a fixed column count', () => {
+    const input = readCsvFixture('native/quoted-semicolon-cities.csv');
+    using parser = new NativeCsvParser({ delimiter: ';', fixedColumns: 3, strict: true });
+
+    expect(parser.write(input, true)).toEqual([
+      ['id', 'name', 'city'],
+      ['1', 'Ana', 'Sao Paulo'],
+      ['2', 'Joao', 'Rio'],
+      ['3', 'Bia', 'Santos'],
+    ]);
+  });
+
+  test.each(
+    [
+      ['native/quoted-semicolon-header.csv', ';', ['id', 'uf']],
+      ['native/three-column-header.csv', ',', ['a', 'b', 'c']],
+    ] satisfies [fixture: string, delimiter: ',' | ';', expectedHeaders: string[]][],
+  )('validates header-only input from %s', (fixture, delimiter, expectedHeaders) => {
+    const input = readCsvFixture(fixture);
+    const options = { delimiter, expectedHeaders, requireHeader: true, strict: true };
+
+    expect(parseCsvBuffer(input, options)).toEqual([expectedHeaders]);
+    expect(() => parseCsvBuffer(input, { ...options, minDataRows: 1 })).toThrow(
+      'strict CSV schema error: expected at least 1 data row(s), got 0',
+    );
+  });
+
   test('counts rows without materializing fields', () => {
     using parser = new NativeCsvParser({ encoding: 'latin1' });
     const input = readCsvFixture('native/comma-multiline-count.csv');
