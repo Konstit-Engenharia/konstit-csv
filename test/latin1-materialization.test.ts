@@ -383,6 +383,27 @@ describe('private Latin1 row materialization compatibility', () => {
     expect(wideOffsets).not.toHaveBeenCalled();
   });
 
+  test('keeps packed UTF-8 fields at the short decode boundaries after recycling', async () => {
+    const input = [
+      ['keep', 'µ', '', 'A', 'é', 'a\0b'],
+      ['keep', 'µ', 'é'.repeat(12), `${'é'.repeat(12)}a`, 'é'.repeat(13), 'tail'],
+    ];
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      for (const fields of input) {
+        const record = fields.map((field) => `"${field}"`).join(';');
+        yield Buffer.from(`${record}\n`, 'latin1');
+      }
+    }
+    const rows = await Array.fromAsync(csv.rows(chunks(), {
+      encoding: 'latin1',
+      delimiter: ';',
+      fixedColumns: 6,
+      where: csv.column(0).equals('keep'),
+      transform: [csv.column(1).upper()],
+    }));
+    expect(rows.flat()).toEqual(input.map((row) => ['keep', 'Μ', ...row.slice(2)]));
+  });
+
   test('mixed transform chains, projected rows and unsupported filters use the generic materializer', async () => {
     const where = csv.column(0).equals('1');
     const clean = csv.column(2).trim().upper().unaccent();

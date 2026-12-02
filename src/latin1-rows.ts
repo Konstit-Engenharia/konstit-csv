@@ -1,3 +1,4 @@
+import { CString } from 'bun:ffi';
 import { isAscii } from 'node:buffer';
 import { BatchPipeline } from './batch-pipeline.js';
 import {
@@ -51,6 +52,7 @@ import type {
 // Bound the backing string retained by a single sliced field.
 const WINDOW_BYTES = 1024;
 const MAX_FIELD_BYTES_FOR_WINDOW_REFILL = 64;
+const MAX_CSTRING_FIELD_BYTES = 24;
 
 type Latin1RowsOptions =
   & Pick<
@@ -235,9 +237,10 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[], compa
   }
   const totalFields = u64ToSafeNumber(native.symbols.csv_batch_total_fields(batch), 'CSV batch field count');
   const dataLength = u64ToSafeNumber(native.symbols.csv_batch_data_len(batch), 'CSV batch data length');
-  const bytes = dataLength === 0
+  const dataPointer = dataLength === 0 ? null : requirePtr(native.symbols.csv_batch_data_ptr(batch));
+  const bytes = dataPointer === null
     ? Buffer.alloc(0)
-    : Buffer.from(toArrayBuffer(requirePtr(native.symbols.csv_batch_data_ptr(batch)), 0, dataLength));
+    : Buffer.from(toArrayBuffer(dataPointer, 0, dataLength));
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const rowOffsets = new Uint32Array(
     toArrayBuffer(requirePtr(native.symbols.csv_batch_row_offsets_ptr(batch)), 0, (rowCount + 1) * 8),
@@ -272,7 +275,10 @@ function consumeLatin1Batch(batch: NativePointer, reusableRows?: CsvRow[], compa
         if (end < start) {
           throw new RangeError('CSV field span exceeds its backing range');
         }
-        row[column] = decodeMaterializedField(bytes, start, end, 'utf8');
+        const length = end - start;
+        row[column] = dataPointer !== null && length >= 3 && length <= MAX_CSTRING_FIELD_BYTES
+          ? new CString(dataPointer, start, length)
+          : decodeMaterializedField(bytes, start, end, 'utf8');
         start = end;
       }
       if (existing === undefined) {
