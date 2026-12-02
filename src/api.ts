@@ -3,6 +3,7 @@ import {
   type MappedRowLayout,
   type NativeCsvBatch,
   type NativeCsvRawRecordBatch,
+  utf8BatchSlices,
 } from './batches.js';
 import {
   type CsvFileInput,
@@ -408,6 +409,10 @@ async function* iteratePreparedRows(
     let rows: CsvRow[] | CsvMappedRow[];
     {
       using nativeBatch = batch;
+      if (maxBatchRows !== undefined && input.parserEncoding === 'utf8' && nativeBatch.rowCount > maxBatchRows) {
+        yield* nativeBatch[utf8BatchSlices](maxBatchRows, layout);
+        continue;
+      }
       rows = layout === undefined ? nativeBatch.rowsInto(reusableRows ?? []) : nativeBatch[mappedBatchRows](layout, 'utf8');
     }
     if (maxBatchRows !== undefined && rows.length > maxBatchRows) {

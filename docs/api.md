@@ -37,7 +37,7 @@ the batch and its row arrays. Treat both as read-only and finish using them befo
 Use `row.slice()` to keep a row or retain individual field strings directly.
 
 Set `maxBatchRows: 1024` to yield at most 1,024 owned rows per batch. The cap is a positive safe integer and works
-independently of the input byte `chunkSize`. The Latin-1 owned-array fast path materializes one slice at a time.
+independently of the input byte `chunkSize`. The UTF-8 path and the Latin-1 owned-array fast path materialize one slice at a time.
 Use `maxBatchRows` with `reuseArrays` disabled.
 
 `columns` preserves the requested output order. It takes zero-based physical input indexes by default.

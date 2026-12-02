@@ -32,6 +32,7 @@ import type {
 
 const visitBatchRows = Symbol('visitBatchRows');
 export const mappedBatchRows = Symbol('mappedBatchRows');
+export const utf8BatchSlices = Symbol('utf8BatchSlices');
 export const recycleBatch = Symbol('recycleBatch');
 
 export interface MappedRowLayout {
@@ -425,6 +426,129 @@ export class NativeCsvBatch {
     }
 
     return target;
+  }
+
+  /** Borrow the batch across slices. The caller disposes it if iteration ends early. */
+  *[utf8BatchSlices](maxBatchRows: number, layout?: MappedRowLayout): Generator<CsvRow[] | CsvMappedRow[], void> {
+    if (layout !== undefined) {
+      yield* this.#mappedUtf8Slices(maxBatchRows, layout);
+      return;
+    }
+    const rowCount = this.rowCount;
+    const totalFields = this.totalFields;
+    const rowOffsetWords = this.#rowOffsetWordsView();
+    const fieldOffsetWords = this.#fieldOffsetWordsView();
+    const data = this.data();
+    const dataLength = data.byteLength;
+    // Carry the decoded window and its byte boundaries across yields.
+    let windowStart = 0;
+    let windowEnd = 0;
+    let text = '';
+    let byteIndexed = true;
+    let utf16Offsets: Int16Array | undefined;
+    const flags = native.symbols.csv_batch_quoted_rows_ptr(this.#requireHandle());
+    const quotedRows = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
+    let fieldStart = offsetAt(rowOffsetWords, 0, 0, totalFields);
+    let start = offsetAt(fieldOffsetWords, fieldStart, 'field offset', dataLength);
+
+    for (let first = 0; first < rowCount; first += maxBatchRows) {
+      const stop = Math.min(first + maxBatchRows, rowCount);
+      // oxlint-disable-next-line unicorn/no-new-array -- Allocate the slice at its final row count.
+      const rows = new Array<CsvRow>(stop - first);
+      for (let rowIndex = first; rowIndex < stop; ++rowIndex) {
+        const fieldEnd = offsetAt(rowOffsetWords, rowIndex + 1, rowIndex, totalFields);
+        const row = prepareRow(undefined, fieldEnd - fieldStart);
+        // In a quoted span, the opening quote, closing quote and terminator surround the payload.
+        const leading = quotedRows?.[rowIndex] ?? 0;
+        const trailing = leading * 2;
+        for (let fieldIndex = fieldStart; fieldIndex < fieldEnd; ++fieldIndex) {
+          const rawEnd = offsetAt(fieldOffsetWords, fieldIndex + 1, 'field offset', dataLength);
+          const end = rawEnd - trailing;
+          start += leading;
+          const column = fieldIndex - fieldStart;
+          const length = end - start;
+          let value: string | undefined;
+          if (length > 2 && length <= MAX_WINDOW_FIELD_BYTES) {
+            if (start < windowStart || end > windowEnd) {
+              windowStart = start;
+              windowEnd = utf8WindowEnd(data, start);
+              text = decodeMaterializedField(data, start, windowEnd, 'utf8');
+              // UTF-8 decoding emits at most one UTF-16 unit per input byte.
+              // Equal lengths mean every field boundary maps directly, including lone invalid bytes.
+              byteIndexed = text.length === windowEnd - start;
+              if (!byteIndexed) {
+                utf16Offsets ??= new Int16Array(WINDOW_BYTES + 1);
+                if (!indexUtf16Boundaries(data.subarray(start, windowEnd), utf16Offsets)) {
+                  text = '';
+                }
+              }
+            }
+            const from = start - windowStart;
+            const to = end - windowStart;
+            if (byteIndexed) {
+              value = text.slice(from, to);
+            } else if (text.length > 0 && utf16Offsets !== undefined) {
+              const first = utf16Offsets[from] ?? -1;
+              const last = utf16Offsets[to] ?? -1;
+              if (first >= 0 && last >= 0) {
+                value = text.slice(first, last);
+              }
+            }
+          }
+          row[column] = value ?? decodeMaterializedField(data, start, end, 'utf8');
+          start = rawEnd;
+        }
+        rows[rowIndex - first] = row;
+        fieldStart = fieldEnd;
+      }
+      if (stop === rowCount) {
+        this.close();
+      }
+      yield rows;
+    }
+  }
+
+  *#mappedUtf8Slices(maxBatchRows: number, { keys, template }: MappedRowLayout): Generator<CsvMappedRow[], void> {
+    const rowCount = this.rowCount;
+    const totalFields = this.totalFields;
+    const rowOffsetWords = this.#rowOffsetWordsView();
+    const fieldOffsetWords = this.#fieldOffsetWordsView();
+    const data = this.data();
+    const dataLength = data.byteLength;
+    const flags = native.symbols.csv_batch_quoted_rows_ptr(this.#requireHandle());
+    const storageFlags = flags === null ? undefined : new Uint8Array(toArrayBuffer(flags, 0, rowCount));
+    let fieldStart = offsetAt(rowOffsetWords, 0, 0, totalFields);
+    let start = offsetAt(fieldOffsetWords, fieldStart, 'field offset', dataLength);
+    for (let first = 0; first < rowCount; first += maxBatchRows) {
+      const stop = Math.min(first + maxBatchRows, rowCount);
+      // oxlint-disable-next-line unicorn/no-new-array -- Allocate the slice at its final row count.
+      const rows = new Array<CsvMappedRow>(stop - first);
+      for (let rowIndex = first; rowIndex < stop; ++rowIndex) {
+        const row: Record<string, string> = template === undefined ? {} : { ...template };
+        const fieldEnd = offsetAt(rowOffsetWords, rowIndex + 1, rowIndex, totalFields);
+        const available = Math.min(keys.length, fieldEnd - fieldStart);
+        const leading = storageFlags?.[rowIndex] === RowStorage.QuotedSpan ? 1 : 0;
+        const trailing = leading * 2;
+        let column = 0;
+        for (; column < available; ++column) {
+          const rawEnd = offsetAt(fieldOffsetWords, fieldStart + column + 1, 'field offset', dataLength);
+          row[keys[column] as string] = decodeMaterializedField(data, start + leading, rawEnd - trailing, 'utf8');
+          start = rawEnd;
+        }
+        for (; column < keys.length; ++column) {
+          row[keys[column] as string] = '';
+        }
+        if (fieldStart + available < fieldEnd) {
+          start = offsetAt(fieldOffsetWords, fieldEnd, 'field offset', dataLength);
+        }
+        rows[rowIndex - first] = row;
+        fieldStart = fieldEnd;
+      }
+      if (stop === rowCount) {
+        this.close();
+      }
+      yield rows;
+    }
   }
 
   [mappedBatchRows](layout: MappedRowLayout, encoding: 'latin1' | 'utf8'): CsvMappedRow[] {
