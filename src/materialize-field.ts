@@ -1,3 +1,8 @@
+import type {
+  CsvMappedRow,
+  CsvRow,
+} from './types.js';
+
 const LATIN1_SINGLE: readonly string[] = Array.from({ length: 256 }, (_, byte) => String.fromCharCode(byte));
 // Bun's encoding-specific Buffer method copies just the requested byte range.
 type BufferSlice = (this: Buffer, start: number, end: number) => string;
@@ -20,6 +25,12 @@ export function prepareRow(row: string[] | undefined, width: number): string[] {
   }
   row.length = width;
   return row;
+}
+
+export function* sliceRowBatch(rows: CsvRow[] | CsvMappedRow[], maxBatchRows: number): Generator<CsvRow[] | CsvMappedRow[], void> {
+  for (let first = 0; first < rows.length; first += maxBatchRows) {
+    yield rows.slice(first, first + maxBatchRows);
+  }
 }
 
 export function latin1Pair(key: number): string {

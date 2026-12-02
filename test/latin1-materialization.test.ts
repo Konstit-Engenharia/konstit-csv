@@ -51,6 +51,80 @@ afterAll(async () => {
 });
 
 describe('serial csv.rows array ownership', () => {
+  test('limits owned Latin-1 yields and recycles native storage before the last slice or on return', async () => {
+    const input = [['keep', 'è'], ['drop', 'bad'], ['keep', 'µ'], ['keep', 'tail']];
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      const text = input.map((row) => row.map((field) => `"${field}"`).join(';')).join('\n');
+      yield Buffer.from(`${text}\n`, 'latin1');
+    }
+    const options = {
+      delimiter: ';',
+      encoding: 'latin1',
+      fixedColumns: 2,
+      where: csv.column(0).equals('keep'),
+      transform: [csv.column(1).upper()],
+      maxBatchRows: 2,
+    } as const;
+    using recycle = spyOn(native.symbols, 'csv_parser_recycle_batch');
+    const batches = csv.rows(chunks(), options);
+    try {
+      const first = await batches.next();
+      expect(first.value).toEqual([['keep', 'È'], ['keep', 'Μ']]);
+      expect(recycle).toHaveBeenCalledTimes(0);
+      const last = await batches.next();
+      expect(last.value).toEqual([['keep', 'TAIL']]);
+      expect(recycle).toHaveBeenCalledTimes(1);
+      expect(first.value).toEqual([['keep', 'È'], ['keep', 'Μ']]);
+    } finally {
+      await batches.return();
+    }
+    const limited = await Array.fromAsync(csv.rows(chunks(), { ...options, limit: 2, maxBatchRows: 1 }));
+    expect(limited).toEqual([[['keep', 'È']], [['keep', 'Μ']]]);
+    recycle.mockClear();
+    const partial = csv.rows(chunks(), options);
+    try {
+      expect((await partial.next()).value).toHaveLength(2);
+      expect(recycle).toHaveBeenCalledTimes(0);
+    } finally {
+      await partial.return();
+    }
+    expect(recycle).toHaveBeenCalledTimes(1);
+  });
+
+  test('limits projected, mapped, and strict row yields', async () => {
+    const path = join(directory, 'row-slices.csv');
+    await Bun.write(path, 'id;name\n1;Ada\n2;Grace\n3;Linus');
+    expect(
+      await Array.fromAsync(csv.rows(path, {
+        encoding: 'utf8',
+        delimiter: ';',
+        headers: true,
+        columns: ['name'],
+        maxBatchRows: 2,
+      })),
+    ).toEqual([[['Ada'], ['Grace']], [['Linus']]]);
+    for (const encoding of ['latin1', 'utf8'] as const) {
+      expect(
+        await Array.fromAsync(csv.rows(path, {
+          encoding,
+          delimiter: ';',
+          headers: true,
+          mapped: true,
+          strict: true,
+          maxBatchRows: 1,
+          limit: 2,
+        })),
+      ).toEqual([[{ id: '1', name: 'Ada' }], [{ id: '2', name: 'Grace' }]]);
+    }
+  });
+
+  test('rejects invalid batch row caps and caps on reusable rows', () => {
+    for (const maxBatchRows of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => csv.rows(bytesPath, { maxBatchRows })).toThrow('maxBatchRows must be a positive safe integer');
+    }
+    expect(() => csv.rows(bytesPath, { reuseArrays: true, maxBatchRows: 1 })).toThrow('maxBatchRows requires owned rows');
+  });
+
   test('recycles Latin-1 batch storage before yielding arrays and mapped rows', async () => {
     const first = 'São Paulo';
     const second = 'João Pessoa';

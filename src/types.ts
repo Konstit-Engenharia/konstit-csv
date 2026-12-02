@@ -565,6 +565,8 @@ export type CsvIndexedRowsBaseOptions =
     readonly mapped?: false;
     /** Refill the batch and its row arrays across iterations. Copy any row you want to keep. Defaults to false. */
     readonly reuseArrays?: boolean;
+    /** Maximum owned rows per yield, independent of `chunkSize`. Use a positive safe integer with `reuseArrays` disabled. */
+    readonly maxBatchRows?: number;
   };
 
 /** Options for streaming materialized rows in file order. */
@@ -607,6 +609,8 @@ type CsvNamedRowsCoreOptions<THeaders extends CsvHeaderSource, TMapped extends b
       | undefined;
     /** Refill batches and rows in array mode. Copy rows that need to outlive the current batch. Defaults to false. */
     readonly reuseArrays?: TMapped extends true ? false : boolean;
+    /** Maximum owned rows per yield, independent of `chunkSize`. Use a positive safe integer with `reuseArrays` disabled. */
+    readonly maxBatchRows?: number;
   };
 
 type CsvNamedColumns<TColumns> = {

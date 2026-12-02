@@ -27,6 +27,7 @@ import {
   canUseFilteredLatin1Cleanup,
   latin1Rows,
 } from './latin1-rows.js';
+import { sliceRowBatch } from './materialize-field.js';
 import { latin1RowsParser } from './native.js';
 import {
   MAX_COLUMN_INDEX,
@@ -196,6 +197,15 @@ export function rows(
   }
   if (options.mapped === true && options.headers === undefined) {
     throw new TypeError('mapped rows require headers');
+  }
+  const maxBatchRows = options.maxBatchRows;
+  if (maxBatchRows !== undefined) {
+    if (!Number.isSafeInteger(maxBatchRows) || maxBatchRows < 1) {
+      throw new RangeError('maxBatchRows must be a positive safe integer');
+    }
+    if (options.reuseArrays === true) {
+      throw new TypeError('maxBatchRows requires owned rows');
+    }
   }
   return options.headers === undefined ? iterateRows(path, snapshotCsvOptions(options)) : rowsWithHeaders(path, options);
 }
@@ -393,13 +403,18 @@ async function* iteratePreparedRows(
     canPipeline ? 'pipelined-rows' : 'rows',
   );
   const batches = canPipeline ? parseUtf8RowBatches(input, parser, options.limit) : parseFileChunks(input, parser, options.limit);
+  const maxBatchRows = options.maxBatchRows;
   for await (const batch of batches) {
     let rows: CsvRow[] | CsvMappedRow[];
     {
       using nativeBatch = batch;
       rows = layout === undefined ? nativeBatch.rowsInto(reusableRows ?? []) : nativeBatch[mappedBatchRows](layout, 'utf8');
     }
-    yield rows;
+    if (maxBatchRows !== undefined && rows.length > maxBatchRows) {
+      yield* sliceRowBatch(rows, maxBatchRows);
+    } else {
+      yield rows;
+    }
   }
 }
 
