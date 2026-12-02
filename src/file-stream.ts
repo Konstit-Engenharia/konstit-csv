@@ -82,8 +82,8 @@ export interface CsvFileInput extends AsyncDisposable {
   readonly delimiter: CsvDelimiter;
   /** Encoding expected by the native parser after any stream transcoding. */
   readonly parserEncoding: 'utf8' | 'latin1';
-  /** Whether the input is large enough to start the native batch pipeline. */
-  readonly canParseAhead?: boolean;
+  /** True when the input is large enough, undefined when parse-ahead is unavailable. */
+  readonly canParseAhead?: boolean | undefined;
   chunks(): AsyncIterable<Uint8Array>;
 }
 
@@ -138,7 +138,7 @@ export async function prepareCsvFileInput(
   // The encoding probe needs the original bytes after decompression.
   const inputEncoding = autoEncoding ? 'utf8' : resolveInputEncoding(options.encoding, configuredDelimiter);
   const parserEncoding = typeof inputEncoding === 'string' ? inputEncoding : 'utf8';
-  const readAhead = readMode === 'read-ahead' && typeof path === 'string' && (autoEncoding || parserEncoding === 'latin1')
+  const readAhead = readMode === 'read-ahead' && typeof path === 'string' && typeof inputEncoding === 'string'
       && chunkSize >= MIN_PARSE_AHEAD_CHUNK_BYTES
     ? { minimumParseAheadBytes: Math.max(MIN_PARSE_AHEAD_FILE_BYTES, 2 * chunkSize), canParseAhead: false }
     : undefined;
@@ -218,7 +218,7 @@ export async function prepareCsvFileInput(
     const replay = replayCsvFileChunks(bufferedChunks, iterator);
     return typeof replayEncoding === 'string'
       ? new PreparedCsvFileInput(delimiter, replayEncoding, replay, readAhead, iterator)
-      : new PreparedCsvFileInput(delimiter, 'utf8', transcodeCsvChunks(replay, replayEncoding), readAhead, iterator);
+      : new PreparedCsvFileInput(delimiter, 'utf8', transcodeCsvChunks(replay, replayEncoding), undefined, iterator);
   } catch (error) {
     await closeCsvFileIterator(iterator);
     throw error;
@@ -250,8 +250,8 @@ class PreparedCsvFileInput implements CsvFileInput {
     this.#readAhead = readAhead;
   }
 
-  get canParseAhead(): boolean {
-    return this.#readAhead?.canParseAhead === true;
+  get canParseAhead(): boolean | undefined {
+    return this.#readAhead?.canParseAhead;
   }
 
   /** Inspect an input prefix and put back the bytes that the data parser needs to see. */

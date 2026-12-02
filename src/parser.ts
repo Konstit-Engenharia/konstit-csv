@@ -1,3 +1,4 @@
+import { BatchPipeline } from './batch-pipeline.js';
 import {
   NativeCsvBatch,
   NativeCsvRawRecordBatch,
@@ -119,14 +120,30 @@ export async function readCsvHeader(
   return { value: { names, record: parser[physicalRows]() }, replay: prefix() };
 }
 
+type OpenParseAhead<TBatch> = (
+  chunks: AsyncIterator<Uint8Array, void>,
+  first: Uint8Array,
+  limit: number | undefined,
+) => AsyncGenerator<TBatch, void> | undefined;
+
 export async function* parseFileChunks<TBatch extends NativeCsvBatch | NativeCsvRawRecordBatch>(
   input: CsvFileInput,
   parser: { writeBatch(chunk: Uint8Array, final?: boolean): TBatch; },
   limit: number | undefined,
+  openParseAhead?: OpenParseAhead<TBatch>,
 ): AsyncGenerator<TBatch, void> {
   let remaining = limit;
   if (remaining !== 0) {
-    for await (const chunk of input.chunks()) {
+    const cursor = input.chunks()[Symbol.asyncIterator]();
+    for await (const chunk of { [Symbol.asyncIterator]: () => cursor }) {
+      if (openParseAhead !== undefined && input.canParseAhead) {
+        const ahead = openParseAhead(cursor, chunk, remaining);
+        openParseAhead = undefined;
+        if (ahead !== undefined) {
+          yield* ahead;
+          return;
+        }
+      }
       const batch = parser.writeBatch(chunk);
       const count = batch.rowCount;
       if (remaining !== undefined) {
@@ -155,6 +172,14 @@ export async function* parseFileChunks<TBatch extends NativeCsvBatch | NativeCsv
   } else {
     final.close();
   }
+}
+
+export function parseUtf8RowBatches(
+  input: CsvFileInput,
+  parser: NativeCsvParser,
+  limit: number | undefined,
+): AsyncGenerator<NativeCsvBatch, void> {
+  return parseFileChunks(input, parser, limit, (chunks, first, remaining) => parser[openPipeline](chunks, first, remaining));
 }
 
 export async function* parseRawRecordChunks(
@@ -209,7 +234,7 @@ export function createPreparedParser(
   columns?: CsvColumns,
   program?: readonly CsvNativeFilterProgramEntry[],
   transform?: readonly CsvTransform[],
-  output: 'batches' | 'rows' = 'batches',
+  output: 'batches' | 'rows' | 'pipelined-rows' = 'batches',
 ): NativeCsvParser {
   // Some callers validate or project the full batch during materialization.
   if (options.columns !== columns) {
@@ -373,6 +398,8 @@ function createNativeCsvParser(options: CsvParserOptions, delimiter: CsvDelimite
 
 const createSchemaParser = Symbol('createSchemaParser');
 const physicalRows = Symbol('physicalRows');
+const prepareForPipeline = Symbol('prepareForPipeline');
+const openPipeline = Symbol('openPipeline');
 
 interface ConfiguredParser {
   handle: NativePointer;
@@ -420,9 +447,11 @@ export class NativeCsvParser {
   #detection: DelimiterDetection | undefined;
   readonly #validator: CsvStrictSchemaValidator | undefined;
 
-  static [createSchemaParser](options: NativeCsvParserOptions, output: 'batches' | 'rows'): NativeCsvParser {
-    const parser = new NativeCsvParser(options);
-    if (output === 'rows' && !options.strict && options.transform?.length) {
+  static [createSchemaParser](options: NativeCsvParserOptions, output: 'batches' | 'rows' | 'pipelined-rows'): NativeCsvParser {
+    // The worker needs a prepared writer, including for whole rows without filters or transforms.
+    const settings = output === 'pipelined-rows' ? { ...options, [prepareForPipeline]: true } : options;
+    const parser = new NativeCsvParser(settings);
+    if (output !== 'batches' && !options.strict && options.transform?.length) {
       native.symbols.csv_parser_enable_transformed_quoted_spans(parser.#requireHandle());
     }
     return parser;
@@ -455,7 +484,7 @@ export class NativeCsvParser {
       throw new Error('strict CSV validation requires the default quote and record delimiter settings');
     }
     const prepared = strict || options.maxRecordBytes !== undefined || customDialect || columns !== undefined || program !== undefined
-      || Boolean(transforms?.length);
+      || Boolean(transforms?.length) || prepareForPipeline in options;
     const configure = prepared ? configureNativeWriter(columns, program) : undefined;
     const transformColumns = automatic && columns !== undefined ? [...columns] : columns;
     const open = (delimiter: CsvDelimiter): ConfiguredParser => {
@@ -552,6 +581,29 @@ export class NativeCsvParser {
     } catch (error) {
       result.close();
       throw error;
+    }
+  }
+
+  [openPipeline](
+    chunks: AsyncIterator<Uint8Array, void>,
+    first: Uint8Array,
+    limit: number | undefined,
+  ): AsyncGenerator<NativeCsvBatch, void> | undefined {
+    const pipeline = BatchPipeline.start(this.#requireHandle(), this);
+    return pipeline === undefined ? undefined : this.#readPipeline(pipeline, chunks, first, limit);
+  }
+
+  async *#readPipeline(
+    ahead: BatchPipeline,
+    chunks: AsyncIterator<Uint8Array, void>,
+    first: Uint8Array,
+    limit: number | undefined,
+  ): AsyncGenerator<NativeCsvBatch, void> {
+    using pipeline = ahead;
+    const validate = this.#validator === undefined ? undefined : (final: boolean) => this.#validateSchema(final);
+    const finishAtLimit = () => this.writeBatch(EMPTY_BUFFER, true).close();
+    for await (const batch of pipeline.batches(chunks, first, limit, validate, finishAtLimit)) {
+      yield new NativeCsvBatch(batch);
     }
   }
 

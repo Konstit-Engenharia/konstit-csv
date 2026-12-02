@@ -42,6 +42,7 @@ import {
   createPreparedParser,
   parseFileChunks,
   parseRawRecordChunks,
+  parseUtf8RowBatches,
   readCsvHeader,
   validateRowSelection,
 } from './parser.js';
@@ -383,8 +384,16 @@ async function* iteratePreparedRows(
     return;
   }
   const parserOptions = toParserOptions(options, input.parserEncoding, input.delimiter);
-  using parser = createPreparedParser(parserOptions, projected ? columns : undefined, filters, options.transform, 'rows');
-  for await (const batch of parseFileChunks(input, parser, options.limit)) {
+  const canPipeline = input.parserEncoding === 'utf8' && input.canParseAhead !== undefined;
+  using parser = createPreparedParser(
+    parserOptions,
+    projected ? columns : undefined,
+    filters,
+    transforms,
+    canPipeline ? 'pipelined-rows' : 'rows',
+  );
+  const batches = canPipeline ? parseUtf8RowBatches(input, parser, options.limit) : parseFileChunks(input, parser, options.limit);
+  for await (const batch of batches) {
     let rows: CsvRow[] | CsvMappedRow[];
     {
       using nativeBatch = batch;
