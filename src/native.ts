@@ -294,6 +294,15 @@ const CSV_SYMBOLS = {
     args: ['ptr', 'u32'],
     returns: 'void',
   },
+
+  // bool csv_zip_reader_can_read_parallel(void* reader, uint32_t capacity);
+  csv_zip_reader_can_read_parallel: { args: ['ptr', 'u32'], returns: 'bool' },
+
+  // bool csv_zip_reader_start_parallel(void* reader, uint8_t* first, uint8_t* second, uint8_t* third, uint32_t capacity);
+  csv_zip_reader_start_parallel: {
+    args: ['ptr', 'buffer', 'buffer', 'buffer', 'u32'],
+    returns: 'bool',
+  },
   // C signature:
   // uint64_t csv_zip_reader_read(void* reader, uint8_t* output, uint64_t output_capacity);
   csv_zip_reader_read: {

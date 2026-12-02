@@ -163,6 +163,16 @@ fetchcontent_declare(
   EXCLUDE_FROM_ALL
   SYSTEM)
 fetchcontent_makeavailable(abseil highway re2 unordered_dense uni_algo)
+
+# Only the block-finder and worker-pool headers are needed.
+fetchcontent_declare(
+  rapidarchive
+  GIT_REPOSITORY https://github.com/mxmlnkn/librapidarchive.git
+  GIT_TAG 59eb3317063f14a9b1b5cbc50989bba99992b7b7 # rapidgzip 0.16.2
+  GIT_SUBMODULES ""
+  SOURCE_SUBDIR src/rapidgzip/blockfinder/precodecheck)
+fetchcontent_makeavailable(rapidarchive)
+
 set_target_properties(
   uni-algo
   PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_SCAN_FOR_MODULES OFF)
@@ -216,6 +226,13 @@ function(csv_native_target_options target)
   endif()
 endfunction()
 
+add_library(csv_zip_inflate OBJECT native/zip_inflate.cpp)
+target_include_directories(csv_zip_inflate SYSTEM PRIVATE "${rapidarchive_SOURCE_DIR}/src")
+csv_native_target_options(csv_zip_inflate)
+set_target_properties(
+  csv_zip_inflate
+  PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+
 csv_native_target_options(csv_native)
 target_compile_options(csv_native PRIVATE -fno-exceptions -fno-rtti)
 target_link_options(csv_native PRIVATE -fno-exceptions -fno-rtti)
@@ -224,9 +241,10 @@ target_link_libraries(
   csv_native
   PRIVATE
     hwy re2::re2 unordered_dense::unordered_dense uni-algo::uni-algo
-    Threads::Threads)
+    csv_zip_inflate Threads::Threads)
 if(APPLE AND CSV_NATIVE_ARCH STREQUAL "arm64")
   target_compile_definitions(csv_native PRIVATE CSV_USE_APPLE_ZLIB)
+  target_compile_definitions(csv_zip_inflate PRIVATE CSV_USE_APPLE_ZLIB)
   target_link_libraries(csv_native PRIVATE z)
 else()
   set(CSV_NATIVE_BUILD_TESTING "${BUILD_TESTING}")
@@ -234,6 +252,7 @@ else()
   fetchcontent_makeavailable(zlib_ng)
   set(BUILD_TESTING "${CSV_NATIVE_BUILD_TESTING}")
   set_target_properties(zlib-ng PROPERTIES C_VISIBILITY_PRESET hidden)
+  target_link_libraries(csv_zip_inflate PRIVATE zlib-ng::zlibstatic)
   target_link_libraries(csv_native PRIVATE zlib-ng::zlibstatic)
 endif()
 

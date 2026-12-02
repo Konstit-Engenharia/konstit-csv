@@ -50,6 +50,8 @@ const requiredNativeSymbols = [
   'csv_zip_directory_open',
   'csv_zip_directory_next',
   'csv_zip_reader_enable_read_ahead',
+  'csv_zip_reader_can_read_parallel',
+  'csv_zip_reader_start_parallel',
   'csv_zip_reader_verify_stored_archive',
   'csv_zip_reader_verify_nested_archive',
   'csv_zip_reader_create_nested',

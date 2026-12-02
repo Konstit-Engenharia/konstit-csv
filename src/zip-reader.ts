@@ -23,14 +23,20 @@ const ZIP_READER_READING = 0;
 const ZIP_READER_DONE = 1;
 const ZIP_READER_ERROR = 2;
 
-const nativeZipReaderFinalizer = new FinalizationRegistry<ZipReaderPointer>(destroyNativeZipReader);
+interface NativeZipResource {
+  readonly handle: ZipReaderPointer;
+  buffers: readonly [Uint8Array, Uint8Array, Uint8Array] | undefined;
+}
 
-function destroyNativeZipReader(handle: ZipReaderPointer): void {
-  native.symbols.csv_zip_reader_destroy(handle);
+const nativeZipReaderFinalizer = new FinalizationRegistry<NativeZipResource>(destroyNativeZipReader);
+
+function destroyNativeZipReader(resource: NativeZipResource): void {
+  native.symbols.csv_zip_reader_destroy(resource.handle);
+  resource.buffers = undefined;
 }
 
 export class NativeZipReader {
-  #handle: ZipReaderPointer | null;
+  #resource: NativeZipResource | null;
 
   constructor(source: ZipSource, options: CsvZipCompression) {
     if (options.entry.length === 0) {
@@ -59,8 +65,8 @@ export class NativeZipReader {
       throw new Error('failed to create native ZIP reader');
     }
 
-    this.#handle = handle;
-    nativeZipReaderFinalizer.register(this, handle, this);
+    this.#resource = { handle, buffers: undefined };
+    nativeZipReaderFinalizer.register(this, this.#resource, this);
     if (this.status === ZIP_READER_ERROR) {
       const message = this.lastError();
       this.close();
@@ -107,12 +113,22 @@ export class NativeZipReader {
     return native.symbols.csv_zip_reader_last_error(this.#requireHandle())?.toString() ?? 'ZIP reader error unavailable';
   }
 
-  *chunks(outputSize: number, readAhead = false): Generator<Uint8Array, void> {
+  *chunks(outputSize: number, readAhead = false, parallel = false): Generator<Uint8Array, void> {
+    const resource = this.#requireResource();
+    if (readAhead && parallel && native.symbols.csv_zip_reader_can_read_parallel(resource.handle, outputSize)) {
+      const buffers = [new Uint8Array(outputSize), new Uint8Array(outputSize), new Uint8Array(outputSize)] as const;
+      if (native.symbols.csv_zip_reader_start_parallel(resource.handle, ...buffers, outputSize)) {
+        // Explicit close and finalization join the writer while these buffers are still alive.
+        resource.buffers = buffers;
+      }
+    }
     // File parsers consume the chunk before advancing. Raw byte iterators can retain it.
-    const reusableBuffer = readAhead ? new Uint8Array(outputSize) : undefined;
-    let startProducer = readAhead;
+    const buffers = resource.buffers;
+    const reusableBuffer = readAhead && buffers === undefined ? new Uint8Array(outputSize) : undefined;
+    let startProducer = readAhead && buffers === undefined;
+    let slot = 0;
     while (true) {
-      const output = reusableBuffer ?? new Uint8Array(outputSize);
+      const output = buffers?.[slot] ?? reusableBuffer ?? new Uint8Array(outputSize);
       const written = this.read(output);
       const status = this.status;
       if (status === ZIP_READER_ERROR) {
@@ -135,17 +151,18 @@ export class NativeZipReader {
         this.enableReadAhead(outputSize);
         startProducer = false;
       }
+      slot = (slot + 1) % 3;
     }
   }
 
   close(): void {
-    const handle = this.#handle;
-    if (handle === null) {
+    const resource = this.#resource;
+    if (resource === null) {
       return;
     }
-    this.#handle = null;
+    this.#resource = null;
     nativeZipReaderFinalizer.unregister(this);
-    destroyNativeZipReader(handle);
+    destroyNativeZipReader(resource);
   }
 
   [Symbol.dispose](): void {
@@ -153,10 +170,14 @@ export class NativeZipReader {
   }
 
   #requireHandle(): ZipReaderPointer {
-    if (this.#handle === null) {
+    return this.#requireResource().handle;
+  }
+
+  #requireResource(): NativeZipResource {
+    if (this.#resource === null) {
       throw new Error('native ZIP reader is closed');
     }
-    return this.#handle;
+    return this.#resource;
   }
 }
 
@@ -185,7 +206,7 @@ export function readZipDirectory(source: ZipSource): string[] {
     }
     return names;
   } finally {
-    destroyNativeZipReader(handle);
+    native.symbols.csv_zip_reader_destroy(handle);
   }
 }
 

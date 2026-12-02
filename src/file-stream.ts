@@ -547,7 +547,7 @@ async function* readZipFileChunks(
   readAhead?: FileReadAhead,
   onZipEntryName?: (name: string) => void,
 ): AsyncGenerator<Uint8Array, void> {
-  const chunks = readZipEntryChunks(path, compression, chunkSize, zipReadAhead, onZipEntryName);
+  const chunks = readZipEntryChunks(path, compression, chunkSize, zipReadAhead, onZipEntryName, readAhead !== undefined);
   if (readAhead === undefined) {
     yield* chunks;
     return;

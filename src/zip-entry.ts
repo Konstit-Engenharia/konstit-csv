@@ -34,12 +34,13 @@ export async function* readZipEntryChunks(
   chunkSize: number,
   readAhead = false,
   onEntryName?: (name: string) => void,
+  parallel = false,
 ): AsyncGenerator<Uint8Array, void> {
   validateChunkSize(chunkSize);
   await using resources = new AsyncDisposableStack();
   const reader = await withZipEntry(path, options, resources, (entry) => entry);
   onEntryName?.(reader.entryName);
-  yield* reader.chunks(chunkSize, readAhead);
+  yield* reader.chunks(chunkSize, readAhead, parallel);
 }
 
 /** Resolve a selector and keep its nested archives and reader open in the caller's scope. */

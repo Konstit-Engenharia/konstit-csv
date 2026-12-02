@@ -1,5 +1,7 @@
 #include "chunk_read_ahead.hpp"
 #include "zip_byte_source.hpp"
+#include "zip_inflate.hpp"
+#include "zip_read_ahead.hpp"
 #include "zlib_compat.hpp"
 
 #include <algorithm>
@@ -168,6 +170,8 @@ public:
   }
 
   ~zip_reader() {
+    parallel_ahead_.reset();
+    parallel_inflate_.reset();
     ahead_.reset();
     close_inflate();
     if (file_ != nullptr) {
@@ -181,20 +185,51 @@ public:
   void enable_read_ahead(uint32_t chunk_size) {
     // Amortize the handoff even for consumers requesting a few bytes at a time.
     const uint32_t capacity = std::max(chunk_size, uint32_t{64 * 1024});
-    if (mode_ != zip_reader_mode::entry || ahead_ || verifying_source_ || status_ != chunk_status::reading ||
-        entry_.uncompressed_size <= capacity) {
+    if (mode_ != zip_reader_mode::entry || parallel_ahead_ || ahead_ || verifying_source_ ||
+        status_ != chunk_status::reading || entry_.uncompressed_size <= capacity) {
       return;
     }
     // Continue reading synchronously if a spare buffer or thread is unavailable.
-    ahead_ = chunk_read_ahead::start(capacity, this, [](void* self, uint8_t* output, uint32_t size, const auto&) {
-      auto& reader = *static_cast<zip_reader*>(self);
-      const auto written = reader.read_entry(output, size);
-      return chunk_result{reader.status_ == chunk_status::error ? 0 : static_cast<uint32_t>(written), reader.status_};
-    });
+    ahead_ = chunk_read_ahead::start(capacity, this, read_ahead_chunk);
+  }
+
+  bool can_read_parallel(uint32_t capacity) const {
+    constexpr uint64_t minimum_size = 32 * 1024 * 1024;
+    return mode_ == zip_reader_mode::entry && file_ != nullptr && !parallel_ahead_ && !ahead_ && !verifying_source_ &&
+           status_ == chunk_status::reading && output_size_ == 0 && entry_.method == deflate_method && capacity != 0 &&
+           entry_.uncompressed_size >= std::max(minimum_size, uint64_t{2} * capacity) &&
+           parallel_zip_inflate::eligible(entry_.compressed_size);
+  }
+
+  bool start_parallel(uint32_t capacity, const std::array<uint8_t*, 3>& buffers) {
+    if (!can_read_parallel(capacity) || std::ranges::find(buffers, nullptr) != buffers.end() ||
+        buffers[0] == buffers[1] || buffers[0] == buffers[2] || buffers[1] == buffers[2]) {
+      return false;
+    }
+    parallel_inflate_ =
+        parallel_zip_inflate::open(::fileno(file_), data_offset_, entry_.compressed_size, parallel_stopping_);
+    if (!parallel_inflate_) {
+      return false;
+    }
+    parallel_ahead_ = zip_read_ahead::start(capacity, this, read_ahead_chunk, buffers, parallel_stopping_);
+    if (!parallel_ahead_) {
+      parallel_inflate_.reset();
+      return false;
+    }
+    return true;
   }
 
   uint64_t read(uint8_t* output, uint64_t output_capacity) {
     if (mode_ != zip_reader_mode::entry || verifying_source_ || status() != chunk_status::reading) {
+      return 0;
+    }
+    if (parallel_ahead_) {
+      if (const auto size = parallel_ahead_->take(output, output_capacity)) {
+        return *size;
+      }
+      parallel_ahead_.reset();
+      parallel_inflate_.reset();
+      fail("invalid ZIP read-ahead buffer handoff");
       return 0;
     }
     if (output == nullptr || output_capacity == 0) {
@@ -208,7 +243,9 @@ public:
     return ahead_ ? ahead_->read(output, bounded_capacity) : read_entry(output, bounded_capacity);
   }
 
-  chunk_status status() const { return ahead_ ? ahead_->status() : status_; }
+  chunk_status status() const {
+    return parallel_ahead_ ? parallel_ahead_->status() : ahead_ ? ahead_->status() : status_;
+  }
 
   std::string_view entry_name() const { return entry_name_; }
 
@@ -223,7 +260,7 @@ public:
   }
 
   chunk_status verify_nested_archive() {
-    if (mode_ != zip_reader_mode::entry || ahead_ || status_ == chunk_status::error) {
+    if (mode_ != zip_reader_mode::entry || parallel_ahead_ || ahead_ || status_ == chunk_status::error) {
       return chunk_status::error;
     }
     if (entry_.method == stored_method) {
@@ -280,8 +317,52 @@ public:
   const char* last_error() const { return status() == chunk_status::error ? error_.c_str() : ""; }
 
 private:
+  static chunk_result read_ahead_chunk(void* self, uint8_t* output, uint32_t capacity, const std::atomic<bool>&) {
+    auto& reader = *static_cast<zip_reader*>(self);
+    const auto written = reader.read_entry(output, capacity);
+    return {reader.status_ == chunk_status::error ? 0 : static_cast<uint32_t>(written), reader.status_};
+  }
+
   uint64_t read_entry(uint8_t* output, uint32_t capacity) {
+    if (parallel_inflate_) {
+      const auto result = parallel_inflate_->read(output, capacity);
+      if (result && (result->size != 0 || result->done) && result->size <= entry_.uncompressed_size - output_size_) {
+        if (!account_output(output, result->size)) {
+          return 0;
+        }
+        if (result->done) {
+          finish_entry();
+        }
+        return result->size;
+      }
+      if (!resume_deflated(output, capacity)) {
+        return 0;
+      }
+    }
     return entry_.method == stored_method ? read_stored(output, capacity) : read_deflated(output, capacity);
+  }
+
+  bool resume_deflated(uint8_t* output, uint32_t capacity) {
+    parallel_inflate_.reset();
+    // Positioned reads leave the serial inflater at the start of the member. Replay the emitted prefix into the free
+    // slot.
+    const uint64_t emitted = output_size_;
+    const uint32_t emitted_crc = crc32_;
+    output_size_ = 0;
+    crc32_ = 0;
+    while (output_size_ < emitted && status_ == chunk_status::reading) {
+      if (parallel_stopping_.load(std::memory_order_relaxed)) {
+        return false;
+      }
+      const auto size = static_cast<uint32_t>(std::min<uint64_t>(capacity, emitted - output_size_));
+      if (read_deflated(output, size) == 0) {
+        break;
+      }
+    }
+    if (status_ != chunk_status::error && (output_size_ != emitted || crc32_ != emitted_crc)) {
+      return fail("parallel ZIP output differs from the DEFLATE stream");
+    }
+    return status_ == chunk_status::reading && !parallel_stopping_.load(std::memory_order_relaxed);
   }
 
   bool start_deflated_verification() {
@@ -302,7 +383,7 @@ private:
       return open_file(source.path);
     }
     const zip_reader& parent = *source.parent;
-    if (parent.ahead_ || !parent.verified_range_) {
+    if (parent.parallel_ahead_ || parent.ahead_ || !parent.verified_range_) {
       return fail("nested ZIP requires a verified entry");
     }
     const auto& range = *parent.verified_range_;
@@ -819,6 +900,9 @@ private:
 
   const zip_reader_mode mode_ = zip_reader_mode::directory;
   std::unique_ptr<chunk_read_ahead> ahead_;
+  std::atomic<bool> parallel_stopping_{false};
+  std::unique_ptr<parallel_zip_inflate> parallel_inflate_;
+  std::unique_ptr<zip_read_ahead> parallel_ahead_;
   std::FILE* file_ = nullptr;
   std::shared_ptr<zip_byte_source> nested_source_;
   std::string entry_name_;
@@ -908,6 +992,16 @@ CSV_EXPORT void csv_zip_reader_enable_read_ahead(void* reader, uint32_t chunk_si
   if (reader != nullptr) {
     static_cast<csv_native::zip_reader*>(reader)->enable_read_ahead(chunk_size);
   }
+}
+
+CSV_EXPORT bool csv_zip_reader_can_read_parallel(void* reader, uint32_t capacity) {
+  return reader != nullptr && static_cast<csv_native::zip_reader*>(reader)->can_read_parallel(capacity);
+}
+
+CSV_EXPORT bool csv_zip_reader_start_parallel(void* reader, uint8_t* first, uint8_t* second, uint8_t* third,
+                                              uint32_t capacity) {
+  return reader != nullptr &&
+         static_cast<csv_native::zip_reader*>(reader)->start_parallel(capacity, {first, second, third});
 }
 
 CSV_EXPORT uint64_t csv_zip_reader_read(void* reader, uint8_t* output, uint64_t output_capacity) {

@@ -196,6 +196,22 @@ test('reads serially when the native parsing thread cannot start', async () => {
   expect(start).toHaveBeenCalledTimes(1);
 });
 
+test('counts down a limit across pipeline batches', async () => {
+  const rows = await Array.fromAsync(csv.rows(completePath, { ...options, where, transform, limit: 2 }));
+  expect(rows.flat()).toEqual([
+    ['SAO', '02', '17', 'with "quotes"\r\nand a newline'],
+    ['JOAO', '02', 'S/N', 'EOF'],
+  ]);
+});
+
+test('closes the native pipeline when submission fails', async () => {
+  using submit = spyOn(native.symbols, 'csv_parser_batch_pipeline_submit').mockReturnValueOnce(false);
+  using destroy = spyOn(native.symbols, 'csv_parser_batch_pipeline_destroy');
+  await rejects(csv.rows(completePath, { ...options, where, transform }).next(), /failed to submit the next native CSV batch/);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(destroy).toHaveBeenCalledTimes(1);
+});
+
 function paddedRecord(city: string, status: string, number: string): Buffer {
   const prefix = `"${city}";"${status}";"${number}";"`;
   const padding = 'x'.repeat(chunkSize - prefix.length - 2);
